@@ -81,6 +81,14 @@
     assetTag: "all",
     assetsLoading: false,
     assetsItems: { output: [], input: [] },
+    /* Assets page selection state. `assetSelection` is the per-card
+       checkbox map (session only); `assetHighlights` is the star/flag map
+       persisted to localStorage so highlights survive reloads. Delete
+       removes the union of both. */
+    assetSelection: {},
+    assetHighlights: {},
+    assetSort: "newest",
+    assetsDeleting: false,
     pendingSaves: {},
     credentialProblem: false,
     freeModels: null,
@@ -126,6 +134,27 @@
 
   function toast(message) {
     if (window.Studio && window.Studio.toast) window.Studio.toast(message);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Asset highlight persistence (localStorage, best effort)             */
+  /* ------------------------------------------------------------------ */
+  var HIGHLIGHTS_KEY = "dennis.studio.ads.assets.highlights";
+
+  function loadHighlights() {
+    try {
+      var raw = window.localStorage.getItem(HIGHLIGHTS_KEY);
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        S.assetHighlights = parsed;
+      }
+    } catch (err) { /* private mode or corrupted store — start clean */ }
+  }
+
+  function saveHighlights() {
+    try {
+      window.localStorage.setItem(HIGHLIGHTS_KEY, JSON.stringify(S.assetHighlights));
+    } catch (err) { /* persistence is best effort */ }
   }
 
   function api(path, options) {
@@ -944,6 +973,9 @@
     }
     var stepper = $("collart-stepper");
     if (stepper) stepper.setAttribute("data-step", String(S.step));
+    if (S.step === 2 && window.StudioShopee && window.StudioShopee.onStepVisible) {
+      window.StudioShopee.onStepVisible(2);
+    }
     renderRuntimeRail();
     icons();
   }
@@ -1489,7 +1521,7 @@
       return '<div class="collart-thumbitem' + (selected ? " is-selected" : "") +
         '" data-product-pick="' + esc(item.url) + '" title="' + esc(item.name || "Product image") + '">' +
         '<img src="' + esc(item.url) + '" alt="" loading="lazy">' +
-        '<span class="collart-thumbbadge">UPLOADED</span>' +
+        '<span class="collart-thumbbadge">' + (item.source === "shopee" ? "SHOPEE" : "UPLOADED") + '</span>' +
         '<button type="button" class="collart-mini" data-product-upload-remove="' + index + '" title="Remove">×</button>' +
         "</div>";
     }).join("");
@@ -2462,6 +2494,29 @@
     });
   }
 
+  /* Add an already-stored product image (for example a Shopee offer imported
+     into the local media library) without re-uploading its bytes. Keeps the
+     same selection semantics as a manual upload so Steps 3–5 carry it. */
+  function addProductUrl(url, name, options) {
+    url = String(url || "");
+    if (!url) return false;
+    var opts = options || {};
+    var existing = null;
+    for (var i = 0; i < S.productUploads.length; i += 1) {
+      if (S.productUploads[i].url === url) { existing = S.productUploads[i]; break; }
+    }
+    if (!existing) {
+      existing = { url: url, name: name || "Shopee product", source: opts.source || "shopee" };
+      S.productUploads.unshift(existing);
+    }
+    if (S.productSelected.indexOf(url) === -1) S.productSelected.push(url);
+    renderProductUploads();
+    renderCarried();
+    renderDock();
+    renderStatus();
+    return true;
+  }
+
   function generateProductSheet() {
     if (S.productCreating) return;
     var prompt = (($("fashion-product-prompt") || {}).value || "").trim() || PROMPT_2;
@@ -2666,11 +2721,13 @@
 
   function showAssets() {
     if (!S.initialized) init();
+    loadHighlights();
     S.assetsLoading = true;
     renderAssets();
     Promise.all([fetchAssets("output"), fetchAssets("input")]).then(function (results) {
       S.assetsItems = { output: results[0], input: results[1] };
       S.assetsLoading = false;
+      pruneAssetState();
       renderAssets();
     });
   }
@@ -2688,23 +2745,59 @@
     return item.kind === "image";
   }
 
+  function assetLabel(item) {
+    return item.title || item.filename || item.id;
+  }
+
+  function sortAssetItems(items) {
+    var sorted = items.slice();
+    if (S.assetSort === "oldest") {
+      sorted.sort(function (a, b) { return (a.created_at || 0) - (b.created_at || 0); });
+    } else if (S.assetSort === "name-asc" || S.assetSort === "name-desc") {
+      var dir = S.assetSort === "name-asc" ? 1 : -1;
+      sorted.sort(function (a, b) {
+        return dir * String(assetLabel(a)).localeCompare(String(assetLabel(b)), undefined, { sensitivity: "base" });
+      });
+    } else {
+      // Default: newest first (also the library API's default order).
+      sorted.sort(function (a, b) { return (b.created_at || 0) - (a.created_at || 0); });
+    }
+    return sorted;
+  }
+
+  function isAssetSelected(item) { return !!S.assetSelection[item.id]; }
+
+  function isAssetHighlighted(item) { return !!S.assetHighlights[item.id]; }
+
   function renderAssetGrid(items) {
     return items.map(function (item) {
       var href = mediaHref(item);
-      var label = item.title || item.filename || item.id;
+      var label = assetLabel(item);
+      var id = item.id;
       var media = item.kind === "video"
         ? '<video src="' + esc(href) + '" muted playsinline preload="metadata"></video>'
-        : '<img src="' + esc(href) + '" alt="" loading="lazy">';
-      return '<a class="collart-assetcard" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer" title="' + esc(label) + '">' +
+        : '<img src="' + esc(href) + '" alt="" loading="lazy" draggable="false">';
+      var selected = isAssetSelected(item);
+      var highlighted = isAssetHighlighted(item);
+      var cardClass = "collart-assetcard" +
+        (selected ? " is-selected" : "") +
+        (highlighted ? " is-highlighted" : "");
+      return '<div class="' + cardClass + '" data-asset-id="' + esc(id) + '">' +
+        '<input type="checkbox" class="collart-assetcheck" data-asset-check="' + esc(id) + '"' +
+        (selected ? " checked" : "") +
+        ' title="Select" aria-label="Select ' + esc(label) + '">' +
+        '<a class="collart-assetmedia" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer" ' +
+        'title="' + esc(label) + ' — drag across cards to highlight for deletion">' +
         media +
         '<span class="collart-assetlabel">' + esc(label) + "</span>" +
-        "</a>";
+        "</a>" +
+        "</div>";
     }).join("");
   }
 
   function renderAssets() {
-    var creations = (S.assetsItems.output || []).filter(assetMatchesTag);
-    var uploads = (S.assetsItems.input || []).filter(assetMatchesTag);
+    var creations = sortAssetItems((S.assetsItems.output || []).filter(assetMatchesTag));
+    var uploads = sortAssetItems((S.assetsItems.input || []).filter(assetMatchesTag));
 
     var tabCreations = $("assets-tab-creations");
     var tabUploads = $("assets-tab-uploads");
@@ -2743,7 +2836,278 @@
       uploadsGrid.classList.toggle("hidden", uploads.length === 0);
       uploadsGrid.innerHTML = renderAssetGrid(uploads);
     }
+    renderAssetsToolbar(creations, uploads);
     icons();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Assets toolbar: Select All · counts · Sort · Delete                 */
+  /* ------------------------------------------------------------------ */
+  function visibleItems() {
+    var active = S.assetsTab === "uploads"
+      ? (S.assetsItems.input || [])
+      : (S.assetsItems.output || []);
+    return sortAssetItems(active.filter(assetMatchesTag));
+  }
+
+  function pruneAssetState() {
+    var known = {};
+    (S.assetsItems.output || []).forEach(function (item) { known[item.id] = true; });
+    (S.assetsItems.input || []).forEach(function (item) { known[item.id] = true; });
+    Object.keys(S.assetSelection).forEach(function (id) {
+      if (!known[id]) delete S.assetSelection[id];
+    });
+    Object.keys(S.assetHighlights).forEach(function (id) {
+      if (!known[id]) delete S.assetHighlights[id];
+    });
+  }
+
+  /* Delete targets: the union of the three selection controls — per-item
+     Select checkboxes (including everything chosen via Select All) and the
+     persisted Highlight stars. */
+  function assetTargetIds() {
+    var ids = {};
+    Object.keys(S.assetSelection).forEach(function (id) {
+      if (S.assetSelection[id]) ids[id] = true;
+    });
+    Object.keys(S.assetHighlights).forEach(function (id) {
+      if (S.assetHighlights[id]) ids[id] = true;
+    });
+    return Object.keys(ids);
+  }
+
+  function renderAssetsToolbar(creations, uploads) {
+    var items = S.assetsTab === "uploads" ? uploads : creations;
+
+    var selectAll = $("assets-select-all");
+    if (selectAll) {
+      var selectedInView = items.filter(isAssetSelected).length;
+      selectAll.disabled = items.length === 0;
+      selectAll.checked = items.length > 0 && selectedInView === items.length;
+      selectAll.indeterminate = selectedInView > 0 && selectedInView < items.length;
+    }
+
+    var count = $("assets-selection-count");
+    if (count) {
+      var selectedTotal = assetTargetIds().filter(function (id) {
+        return S.assetSelection[id];
+      }).length;
+      var highlightedTotal = Object.keys(S.assetHighlights).filter(function (id) {
+        return S.assetHighlights[id];
+      }).length;
+      var parts = [];
+      if (selectedTotal) parts.push(selectedTotal + " selected");
+      if (highlightedTotal) parts.push(highlightedTotal + " highlighted");
+      count.textContent = parts.join(" · ");
+      count.hidden = parts.length === 0;
+    }
+
+    var clearHighlights = $("assets-clear-highlights");
+    if (clearHighlights) {
+      var anyHighlight = Object.keys(S.assetHighlights).some(function (id) {
+        return S.assetHighlights[id];
+      });
+      clearHighlights.classList.toggle("hidden", !anyHighlight);
+    }
+
+    var sort = $("assets-sort");
+    if (sort) sort.value = S.assetSort;
+
+    var del = $("assets-delete");
+    if (del) {
+      var targets = assetTargetIds().length;
+      del.disabled = targets === 0 || S.assetsDeleting;
+      var label = del.querySelector("span");
+      if (label) label.textContent = targets > 0 ? "Delete (" + targets + ")" : "Delete";
+    }
+  }
+
+  function toggleAssetSelection(id, checked) {
+    if (!id) return;
+    if (checked) S.assetSelection[id] = true;
+    else delete S.assetSelection[id];
+    renderAssets();
+  }
+
+  function toggleSelectAll(checked) {
+    visibleItems().forEach(function (item) {
+      if (checked) S.assetSelection[item.id] = true;
+      else delete S.assetSelection[item.id];
+    });
+    renderAssets();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Drag-to-highlight (marquee): drag a rectangle across cards to mark  */
+  /* them for deletion. Option/Alt-drag unmarks. Highlights persist in   */
+  /* localStorage exactly like the previous star toggles. A stationary  */
+  /* click still opens the media; Escape cancels an in-progress drag.    */
+  /* ------------------------------------------------------------------ */
+  var MARQUEE_THRESHOLD = 4;
+  var marquee = null;
+
+  function rectsIntersect(a, b) {
+    return a.left < b.right - 1 && a.right > b.left + 1 &&
+           a.top < b.bottom - 1 && a.bottom > b.top + 1;
+  }
+
+  function onAssetGridPointerDown(grid, event) {
+    if (event.button !== 0) return;
+    if (event.target.closest("[data-asset-check]")) return;
+    event.preventDefault(); // no text selection, no native image/link drag
+    var snapshot = {};
+    Object.keys(S.assetHighlights).forEach(function (id) {
+      snapshot[id] = true;
+    });
+    marquee = {
+      grid: grid,
+      startX: event.clientX,
+      startY: event.clientY,
+      removeMode: event.altKey,
+      snapshot: snapshot,
+      overlay: null,
+      active: false
+    };
+    try { grid.setPointerCapture(event.pointerId); } catch (err) { /* mouse fallback is fine */ }
+    grid.addEventListener("pointermove", onMarqueeMove);
+    grid.addEventListener("pointerup", onMarqueeEnd);
+    grid.addEventListener("pointercancel", onMarqueeCancel);
+    document.addEventListener("keydown", onMarqueeCancelKey, true);
+  }
+
+  function beginMarqueeOverlay() {
+    var overlay = document.createElement("div");
+    overlay.className = "collart-marquee is-active";
+    document.body.appendChild(overlay);
+    document.body.classList.add("is-marqueeing");
+    marquee.overlay = overlay;
+    marquee.active = true;
+  }
+
+  function updateMarquee(event) {
+    var m = marquee;
+    if (!m) return;
+    var left = Math.min(m.startX, event.clientX);
+    var top = Math.min(m.startY, event.clientY);
+    var width = Math.abs(event.clientX - m.startX);
+    var height = Math.abs(event.clientY - m.startY);
+    m.overlay.style.left = left + "px";
+    m.overlay.style.top = top + "px";
+    m.overlay.style.width = width + "px";
+    m.overlay.style.height = height + "px";
+    var rect = { left: left, top: top, right: left + width, bottom: top + height };
+    Array.prototype.forEach.call(m.grid.querySelectorAll(".collart-assetcard"), function (card) {
+      var id = card.getAttribute("data-asset-id");
+      if (!id) return;
+      var hit = rectsIntersect(rect, card.getBoundingClientRect());
+      var keep = m.removeMode ? (!!m.snapshot[id] && !hit) : (!!m.snapshot[id] || hit);
+      if (keep) {
+        S.assetHighlights[id] = true;
+        card.classList.add("is-highlighted");
+      } else {
+        delete S.assetHighlights[id];
+        card.classList.remove("is-highlighted");
+      }
+    });
+  }
+
+  function endMarquee(commit) {
+    var m = marquee;
+    if (!m) return;
+    marquee = null;
+    m.grid.removeEventListener("pointermove", onMarqueeMove);
+    m.grid.removeEventListener("pointerup", onMarqueeEnd);
+    m.grid.removeEventListener("pointercancel", onMarqueeCancel);
+    document.removeEventListener("keydown", onMarqueeCancelKey, true);
+    document.body.classList.remove("is-marqueeing");
+    if (m.overlay) m.overlay.remove();
+    if (!m.active) return;
+    if (commit === false) {
+      S.assetHighlights = m.snapshot;
+    } else {
+      saveHighlights();
+    }
+    renderAssets();
+    // The drag began on a card: swallow the click that follows mouseup so
+    // the media link does not open after a marquee gesture.
+    var timer = setTimeout(cleanup, 0);
+    function swallow(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      cleanup();
+    }
+    function cleanup() {
+      clearTimeout(timer);
+      document.removeEventListener("click", swallow, true);
+    }
+    document.addEventListener("click", swallow, true);
+  }
+
+  function onMarqueeMove(event) {
+    if (!marquee) return;
+    if (!marquee.active) {
+      if (Math.abs(event.clientX - marquee.startX) < MARQUEE_THRESHOLD &&
+          Math.abs(event.clientY - marquee.startY) < MARQUEE_THRESHOLD) return;
+      beginMarqueeOverlay();
+    }
+    event.preventDefault();
+    updateMarquee(event);
+  }
+
+  function onMarqueeEnd() {
+    if (!marquee) return;
+    endMarquee(true);
+  }
+
+  function onMarqueeCancel() {
+    if (!marquee) return;
+    endMarquee(false);
+  }
+
+  function onMarqueeCancelKey(event) {
+    if (event.key !== "Escape" || !marquee || !marquee.active) return;
+    event.preventDefault();
+    endMarquee(false);
+  }
+
+  function clearAssetHighlights() {
+    S.assetHighlights = {};
+    saveHighlights();
+    renderAssets();
+  }
+
+  function deleteSelectedAssets() {
+    if (S.assetsDeleting) return;
+    var ids = assetTargetIds();
+    if (!ids.length) return;
+    askConfirm({
+      title: "Delete " + ids.length + " item" + (ids.length === 1 ? "" : "s") + "?",
+      message: "Every selected and highlighted media will be permanently removed from the library. This cannot be undone.",
+      confirmLabel: "Delete",
+      danger: true
+    }).then(function (ok) {
+      if (!ok) return;
+      S.assetsDeleting = true;
+      renderAssets();
+      var done = 0;
+      var failed = 0;
+      Promise.all(ids.map(function (id) {
+        return api("/api/studio/library/" + encodeURIComponent(id), { method: "DELETE" }).then(function () {
+          done++;
+          delete S.assetSelection[id];
+          delete S.assetHighlights[id];
+        }).catch(function () { failed++; });
+      })).then(function () {
+        S.assetsDeleting = false;
+        saveHighlights();
+        if (failed) {
+          toast("Deleted " + done + " item" + (done === 1 ? "" : "s") + "; " + failed + " could not be deleted.");
+        } else {
+          toast("Deleted " + done + " item" + (done === 1 ? "" : "s") + ".");
+        }
+        showAssets();
+      });
+    });
   }
 
   function switchAssetsTab(tab) {
@@ -2834,6 +3198,32 @@
         if (tab) { switchAssetsTab(tab.getAttribute("data-assets-tab")); return; }
         var tag = event.target.closest("[data-asset-tag]");
         if (tag) { filterAssetsTag(tag.getAttribute("data-asset-tag")); return; }
+        if (event.target.closest("#assets-clear-highlights")) { clearAssetHighlights(); return; }
+        if (event.target.closest("#assets-delete")) { deleteSelectedAssets(); return; }
+      });
+      assetsPanel.addEventListener("change", function (event) {
+        var target = event.target;
+        if (!target) return;
+        if (target.id === "assets-select-all") { toggleSelectAll(target.checked); return; }
+        if (target.id === "assets-sort") {
+          S.assetSort = target.value || "newest";
+          renderAssets();
+          return;
+        }
+        var check = target.closest ? target.closest("[data-asset-check]") : null;
+        if (check) toggleAssetSelection(check.getAttribute("data-asset-check"), check.checked);
+      });
+      // Drag-to-highlight lives on each grid: mousedown + drag draws a
+      // marquee that marks every card it touches.
+      ["assets-creations-grid", "assets-uploads-grid"].forEach(function (gridId) {
+        var grid = $(gridId);
+        if (!grid) return;
+        grid.addEventListener("pointerdown", function (event) {
+          onAssetGridPointerDown(grid, event);
+        });
+        grid.addEventListener("dragstart", function (event) {
+          event.preventDefault(); // never let cards become native drag ghosts
+        });
       });
     }
 
@@ -3311,6 +3701,8 @@
     refreshRegistry: refreshRegistry,
     showAssets: showAssets,
     showPresetPage: showPresetPage,
+    goToStep: goToStep,
+    addProductUrl: addProductUrl,
     state: S
   };
 

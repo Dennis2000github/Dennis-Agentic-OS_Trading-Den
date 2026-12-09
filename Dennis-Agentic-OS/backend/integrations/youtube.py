@@ -332,6 +332,21 @@ def _channel_payload(status, error=None, connection_id=None):
     }
 
 
+def _save_composio_channel(payload):
+    """Record the live Composio channel in the unified Switch Channel list."""
+    try:
+        from . import youtube_connections
+
+        youtube_connections.save_channel(
+            "composio", payload.get("id"), payload.get("name"),
+            handle=payload.get("handle"),
+            avatar_url=payload.get("avatar_url"),
+            connection_id=payload.get("connection_id"),
+        )
+    except Exception:  # noqa: BLE001 - identity storage never breaks the read
+        pass
+
+
 def connected_channel(refresh=False):
     """Resolve the actual channel behind the shared YouTube connection.
 
@@ -371,6 +386,7 @@ def connected_channel(refresh=False):
                 channel = _parse_connected_channel(items[0]) if items else {}
                 if channel.get("id") and channel.get("name"):
                     payload.update({"status": "connected", "error": None, **channel})
+                    _save_composio_channel(payload)
                 else:
                     payload["error"] = (
                         "The connected account returned no usable channel profile."

@@ -133,6 +133,22 @@ def _get(parts, query):
     if parts[0] == "publishing" and len(parts) >= 2 and parts[1] == "destinations":
         return 200, publish_service.destinations()
 
+    # Live YouTube channel identity used by the COSMOS YouTube division. It
+    # comes from Direct Google OAuth tokens, never from Composio.
+    if parts[0] == "publishing" and len(parts) >= 3 and parts[1] == "youtube" and parts[2] == "channel":
+        refresh = _query(query, "refresh") in ("1", "true")
+        return 200, publish_service.connected_channel(refresh=refresh)
+
+    # Unified Switch Channel directory: every channel connected through
+    # Composio, Direct Google OAuth or YouTube login, plus the active one.
+    if parts[0] == "publishing" and len(parts) >= 3 and parts[1] == "youtube" and parts[2] == "saved-channels":
+        from .integrations import youtube_connections
+
+        return 200, {
+            "channels": youtube_connections.list_saved(),
+            "active": youtube_connections.active_channel(),
+        }
+
     if parts[0] == "publishing" and len(parts) >= 3 and parts[1] == "youtube" and parts[2] == "callback":
         port = int(_query(query, "port") or 0) or None
         result = publish_service.complete_youtube_authorization(query, port)
@@ -140,8 +156,8 @@ def _get(parts, query):
             "<!doctype html><html><head><meta charset='utf-8'><title>GENESIS</title></head>"
             "<body style='background:#05070c;color:#d7e2ef;font-family:sans-serif;"
             "display:grid;place-items:center;height:100vh;margin:0'>"
-            "<div style='text-align:center'><h1>YouTube connected</h1>"
-            "<p>Authorization complete. You can close this tab and return to GENESIS.</p></div>"
+            "<div style='text-align:center'><h1>YouTube channel connected</h1>"
+            "<p>Authorization complete. You can close this tab and return to DENNIS.</p></div>"
             "</body></html>"
         )
         return 200, {"__html__": html, "result": result}
@@ -200,7 +216,14 @@ def _post(parts, body, query):
     if parts[0] == "publishing" and len(parts) >= 3 and parts[1] == "youtube":
         if parts[2] == "authorize":
             port = int(_query(query, "port") or 0) or None
-            return 200, publish_service.start_youtube_authorization(port)
+            return 200, publish_service.start_youtube_authorization(port, kind="publish")
+        if parts[2] == "login":
+            port = int(_query(query, "port") or 0) or None
+            return 200, publish_service.start_youtube_authorization(port, kind="login")
+        if parts[2] == "saved-channels" and len(parts) >= 4 and parts[3] == "active":
+            from .integrations import youtube_connections
+
+            return 200, {"channel": youtube_connections.set_active(body.get("id"))}
         if parts[2] == "disconnect":
             return 200, publish_service.disconnect_youtube()
         return 404, {"error": "Not found.", "code": "not_found"}

@@ -334,7 +334,17 @@
     var target = state.youtubeChannel || (state.youtubeChannel = emptyYoutubeChannel());
     var source = (payload && typeof payload === "object") ? payload : {};
     var fallback = emptyYoutubeChannel();
+    // A saved-channel directory row carries identity only (name, handle,
+    // avatar, connection id) and has no live `status`. Merging it must never
+    // reset the last known connection state to "unknown", which the UI shows
+    // as an endless "Checking". Status/error/checked_at/source are only
+    // replaced by a real live projection that actually reports a status.
+    var hasLiveStatus = source.status !== undefined && source.status !== null && source.status !== "";
     Object.keys(fallback).forEach(function (key) {
+      if (!hasLiveStatus && (key === "status" || key === "error"
+        || key === "checked_at" || key === "source")) {
+        return;
+      }
       target[key] = (source[key] === undefined || source[key] === null)
         ? fallback[key] : source[key];
     });

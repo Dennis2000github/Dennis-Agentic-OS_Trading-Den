@@ -315,6 +315,10 @@ class StudioTools:
             return self.approvals.update(
                 approval_id, status="rejected", decided_at=time.time()
             )
+        # Mark the approval decided before dispatch: approval-gated executors
+        # (shared integrations) verify ``permissions.approval_decided`` at call
+        # time, so a pending record would make every approved write fail closed.
+        self.approvals.update(approval_id, status="approved", decided_at=time.time())
         try:
             executor = TOOL_EXECUTORS.get(approval["tool"])
             if executor is not None:

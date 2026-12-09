@@ -103,7 +103,6 @@ from backend import cosmos_api as dennis_cosmos_api
 from backend import genesis_render as dennis_genesis_render
 from backend import genesis_publish as dennis_genesis_publish
 from backend import cosmos_scheduler as dennis_cosmos_scheduler
-from backend import studio_create as dennis_studio_create
 from backend.integrations import api as dennis_integrations_api
 from backend.integrations import permissions as dennis_integrations_permissions
 from backend.sandbox import ExecContext
@@ -1466,11 +1465,6 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
                     self.end_headers()
                     return self.wfile.write(body)
             status, payload = dennis_cosmos_api.handle('GET', path, parse_qs(parsed.query), None)
-            return self.send_json(payload, status)
-
-        # Ads Studio Create briefs (read).
-        if path == '/api/studio/ads/create' or path.startswith('/api/studio/ads/create/'):
-            status, payload = dennis_studio_create.handle('GET', path, parse_qs(parsed.query), None)
             return self.send_json(payload, status)
 
         # YouTube Studio editorial APIs (channels, research, topics, scripts).
@@ -3250,24 +3244,8 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
             status, payload = dennis_cosmos_api.handle('POST', path, parse_qs(parsed.query), body)
             return self.send_json(payload, status)
 
-        # Ads Studio Create briefs (write).
-        if path == '/api/studio/ads/create' or path.startswith('/api/studio/ads/create/'):
-            status, payload = dennis_studio_create.handle('POST', path, parse_qs(parsed.query), body)
-            return self.send_json(payload, status)
-
         if path.startswith('/api/studio/youtube/'):
             status, payload = dennis_youtube_api.handle('POST', path, parse_qs(parsed.query), body)
-            return self.send_json(payload, status)
-
-        # ==================================================================
-        # INTEGRATIONS (owner writes): live re-validation, enable/disable.
-        # Provider actions run only through the shared approval queue.
-        # ==================================================================
-        if path.startswith('/api/integrations/'):
-            owner = self._require_owner(parsed)
-            if not owner:
-                return
-            status, payload = dennis_integrations_api.handle('POST', path, parse_qs(parsed.query), body)
             return self.send_json(payload, status)
 
         if path == '/api/studio/workspaces/active':
@@ -4340,6 +4318,17 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
                 payload = {"error": str(e), "code": e.code}
                 payload.update(getattr(e, "details", None) or {})
                 return self.send_json(payload, e.status)
+
+        # ==================================================================
+        # INTEGRATIONS (owner writes): live re-validation, enable/disable.
+        # Provider actions run only through the shared approval queue.
+        # ==================================================================
+        if path.startswith('/api/integrations/'):
+            owner = self._require_owner(parsed)
+            if not owner:
+                return
+            status, payload = dennis_integrations_api.handle('POST', path, parse_qs(parsed.query), body)
+            return self.send_json(payload, status)
 
         # ==================================================================
         # API MEGA LIST: owner-scoped saved entries, notes, readiness, checks.
@@ -5613,11 +5602,6 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
         # COSMOS multi-agent intelligence (soft-delete backlog rows).
         if path == '/api/cosmos' or path.startswith('/api/cosmos/'):
             status, payload = dennis_cosmos_api.handle('DELETE', path, parse_qs(parsed.query), None)
-            return self.send_json(payload, status)
-
-        # Ads Studio Create briefs (soft delete).
-        if path == '/api/studio/ads/create' or path.startswith('/api/studio/ads/create/'):
-            status, payload = dennis_studio_create.handle('DELETE', path, parse_qs(parsed.query), None)
             return self.send_json(payload, status)
 
         # YouTube Studio editorial APIs.

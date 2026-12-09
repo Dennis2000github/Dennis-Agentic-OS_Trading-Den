@@ -52,10 +52,10 @@
   <!-- YouTube Studio workspace skin -->
   <link rel="stylesheet" href="css/studio-youtube.css?v=20261120-tooltips1">
   <!-- Ads Studio workspace skin (OS design alignment, see docs/ADS_STUDIO_UI_AUDIT.md) -->
-  <link rel="stylesheet" href="css/studio-ads.css?v=20261120-runtime-zones">
+  <link rel="stylesheet" href="css/studio-ads.css?v=20261125-marquee-highlight">
   <!-- UI UX Pro Max design system skin (design-system/dennis-agentic-os/MASTER.md) -->
   <link rel="stylesheet" href="css/theme-uiuxpro.css?v=20261112-uupm1">
-  <link rel="stylesheet" href="css/cosmos.css?v=20261125-integrations1">
+  <link rel="stylesheet" href="css/cosmos.css?v=20261125-switchchannel1">
   <link rel="stylesheet" href="css/voice-picker.css?v=20261123-voice-live">
 </head>
 <body class="bg-[#060913] text-slate-100 h-screen overflow-hidden flex flex-col font-sans select-none">
@@ -1547,7 +1547,6 @@
           <aside class="collart-sidebar" id="studio-ads-sidebar">
             <div class="collart-side-top">
               <nav class="collart-side-nav">
-                <button type="button" class="collart-side-item" data-studio-tab="create" data-nav-key="create"><i data-lucide="pen-line" class="w-4 h-4"></i><span>Create</span></button>
                 <button type="button" class="collart-side-item is-active" data-studio-tab="fashion" data-nav-key="generate"><i data-lucide="sparkles" class="w-4 h-4"></i><span>Generate</span></button>
                 <button type="button" class="collart-side-item" data-studio-tab="assets" data-nav-key="assets"><i data-lucide="folder" class="w-4 h-4"></i><span>Assets</span></button>
                 <button type="button" class="collart-side-item" data-studio-subtab="library" data-nav-key="library"><i data-lucide="library" class="w-4 h-4"></i><span>Library</span></button>
@@ -2097,6 +2096,25 @@
               <div id="studio-registry" class="studio-registry"><p class="studio-setup-status">Loading registry…</p></div>
             </section>
 
+            <section class="studio-setup-card glass-panel" id="studio-shopee-card">
+              <div class="studio-setup-head">
+                <div class="studio-setup-title"><i data-lucide="shopping-bag" class="w-4 h-4 text-orange-300"></i>Shopee connector</div>
+                <span id="studio-shopee-state" class="studio-shopee-state">checking…</span>
+              </div>
+              <p class="studio-setup-copy">Connect your Shopee Affiliate Open API account so Ads Studio can pull product images straight into the five-step workflow. The App ID and Secret are stored server-side with owner-only permissions and never returned to this page.</p>
+              <div id="studio-shopee-detail" class="studio-setup-status">Loading Shopee status…</div>
+              <label class="studio-field"><span>App ID</span><input id="studio-shopee-app-id" type="text" autocomplete="off" spellcheck="false" placeholder="Shopee Affiliate App ID"></label>
+              <label class="studio-field"><span>Secret (write-only)</span><input id="studio-shopee-secret" type="password" autocomplete="new-password" spellcheck="false" placeholder="Shopee Affiliate secret"></label>
+              <label class="studio-field"><span>Endpoint (optional; unconfirmed PH default)</span><input id="studio-shopee-endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="https://open-api.affiliate.shopee.ph/graphql"></label>
+              <div class="studio-setup-actions">
+                <button id="studio-shopee-save" class="studio-btn" type="button">Save credentials</button>
+                <button id="studio-shopee-refresh" class="studio-btn studio-btn-ghost" type="button">Refresh status</button>
+                <button id="studio-shopee-open-products" class="studio-btn studio-btn-ghost" type="button">Open Step 2</button>
+              </div>
+              <p id="studio-shopee-message" class="studio-setup-message"></p>
+              <p id="studio-shopee-catalog" class="studio-setup-copy">No Shopee catalog loaded yet.</p>
+            </section>
+
             <section class="studio-setup-card glass-panel">
               <div class="studio-setup-title"><i data-lucide="terminal" class="w-4 h-4 text-amber-300"></i>Optional MCP connector <span class="studio-badge">experimental</span></div>
               <p class="studio-setup-copy">Runs a local stdio MCP server (<code>higgsfield-mcp-unified</code>) as a secondary provider. The official API stays the default. The command is spawned by this backend; only configure servers you trust.</p>
@@ -2200,6 +2218,28 @@
           <section id="step-2-content" class="collart-step hidden">
             <h1 class="collart-h1">Step 2: Product/Props <em class="collart-optional">optional</em></h1>
             <p class="collart-note">Upload product/props images — or upload raw product photos and prompt the model to build a product/prop sheet. Click any uploaded or generated image to select it for the next steps. Skip this step if your model photos already show the product.</p>
+
+            <div class="collart-card collart-shopee" id="shopee-import">
+              <div class="collart-shopee-head">
+                <div>
+                  <label class="collart-label">Source from Shopee</label>
+                  <p class="collart-hint">Pull a saved or live Shopee affiliate offer's product image into this ad. Nothing is generated until you press Generate Product Sheet.</p>
+                </div>
+                <span id="shopee-import-state" class="collart-shopee-state">checking…</span>
+              </div>
+              <div class="collart-shopee-toolbar">
+                <input id="shopee-import-query" type="search" autocomplete="off" spellcheck="false"
+                  placeholder="Search your Shopee catalog (e.g. running shoes)…" aria-label="Search Shopee products">
+                <button id="shopee-import-search" type="button" class="collart-btn">
+                  <i data-lucide="search" class="w-4 h-4"></i><span>Search Shopee</span>
+                </button>
+                <button id="shopee-import-open-setup" type="button" class="collart-btn-soft" data-studio-tab="setup">
+                  <i data-lucide="settings-2" class="w-3.5 h-3.5"></i><span>Provider Setup</span>
+                </button>
+              </div>
+              <p id="shopee-import-message" class="collart-hint"></p>
+              <div id="shopee-import-results" class="collart-shopee-results"></div>
+            </div>
 
             <div class="collart-productsplit">
               <!-- Left: upload box -->
@@ -2455,18 +2495,6 @@
 
           <!-- Floating per-image action menu (⋯ on preset / generated model cards) -->
           <div id="fashion-kebab-menu" class="collart-kebabmenu hidden" role="menu"></div>
-
-          <!-- Confirmation modal for model actions (select / delete / add to presets) -->
-          <div id="fashion-modal" class="collart-modal hidden" role="dialog" aria-modal="true" aria-labelledby="fashion-modal-title">
-            <div class="collart-modal-card">
-              <h3 id="fashion-modal-title">Are you sure?</h3>
-              <p id="fashion-modal-message"></p>
-              <div class="collart-modal-actions">
-                <button id="fashion-modal-cancel" type="button" class="collart-btn-soft">Cancel</button>
-                <button id="fashion-modal-confirm" type="button" class="collart-btn">Confirm</button>
-              </div>
-            </div>
-          </div>
         </div>
         <!-- ============ Assets dashboard (Creations / Uploads) ============ -->
         <div id="studio-panel-assets" class="studio-panel studio-panel-assets hidden">
@@ -2481,6 +2509,34 @@
             <button type="button" data-asset-tag="clothes">Clothes</button>
             <button type="button" data-asset-tag="videos">Videos</button>
             <button type="button" data-asset-tag="scene">Scene Images</button>
+          </div>
+
+          <!-- Selection / highlight / sort / delete toolbar (shared by the
+               Creations and Uploads pages) -->
+          <div class="collart-assets-toolbar" id="assets-toolbar">
+            <label class="collart-asset-selectall" title="Select every item on this page">
+              <input type="checkbox" id="assets-select-all">
+              <span>Select All</span>
+            </label>
+            <span id="assets-selection-count" class="collart-assets-count" hidden></span>
+            <button type="button" id="assets-clear-highlights" class="collart-assets-clear hidden"
+                    title="Remove every highlight">
+              <i data-lucide="eraser" class="w-3 h-3"></i><span>Clear highlight</span>
+            </button>
+            <div class="collart-assets-toolbar-spacer"></div>
+            <label class="collart-assets-sort">
+              <span>Sort</span>
+              <select id="assets-sort" title="Sort assets">
+                <option value="newest" selected>Newest first</option>
+                <option value="oldest">Oldest first</option>
+                <option value="name-asc">Name A–Z</option>
+                <option value="name-desc">Name Z–A</option>
+              </select>
+            </label>
+            <button type="button" id="assets-delete" class="collart-assets-delete" disabled
+                    title="Delete every selected and highlighted item">
+              <i data-lucide="trash-2" class="w-3.5 h-3.5"></i><span>Delete</span>
+            </button>
           </div>
 
           <div id="assets-creations-content" class="collart-assetbody">
@@ -2509,129 +2565,18 @@
           <div id="preset-page-grid" class="collart-grid"></div>
         </div>
 
-        <!-- ============ Ads Create: structured brief -> Generate handoff ============ -->
-        <div id="studio-panel-create" class="studio-panel studio-panel-create hidden">
-          <h1 class="collart-h1">Ads Create</h1>
-          <p class="collart-note">Compose a reviewable creative brief from the active Ads template. Nothing renders or publishes until you continue in Generate.</p>
-
-          <!-- Agent + Model live at the top (Workspace pattern, shared with
-               the Generate tab). The Model menu lists the agent's own
-               provider first, then integrated custom providers, then the
-               generation engines that render the images and videos. -->
-          <div id="adc-runtime" class="fashion-runtime-row" aria-label="Agent and generation model">
-            <div class="fashion-runtime-field">
-              <span class="fashion-runtime-label">Agent</span>
-              <div class="fashion-runtime-anchor">
-                <button id="adc-agent-btn" type="button" class="fashion-runtime-btn" title="Build agent" disabled>
-                  <i data-lucide="bot" class="w-3.5 h-3.5 text-cyan-300"></i>
-                  <span id="adc-agent-label" class="truncate">Agent: —</span>
-                  <i data-lucide="chevron-down" class="w-3 h-3 text-slate-500"></i>
-                </button>
-                <div id="adc-agent-menu" class="ws-menu fashion-runtime-menu hidden">
-                  <div class="ws-menu-title">Agents</div>
-                  <div id="adc-agent-options" class="max-h-56 overflow-y-auto"></div>
-                </div>
-              </div>
-              <p class="fashion-runtime-hint">Runs Studio tools and workflows.</p>
-            </div>
-            <div class="fashion-runtime-field">
-              <span class="fashion-runtime-label">Model <em id="adc-runtime-step">create</em></span>
-              <div class="fashion-runtime-anchor">
-                <button id="adc-model-btn" type="button" class="fashion-runtime-btn" title="Generation model" disabled>
-                  <i data-lucide="cpu" class="w-3.5 h-3.5 text-fuchsia-300"></i>
-                  <span id="adc-model-label" class="truncate">Model: —</span>
-                  <i data-lucide="chevron-down" class="w-3 h-3 text-slate-500"></i>
-                </button>
-                <div id="adc-model-menu" class="ws-menu fashion-runtime-menu hidden">
-                  <div class="ws-menu-title flex items-center justify-between">
-                    <span>Models by provider</span>
-                    <button id="adc-model-refresh" type="button" class="ws-icon-btn" title="Refresh providers and models"><i data-lucide="refresh-cw" class="w-3 h-3"></i></button>
-                  </div>
-                  <div class="px-1.5 pb-1">
-                    <input id="adc-model-search" type="text" aria-label="Search Ads Studio models" placeholder="Search models…" autocomplete="off" spellcheck="false" class="w-full bg-[#0b1226] border border-[#22304f] rounded-lg px-2 py-1 text-[11px] text-slate-200 placeholder-slate-600 outline-none focus:border-cyan-500/60">
-                  </div>
-                  <div id="adc-model-options" class="max-h-72 overflow-y-auto"></div>
-                </div>
-              </div>
-              <p id="adc-runtime-kind" class="fashion-runtime-hint">Agent models on top · generation engines below.</p>
+        <!-- Confirmation modal shared by every Studio panel (model actions in
+             Generate, asset deletion in Assets, etc.). Lives at the view
+             level so it stays visible on tabs whose own panel is hidden. -->
+        <div id="fashion-modal" class="collart-modal hidden" role="dialog" aria-modal="true" aria-labelledby="fashion-modal-title">
+          <div class="collart-modal-card">
+            <h3 id="fashion-modal-title">Are you sure?</h3>
+            <p id="fashion-modal-message"></p>
+            <div class="collart-modal-actions">
+              <button id="fashion-modal-cancel" type="button" class="collart-btn-soft">Cancel</button>
+              <button id="fashion-modal-confirm" type="button" class="collart-btn">Confirm</button>
             </div>
           </div>
-
-          <div class="adc-grid">
-            <section class="adc-card">
-              <h2>1 · Product</h2>
-              <label class="adc-field"><span>Product from the Product Backlog</span>
-                <select id="adc-product"><option value="">Enter a product manually</option></select>
-              </label>
-              <p class="adc-or">or enter it manually</p>
-              <div class="adc-row">
-                <label class="adc-field"><span>Product name</span><input id="adc-name" maxlength="200" placeholder="Floral midi dress"></label>
-                <label class="adc-field"><span>Merchant</span><input id="adc-merchant" maxlength="160" placeholder="Shopee"></label>
-              </div>
-              <div class="adc-row">
-                <label class="adc-field"><span>Price</span><input id="adc-price" type="number" min="0" step="0.01" placeholder="899"></label>
-                <label class="adc-field"><span>Currency</span><input id="adc-currency" maxlength="8" value="PHP"></label>
-              </div>
-              <div class="adc-row">
-                <label class="adc-field"><span>Category</span><input id="adc-category" maxlength="160" placeholder="Dresses"></label>
-                <label class="adc-field"><span>Target audience</span><input id="adc-audience" maxlength="600" placeholder="Women 18-35"></label>
-              </div>
-              <label class="adc-field"><span>Product description</span><textarea id="adc-description" rows="2" maxlength="4000" placeholder="Breathable floral midi dress with a fitted bodice."></textarea></label>
-              <label class="adc-field"><span>Product URL</span><input id="adc-url" maxlength="1000" placeholder="https://…"></label>
-            </section>
-
-            <section class="adc-card">
-              <h2>2 · Creative direction</h2>
-              <label class="adc-field"><span>Instruction</span><textarea id="adc-instruction" rows="4" maxlength="4000" placeholder="Create a 15-second try-on video for TikTok with a hook in the first 2 seconds."></textarea></label>
-              <div class="adc-row">
-                <label class="adc-field"><span>Duration (seconds)</span><input id="adc-duration" type="number" min="5" max="180" value="15"></label>
-                <label class="adc-field"><span>Target platforms</span><input id="adc-platforms" maxlength="300" placeholder="TikTok, Instagram Reels"></label>
-              </div>
-              <label class="adc-field"><span>Creative style override (optional)</span><input id="adc-style" maxlength="500" placeholder="Warm natural daylight; mirror try-on."></label>
-              <label class="adc-check"><input type="checkbox" id="adc-sponsored"> Sponsored content (adds a disclosure)</label>
-
-              <div class="adc-affiliate">
-                <h3>Affiliate destination</h3>
-                <p>Only record a link you have already validated. Unvalidated links are excluded from the brief.</p>
-                <label class="adc-check"><input type="checkbox" id="adc-aff-validated"> This affiliate link is validated</label>
-                <div class="adc-row">
-                  <label class="adc-field"><span>Program</span><input id="adc-aff-program" maxlength="200" placeholder="Shopee Affiliate"></label>
-                  <label class="adc-field"><span>Tracking URL</span><input id="adc-aff-url" maxlength="1000" placeholder="https://…"></label>
-                </div>
-              </div>
-
-              <div class="adc-actions">
-                <button id="adc-compose" type="button" class="collart-btn">Compose brief</button>
-                <span class="adc-hint">The brief composes locally from the active template.</span>
-              </div>
-              <p id="adc-error" class="adc-error hidden"></p>
-            </section>
-          </div>
-
-          <section id="adc-preview" class="adc-card adc-preview hidden">
-            <div class="adc-preview-head">
-              <h2>3 · Review the handoff</h2>
-              <span id="adc-preview-badge" class="adc-badge">Draft</span>
-            </div>
-            <div id="adc-preview-meta" class="adc-meta"></div>
-            <div id="adc-preview-disclosures" class="adc-disclosures"></div>
-            <pre id="adc-preview-prompt" class="adc-prompt"></pre>
-            <div class="adc-actions">
-              <button id="adc-handoff" type="button" class="collart-btn" data-cta>Send to Generate</button>
-              <button id="adc-copy" type="button" class="collart-btn-soft">Copy prompt</button>
-              <button id="adc-discard" type="button" class="collart-btn-soft">Discard</button>
-              <span class="adc-hint">Creates a draft Ads project and loads the prompt into Generate. No render is started.</span>
-            </div>
-            <p id="adc-preview-note" class="adc-hint"></p>
-          </section>
-
-          <section class="adc-card">
-            <div class="adc-preview-head">
-              <h2>Recent briefs</h2>
-              <span id="adc-brief-count" class="adc-badge">0</span>
-            </div>
-            <div id="adc-briefs" class="adc-briefs"></div>
-          </section>
         </div>
 
       </div><!-- /collart-content -->
@@ -4404,16 +4349,16 @@
   <script defer src="js/hermes.js?v=20261018-hermes3"></script>
   <script defer src="js/studioState.js?v=20261023-studio6"></script>
   <script defer src="js/studioTemplates.js?v=20261112-registry"></script>
-  <script defer src="js/studio.js?v=20261120-provider-toggle-fix"></script>
-  <script defer src="js/studioFashion.js?v=20261120-provider-toggle-fix"></script>
-  <script defer src="js/studioWorkspaceState.js?v=20261112-yt-phase2"></script>
+  <script defer src="js/studio.js?v=20261125-marquee-highlight"></script>
+  <script defer src="js/studioFashion.js?v=20261125-marquee-highlight"></script>
+  <script defer src="js/studioShopee.js?v=20261126-shopee1"></script>
+  <script defer src="js/studioWorkspaceState.js?v=20261125-marquee-highlight"></script>
   <script defer src="js/studioTooltips.js?v=20261120-tooltips1"></script>
   <script defer src="js/studioYoutube.js?v=20261120-tooltips1"></script>
   <script defer src="js/studioWorkspaces.js?v=20261112-yt-phase2"></script>
-  <script defer src="js/cosmosState.js?v=20261125-integrations1"></script>
-  <script defer src="js/cosmosGenesis.js?v=20261120-cosmos2"></script>
-  <script defer src="js/cosmosDashboard.js?v=20261125-integrations1"></script>
-  <script defer src="js/studioCreate.js?v=20261115-cosmos1"></script>
+  <script defer src="js/cosmosState.js?v=20261204-channelstatus1"></script>
+  <script defer src="js/cosmosGenesis.js?v=20261125-marquee-highlight"></script>
+  <script defer src="js/cosmosDashboard.js?v=20261125-switchchannel1"></script>
   <script defer src="js/skill-builder.js?v=20261120-model-groups"></script>
   <script defer src="vendor/marked.min.js"></script>
   <script defer src="js/plugins.js?v=20261023-repo1"></script>

@@ -90,6 +90,28 @@ class PermissionsTestCase(unittest.TestCase):
         self.assertEqual(calls, [{"title": "x", "__approval_id__": record["id"]}])
         self.assertTrue(permissions.approval_decided(record["id"]))
 
+    def test_executor_sees_approval_as_decided_before_dispatch(self):
+        # Regression: approval-gated executors verify the approval state at call
+        # time. Dispatch must happen AFTER the record is marked approved, or
+        # every integration write fails closed with ``approval_required``.
+        seen = {}
+
+        def executor(args):
+            seen["approved_at_call"] = permissions.approval_decided(
+                args.get("__approval_id__")
+            )
+            return {"ok": True}
+
+        permissions.register_executor("composio.youtube.channel_settings", executor)
+        record = permissions.request_approval(
+            "composio.youtube.channel_settings", {"id": "x"}, {"action": "update"}
+        )
+        decided = studio_tools.StudioTools(None, None, approvals=self.approvals).decide(
+            record["id"], "approve"
+        )
+        self.assertEqual(decided["status"], "approved")
+        self.assertTrue(seen["approved_at_call"])
+
     def test_rejection_never_executes(self):
         calls = []
         permissions.register_executor(

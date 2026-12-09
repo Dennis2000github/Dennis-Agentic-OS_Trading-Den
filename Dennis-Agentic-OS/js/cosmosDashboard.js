@@ -23,8 +23,8 @@
     competitors: null,
     modalSubmit: null,
     toastTimer: null,
-    // Shared router session link, disclosed only on an explicit owner click.
-    youtubeLink: null,
+    // Unified Switch Channel directory (saved channels from every connector).
+    savedChannels: [],
     // Owner preset choices for the open Refine/Reject modal (learning loop).
     presetChoice: null,
     // Poll timer that follows an autonomous top-up after a draft.
@@ -198,6 +198,19 @@
         return null;
       }
       return loadAgent(S.state.activeAgent);
+    }).then(function () {
+      // The saved active channel wins (Switch Channel is "set active only").
+      // Without one, fall back to the Direct Google OAuth live identity.
+      return loadSavedChannels().then(function (data) {
+        if (data && data.active) {
+          C.mergeYoutubeChannel(S.state, data.active);
+          return data.active;
+        }
+        return api(liveChannelEndpoint(false)).then(function (live) {
+          C.mergeYoutubeChannel(S.state, live);
+          return live;
+        }).catch(function () { return null; });
+      }).catch(function () { return null; });
     }).then(function () {
       // QUASAR's YouTube domain hosts the migrated research workflows.
       if (S.state.activeAgent === "quasar") return fetchResearch();
@@ -437,12 +450,12 @@
 
   function channelChip(agent) {
     // YouTube division: editorial channel profile + live connected identity.
-    // Connection state comes only from the shared integration router; the
-    // seeded Studio profile is never presented as proof of a live connection.
+    // Connection state comes from Direct Google OAuth; the seeded Studio
+    // profile is never presented as proof of a live connection.
     var live = C.youtubeChannel(S.state);
     var connected = live.status === "connected";
     var detail = connected
-      ? (live.handle || "connected via Composio")
+      ? (live.handle || live.provider_label || "connected")
       : C.youtubeChannelStatusLabel(S.state);
     var channels = S.state.config.channels || [];
     var activeId = S.state.config.activeYoutubeChannelId;
@@ -457,14 +470,14 @@
       );
     }
     var title = connected
-      ? ("Live channel: " + live.name)
-      : (live.error || "The connected YouTube channel could not be read.");
+      ? ("Active channel: " + live.name + (live.provider_label ? " via " + live.provider_label : ""))
+      : (live.error || "Use Switch Channel to pick a saved channel or connect a new one.");
     return [
       '<div class="cosmos-platform-chip' + (connected ? " is-on" : "") + '" title="' + attr(title) + '">',
       '  <span class="cosmos-platform-dot"></span>',
       '  <span class="cosmos-platform-copy"><b>' + esc(connected ? live.name : "Connected YouTube channel") + "</b><em>" +
         esc(detail) + "</em></span>",
-      '  <button type="button" class="cosmos-btn is-ghost" data-cosmos-channel-register>Register profile</button>',
+      '  <button type="button" class="cosmos-btn is-ghost" data-cosmos-channel-switch>Switch Channel</button>',
       "</div>"
     ].concat(rows).join("\n");
   }
@@ -484,16 +497,16 @@
   }
 
   function youtubeActionChip(agent, live) {
-    // ANDROMEDA owns the compact connect/refresh action; every other agent
-    // only reads the shared identity. The flow never auto-opens the link.
+    // ANDROMEDA owns the compact channel action; every other agent only reads
+    // the shared identity. The flow is Direct Google OAuth, not Composio.
     if (C.normalizeAgent(agent.id) !== "andromeda") return youtubeStateChip(live);
     var connected = live.status === "connected";
     return [
       '<button type="button" class="cosmos-youtube-link-chip' + (connected ? " is-on" : "") +
         '" data-cosmos-youtube-link title="' +
-        attr(connected ? "Refresh the connected YouTube channel" : "Disclose the shared YouTube session connect link") + '">',
+        attr(connected ? "Switch or refresh the active YouTube channel" : "Switch Channel — pick a saved channel or connect a new one") + '">',
       '  <span class="cosmos-platform-dot"></span>',
-      "  " + (connected ? "Refresh" : "Connect"),
+      "  " + (connected ? "Switch Channel" : "Connect"),
       "</button>"
     ].join("");
   }
@@ -1442,14 +1455,19 @@
     });
   }
 
+  // Live channel identity comes from Direct Google OAuth, never from Composio.
+  function liveChannelEndpoint(refresh) {
+    return "/api/cosmos/genesis/publishing/youtube/channel" + (refresh ? "?refresh=1" : "");
+  }
+
   function refreshYouTubeChannel() {
-    return api("/api/integrations/youtube/channel?refresh=1").then(function (data) {
+    return api(liveChannelEndpoint(true)).then(function (data) {
       C.mergeYoutubeChannel(S.state, data);
       render();
       if (data && data.status === "connected") {
         toast("Live channel loaded: " + data.name);
       } else {
-        toast(C.youtubeChannelStatusLabel(S.state) + " — the title stays on YouTube Intelligence until a live read succeeds.", "warn");
+        toast((data && data.error) || C.youtubeChannelStatusLabel(S.state), "warn");
       }
       return data || {};
     }).catch(function (err) {
@@ -1458,45 +1476,122 @@
     });
   }
 
-  function openExplicitYouTubeLink() {
-    // Explicit second step only: nothing opens when the link is disclosed.
-    var link = S.youtubeLink;
-    if (!link || !/^https:\/\/connect\.composio\.dev\/link\//.test(link)) {
-      toast("Refusing to open an unexpected connect link.", "warn");
-      return;
-    }
-    window.open(link, "_blank", "noopener,noreferrer");
-    toast("Connect link opened. Return here and refresh after completing it.");
+  function savedChannelsEndpoint() {
+    return "/api/cosmos/genesis/publishing/youtube/saved-channels";
   }
 
-  function openYouTubeSessionModal() {
-    return api("/api/integrations/youtube/session/link", { method: "POST", body: {} })
-      .then(function (data) {
-        var link = data && (data.redirect_url || (data.session && data.session.redirect_url));
-        if (!link) {
-          toast("The shared router returned no connect link.", "warn");
-          return null;
-        }
-        S.youtubeLink = link;
-        var body = [
-          '<p class="cosmos-muted">ANDROMEDA uses the same shared YouTube connection as Settings. Open the link explicitly, finish the session binding, then refresh the channel.</p>',
-          '<div class="cosmos-youtube-link">' + esc(link) + "</div>",
-          '<button type="button" class="cosmos-btn is-ghost" data-cosmos-youtube-open>Open connect link</button>'
-        ].join("\n");
-        openModal("Connect YouTube", body, "Refresh channel", function () {
-          return refreshYouTubeChannel().then(function (live) {
-            if (!live || live.status !== "connected") {
-              throw new Error("Still not connected — complete the link before refreshing.");
-            }
-            return live;
-          });
+  function loadSavedChannels() {
+    return api(savedChannelsEndpoint()).then(function (data) {
+      S.savedChannels = (data && data.channels) || [];
+      return data || { channels: [], active: null };
+    });
+  }
+
+  function applySavedChannel(channel) {
+    if (!channel) return;
+    C.mergeYoutubeChannel(S.state, channel);
+    render();
+  }
+
+  function openSwitchChannelModal() {
+    // Saved channels from every connector, with "Connect New Channel" at the
+    // bottom of the dropdown. Selecting a saved channel only sets it active.
+    return loadSavedChannels().then(function (data) {
+      var channels = S.savedChannels || [];
+      var activeId = (data && data.active && data.active.id) || null;
+      var options = channels.length
+        ? channels.map(function (channel) {
+          var isActive = channel.id === activeId;
+          return [
+            '<button type="button" class="cosmos-channel-option' + (isActive ? " is-active" : "") +
+              '" data-cosmos-channel-id="' + attr(channel.id) + '">',
+            '  <span class="cosmos-channel-option-mark">' + (isActive ? "●" : "○") + "</span>",
+            '  <span class="cosmos-channel-option-copy"><b>' + esc(channel.name || "Unnamed channel") + "</b>",
+            '    <em>' + esc(channel.provider_label || channel.provider || "connector") +
+              (channel.handle ? " · " + esc(channel.handle) : "") + "</em></span>",
+            "</button>"
+          ].join("");
+        }).join("")
+        : '<div class="cosmos-channel-empty">No channels saved yet. Connect one below.</div>';
+      var body = [
+        '<p class="cosmos-modal-note">Choose a previously connected YouTube channel. '
+          + 'Switching is instant — it does not re-authenticate.</p>',
+        '<div class="cosmos-channel-dropdown">' + options +
+          '<button type="button" class="cosmos-channel-new" data-cosmos-channel-new>+ Connect New Channel</button>' +
+          "</div>"
+      ].join("\n");
+      openModal("Switch Channel", body, "Close", function () { return null; });
+
+      Array.prototype.forEach.call(document.querySelectorAll("[data-cosmos-channel-id]"), function (row) {
+        row.addEventListener("click", function () {
+          var id = row.getAttribute("data-cosmos-channel-id");
+          api(savedChannelsEndpoint() + "/active", { method: "POST", body: { id: id } })
+            .then(function (result) {
+              applySavedChannel(result && result.channel);
+              closeModal();
+              toast("Switched to " + ((result && result.channel && result.channel.name) || "channel") + ".");
+            })
+            .catch(function (err) { modalError(err.message || String(err)); });
         });
-        return data;
-      })
-      .catch(function (err) {
-        toast(err.message || String(err), "warn");
-        throw err;
       });
+      var newButton = document.querySelector("[data-cosmos-channel-new]");
+      if (newButton) {
+        newButton.addEventListener("click", function () { openConnectNewChannelModal(); });
+      }
+      return data;
+    }).catch(function (err) {
+      toast(err.message || String(err), "warn");
+      throw err;
+    });
+  }
+
+  function openConnectNewChannelModal() {
+    // Three connectors, owner picks explicitly. Nothing auto-opens until a
+    // connector button is clicked.
+    var body = [
+      '<p class="cosmos-modal-note">Connect a YouTube channel using the connector you already use. '
+        + 'The channel is added to the Switch Channel list.</p>',
+      '<div id="cosmos-modal-error" class="cosmos-error hidden"></div>',
+      '<div class="cosmos-connector-choices">',
+      '  <button type="button" class="cosmos-btn" data-cosmos-connector="composio">Composio connector</button>',
+      '  <button type="button" class="cosmos-btn" data-cosmos-connector="google">Direct Google OAuth</button>',
+      '  <button type="button" class="cosmos-btn" data-cosmos-connector="youtube-login">YouTube login account</button>',
+      "</div>"
+    ].join("\n");
+    openModal("Connect New Channel", body, "Done", function () {
+      // A completed Composio session is discovered through the live channel
+      // read, which also records it in the unified saved list.
+      return api("/api/integrations/youtube/channel?refresh=1")
+        .catch(function () { return null; })
+        .then(function () { return loadSavedChannels(); })
+        .then(function (data) {
+          var active = data && data.active;
+          if (active) applySavedChannel(active);
+          render();
+        });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-cosmos-connector]"), function (button) {
+      button.addEventListener("click", function () {
+        startConnector(button.getAttribute("data-cosmos-connector"));
+      });
+    });
+  }
+
+  function startConnector(kind) {
+    var endpoints = {
+      composio: "/api/integrations/youtube/session/link",
+      google: "/api/cosmos/genesis/publishing/youtube/authorize",
+      "youtube-login": "/api/cosmos/genesis/publishing/youtube/login"
+    };
+    var endpoint = endpoints[kind];
+    if (!endpoint) return;
+    api(endpoint, { method: "POST", body: {} }).then(function (data) {
+      var link = data && (data.authorization_url || data.redirect_url ||
+        (data.session && data.session.redirect_url));
+      if (!link) throw new Error("The connector returned no authorization link.");
+      window.open(link, "youtube-channel-connect", "width=560,height=720");
+      toast("Connector opened. Finish authorization, then click Done to refresh the channel list.");
+    }).catch(function (err) { modalError(err.message || String(err)); });
   }
 
   function findRecommendation(recommendationId) {
@@ -1857,13 +1952,9 @@
         var modeButton = button.getAttribute("data-cosmos-mode");
         if (modeButton) return setAutonomyMode(button.getAttribute("data-cosmos-division"), modeButton);
         if (button.hasAttribute("data-cosmos-platform-shopee")) return openShopeeModal();
+        if (button.hasAttribute("data-cosmos-channel-switch")) return openSwitchChannelModal();
         if (button.hasAttribute("data-cosmos-channel-register")) return openChannelRegisterModal();
-        if (button.hasAttribute("data-cosmos-youtube-link")) {
-          var liveChannel = C.youtubeChannel(S.state);
-          return liveChannel.status === "connected"
-            ? refreshYouTubeChannel()
-            : openYouTubeSessionModal();
-        }
+        if (button.hasAttribute("data-cosmos-youtube-link")) return openSwitchChannelModal();
         var preset = button.getAttribute("data-cosmos-preset");
         if (preset) {
           S.presetChoice = S.presetChoice === preset ? null : preset;
@@ -1901,9 +1992,6 @@
     if (modal) {
       modal.addEventListener("click", function (event) {
         if (event.target === modal) closeModal();
-        var openLink = event.target && event.target.closest
-          ? event.target.closest("[data-cosmos-youtube-open]") : null;
-        if (openLink) openExplicitYouTubeLink();
       });
       var close = $("cosmos-modal-close");
       var cancel = $("cosmos-modal-cancel");

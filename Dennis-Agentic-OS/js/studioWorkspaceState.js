@@ -13,8 +13,9 @@
   // relies on them.
   // The Product Backlog lives in COSMOS only (single authoritative
   // interface); the five-step Generate workflow remains the default Ads
-  // landing section.
-  var ADS_SECTIONS = ["fashion", "create", "assets", "library", "playlists", "preset", "history", "setup"];
+  // landing section. The Create brief workspace was removed — its panel,
+  // script and backend routes are gone.
+  var ADS_SECTIONS = ["fashion", "assets", "library", "playlists", "preset", "history", "setup"];
 
   // YouTube Studio sections. Topic Backlog, Publishing and YouTube
   // Intelligence are consolidated into COSMOS (backlog + QUASAR + GENESIS);

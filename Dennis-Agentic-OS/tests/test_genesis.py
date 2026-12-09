@@ -26,7 +26,6 @@ from backend import genesis_api  # noqa: E402
 from backend import genesis_publish as publish  # noqa: E402
 from backend import genesis_render as render  # noqa: E402
 from backend import genesis_store as store  # noqa: E402
-from backend import studio_create  # noqa: E402
 from backend import studio_media  # noqa: E402
 from backend import studio_workspaces  # noqa: E402
 from backend import youtube_common  # noqa: E402
@@ -49,7 +48,6 @@ class GenesisTestBase(unittest.TestCase):
             mock.patch.object(store, "PUBLICATIONS_FILE", os.path.join(self.dir, "genesis", "publications.json")),
             mock.patch.object(store, "TOKENS_FILE", os.path.join(self.dir, "genesis", "oauth-tokens.json")),
             mock.patch.object(store, "TMP_DIR", os.path.join(self.dir, "genesis", "tmp")),
-            mock.patch.object(studio_create, "BRIEFS_FILE", os.path.join(self.dir, "studio", "ads", "create-briefs.json")),
             mock.patch.object(studio_workspaces, "WORKSPACES_FILE", os.path.join(self.dir, "studio", "workspaces.json")),
             mock.patch.object(studio_workspaces, "WORKSPACES_DIR", os.path.join(self.dir, "studio", "workspaces")),
             mock.patch.object(youtube_common, "YOUTUBE_DIR", os.path.join(self.dir, "studio", "youtube")),
@@ -72,18 +70,6 @@ class GenesisTestBase(unittest.TestCase):
         })
         ads_backlog.set_status(product["id"], "approved")
         return ads_backlog.get_product(product["id"])
-
-    def _approved_ads_brief(self, name="Floral dress ad"):
-        """Create a brief, hand it off, and approve the Studio project."""
-        created = studio_create.create_brief({
-            "instruction": "Make a short product ad.",
-            "product": {"name": name, "merchant": "Shopee", "product_url": "https://example.test/p/1"},
-            "target_platforms": ["meta_ads"],
-        })
-        brief = created["brief"]
-        handed = studio_create.handoff(brief["id"])
-        studio_workspaces.update_project("ads", handed["project"]["id"], {"status": "approved"})
-        return studio_create.get_brief(brief["id"])["brief"], handed["project"]
 
     def _approved_studio_project(self, workspace="youtube", **extra):
         payload = {
@@ -183,43 +169,6 @@ class IntakeTests(GenesisTestBase):
         })
         self.assertEqual(status, 400)
 
-    def test_handed_off_brief_with_approved_project_enters_production(self):
-        brief, project = self._approved_ads_brief()
-        status, body = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
-            "source_kind": "ads_brief", "source_id": brief["id"],
-        })
-        self.assertEqual(status, 201, body)
-        production = body["project"]
-        self.assertEqual(production["division"], "ads")
-        self.assertEqual(production["source"]["kind"], "ads_brief")
-        self.assertEqual(production["provenance"]["brief_id"], brief["id"])
-        self.assertEqual(production["provenance"]["studio_project_id"], project["id"])
-        self.assertEqual(studio_create.get_brief(brief["id"])["brief"]["status"], "in_production")
-        self.assertEqual(studio_workspaces.get_project("ads", project["id"])["status"], "in_progress")
-
-    def test_brief_without_handoff_cannot_enter_production(self):
-        created = studio_create.create_brief({
-            "instruction": "A draft brief.",
-            "product": {"name": "Draft product", "merchant": "Shopee"},
-        })
-        status, body = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
-            "source_kind": "ads_brief", "source_id": created["brief"]["id"],
-        })
-        self.assertEqual(status, 409)
-        self.assertEqual(body["code"], "not_eligible")
-
-    def test_brief_with_unapproved_studio_project_cannot_enter_production(self):
-        created = studio_create.create_brief({
-            "instruction": "A handed-off brief.",
-            "product": {"name": "Review product", "merchant": "Shopee"},
-        })
-        studio_create.handoff(created["brief"]["id"])
-        status, body = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
-            "source_kind": "ads_brief", "source_id": created["brief"]["id"],
-        })
-        self.assertEqual(status, 409)
-        self.assertIn("Approve", body["error"])
-
     def test_approved_studio_projects_enter_production(self):
         youtube = self._approved_studio_project(
             "youtube", channel_id="ytch_test", topic_id="ytt_1",
@@ -253,10 +202,10 @@ class IntakeTests(GenesisTestBase):
         self.assertEqual(status, 409)
         self.assertEqual(body["code"], "not_eligible")
 
-    def test_brief_and_its_project_cannot_both_enter_production(self):
-        brief, project = self._approved_ads_brief()
+    def test_project_and_its_production_cannot_duplicate(self):
+        project = self._approved_studio_project("ads")
         status, _ = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
-            "source_kind": "ads_brief", "source_id": brief["id"],
+            "source_kind": "ads_project", "source_id": project["id"],
         })
         self.assertEqual(status, 201)
         status, body = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
@@ -275,19 +224,18 @@ class QueueTests(GenesisTestBase):
         self.assertIn(approved["id"], ids)
         self.assertNotIn("draft-only", ids)
 
-    def test_queue_includes_briefs_and_studio_projects_with_context(self):
-        brief, _ = self._approved_ads_brief()
+    def test_queue_includes_studio_projects_with_context(self):
         youtube = self._approved_studio_project("youtube", channel_id="ytch_test")
+        ads = self._approved_studio_project("ads")
         result = genesis.queue()
         by_kind = {(row["source_kind"], row["source_id"]): row for row in result["queue"]}
-        self.assertIn(("ads_brief", brief["id"]), by_kind)
         self.assertIn(("youtube_project", youtube["id"]), by_kind)
-        brief_row = by_kind[("ads_brief", brief["id"])]
-        self.assertEqual(brief_row["origin"], "Ads Studio Create brief")
-        self.assertIn("Ads Studio project", brief_row["destination"])
+        self.assertIn(("ads_project", ads["id"]), by_kind)
         youtube_row = by_kind[("youtube_project", youtube["id"])]
         self.assertEqual(youtube_row["origin"], "YouTube Studio project")
         self.assertIn("ytch_test", youtube_row["destination"])
+        ads_row = by_kind[("ads_project", ads["id"])]
+        self.assertEqual(ads_row["origin"], "Ads Studio project")
 
     def test_queue_hides_sources_already_in_active_production(self):
         product = self._approved_product()
@@ -298,25 +246,24 @@ class QueueTests(GenesisTestBase):
         ids = [row["source_id"] for row in genesis.queue()["queue"]]
         self.assertNotIn(product["id"], ids)
 
-        brief, project = self._approved_ads_brief(name="Second product")
+        project = self._approved_studio_project("ads", title="Second production")
         status, _ = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
-            "source_kind": "ads_brief", "source_id": brief["id"],
+            "source_kind": "ads_project", "source_id": project["id"],
         })
         self.assertEqual(status, 201)
         queue_ids = [row["source_id"] for row in genesis.queue()["queue"]]
-        self.assertNotIn(brief["id"], queue_ids)
         self.assertNotIn(project["id"], queue_ids)
 
     def test_active_source_index_and_source_projects_are_cross_store(self):
-        brief, project = self._approved_ads_brief()
+        project = self._approved_studio_project("ads")
         status, body = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
-            "source_kind": "ads_brief", "source_id": brief["id"],
+            "source_kind": "ads_project", "source_id": project["id"],
         })
         self.assertEqual(status, 201)
         production = body["project"]
-        index = genesis.active_source_index("ads_brief")
-        self.assertEqual(index[brief["id"]]["id"], production["id"])
-        projects = genesis.source_projects("ads_brief", brief["id"])
+        index = genesis.active_source_index("ads_project")
+        self.assertEqual(index[project["id"]]["id"], production["id"])
+        projects = genesis.source_projects("ads_project", project["id"])
         self.assertEqual([item["id"] for item in projects], [production["id"]])
         self.assertEqual(projects[0]["provenance"]["studio_project_id"], project["id"])
 

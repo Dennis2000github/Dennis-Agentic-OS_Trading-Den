@@ -853,201 +853,6 @@
 }
 
 /* =====================================================================
-   Ads Studio · Create (scoped panel). The Product Backlog management
-   interface lives in COSMOS (css .cosmos-backlog-*).
-   ===================================================================== */
-#studio-panel-create {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 4px 2px 18px;
-}
-#studio-panel-create.hidden { display: none !important; }
-#studio-panel-create .adc-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  align-items: start;
-}
-#studio-panel-create .adc-card {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 14px;
-  border: 1px solid #1d2941;
-  border-radius: 14px;
-  background: linear-gradient(180deg, rgba(13, 20, 36, .94), rgba(8, 13, 24, .94));
-  min-width: 0;
-}
-#studio-panel-create .adc-card h2 {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 800;
-  color: #e5edf8;
-}
-#studio-panel-create .adc-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-#studio-panel-create .adc-field > span {
-  font: 600 9px/1.4 "JetBrains Mono", monospace;
-  letter-spacing: .1em;
-  text-transform: uppercase;
-  color: #8291ab;
-}
-#studio-panel-create .adc-field input,
-#studio-panel-create .adc-field textarea,
-#studio-panel-create .adc-field select {
-  width: 100%;
-  border: 1px solid #22304b;
-  border-radius: 9px;
-  background: #070c17;
-  color: #e5edf8;
-  padding: 8px 9px;
-  font-size: 11px;
-  line-height: 1.5;
-  outline: none;
-}
-#studio-panel-create .adc-field textarea { resize: vertical; }
-#studio-panel-create .adc-field input:focus,
-#studio-panel-create .adc-field textarea:focus,
-#studio-panel-create .adc-field select:focus {
-  border-color: rgba(56, 189, 248, .6);
-  box-shadow: 0 0 0 2px rgba(56, 189, 248, .1);
-}
-#studio-panel-create .adc-row { display: flex; gap: 8px; }
-#studio-panel-create .adc-row .adc-field { flex: 1; }
-#studio-panel-create .adc-or {
-  margin: 0;
-  font: 500 9px/1.4 "JetBrains Mono", monospace;
-  text-transform: uppercase;
-  letter-spacing: .12em;
-  color: #64748b;
-}
-#studio-panel-create .adc-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: #c7d3e3;
-}
-#studio-panel-create .adc-affiliate {
-  padding: 9px;
-  border: 1px solid #1f2c46;
-  border-radius: 10px;
-  background: rgba(6, 10, 19, .6);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-#studio-panel-create .adc-affiliate h3 { margin: 0; font-size: 10.5px; font-weight: 700; color: #c7d3e3; }
-#studio-panel-create .adc-affiliate p { margin: 0 0 2px; font-size: 9.5px; line-height: 1.55; color: #8291ab; }
-#studio-panel-create .adc-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-#studio-panel-create .adc-hint { font-size: 9.5px; line-height: 1.5; color: #8291ab; }
-#studio-panel-create .adc-error {
-  margin: 0;
-  padding: 7px 9px;
-  border-radius: 8px;
-  border: 1px solid rgba(248, 113, 113, .35);
-  background: rgba(127, 29, 29, .22);
-  color: #fecaca;
-  font-size: 10.5px;
-}
-#studio-panel-create .adc-error.hidden { display: none; }
-#studio-panel-create .adc-preview { grid-column: 1 / -1; }
-#studio-panel-create .adc-preview.hidden { display: none; }
-#studio-panel-create .adc-preview-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-#studio-panel-create .adc-badge {
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid #2a3750;
-  background: rgba(39, 47, 66, .6);
-  font: 600 9px/1.5 "JetBrains Mono", monospace;
-  color: #9aa8bd;
-  white-space: nowrap;
-}
-#studio-panel-create .adc-badge.is-ok { color: #86efac; border-color: rgba(34, 197, 94, .3); background: rgba(22, 101, 52, .28); }
-#studio-panel-create .adc-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-#studio-panel-create .adc-meta span {
-  padding: 3px 7px;
-  border-radius: 6px;
-  border: 1px solid #22304b;
-  background: rgba(13, 21, 38, .8);
-  font-size: 9.5px;
-  color: #a9b7cd;
-}
-#studio-panel-create .adc-disclosures { display: flex; flex-wrap: wrap; gap: 6px; }
-#studio-panel-create .adc-disclosures span {
-  padding: 3px 7px;
-  border-radius: 6px;
-  border: 1px dashed #34425f;
-  font: 500 9px/1.5 "JetBrains Mono", monospace;
-  color: #94a3b8;
-}
-#studio-panel-create .adc-prompt {
-  margin: 0;
-  max-height: 280px;
-  overflow: auto;
-  padding: 10px 11px;
-  border: 1px solid #22304b;
-  border-radius: 10px;
-  background: #050912;
-  color: #cdd8e8;
-  font: 400 10px/1.6 "JetBrains Mono", monospace;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-#studio-panel-create .adc-briefs { display: flex; flex-direction: column; gap: 7px; }
-#studio-panel-create .adc-brief {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 10px;
-  border: 1px solid #1d2941;
-  border-radius: 9px;
-  background: rgba(8, 13, 24, .78);
-}
-#studio-panel-create .adc-brief-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-#studio-panel-create .adc-brief-main b {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #e5edf8;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-#studio-panel-create .adc-brief-main em {
-  font: 400 9px/1.5 "JetBrains Mono", monospace;
-  font-style: normal;
-  color: #8291ab;
-}
-#studio-panel-create .adc-brief-actions { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
-#studio-panel-create .adc-brief-actions button {
-  padding: 4px 8px;
-  font-size: 9.5px;
-}
-#studio-panel-create .adc-empty {
-  padding: 11px;
-  border: 1px dashed #253450;
-  border-radius: 9px;
-  font-size: 10px;
-  line-height: 1.55;
-  color: #8291ab;
-}
-@media (max-width: 1080px) {
-  #studio-panel-create .adc-grid { grid-template-columns: minmax(0, 1fr); }
-  #studio-panel-create .adc-row { flex-direction: column; }
-}
-
-/* =====================================================================
    GENESIS · COSMOS production dashboard
    (system-level: production, render, quality review, publishing)
    ===================================================================== */
@@ -1596,6 +1401,60 @@
 #cosmos-view .cosmos-platform-copy b { font-size: 10.5px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #cosmos-view .cosmos-platform-copy em { font-style: normal; font: 400 9px/1.4 "JetBrains Mono", monospace; color: var(--cosmos-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #cosmos-view .cosmos-platform-chip .cosmos-btn { padding: 4px 9px; font-size: 9px; }
+
+/* ------------------------------------------------- Switch Channel menu */
+#cosmos-modal .cosmos-channel-dropdown {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid #22304b;
+  border-radius: 10px;
+  background: rgba(7, 12, 22, .85);
+}
+#cosmos-modal .cosmos-channel-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--cosmos-fg);
+  text-align: left;
+  cursor: pointer;
+}
+#cosmos-modal .cosmos-channel-option:hover { background: rgba(34, 211, 238, .08); border-color: rgba(34, 211, 238, .25); }
+#cosmos-modal .cosmos-channel-option.is-active { border-color: rgba(34, 197, 94, .45); background: rgba(34, 197, 94, .08); }
+#cosmos-modal .cosmos-channel-option-mark { flex: 0 0 12px; color: #22c55e; font-size: 11px; }
+#cosmos-modal .cosmos-channel-option-copy { display: flex; flex-direction: column; min-width: 0; }
+#cosmos-modal .cosmos-channel-option-copy b { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#cosmos-modal .cosmos-channel-option-copy em {
+  font: 400 9px/1.4 "JetBrains Mono", monospace;
+  color: var(--cosmos-muted);
+  font-style: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#cosmos-modal .cosmos-channel-empty { padding: 14px; text-align: center; color: var(--cosmos-muted); font-size: 10px; }
+#cosmos-modal .cosmos-channel-new {
+  margin-top: 4px;
+  padding: 9px;
+  border: 1px dashed rgba(34, 211, 238, .45);
+  border-radius: 8px;
+  background: rgba(34, 211, 238, .06);
+  color: #67e8f9;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#cosmos-modal .cosmos-channel-new:hover { background: rgba(34, 211, 238, .14); }
+#cosmos-modal .cosmos-connector-choices { display: flex; flex-direction: column; gap: 7px; }
+#cosmos-modal .cosmos-connector-choices .cosmos-btn { width: 100%; text-align: left; padding: 10px 12px; font-size: 10.5px; }
 
 /* ------------------------------------------------------------ info modal */
 #cosmos-view .cosmos-info-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }

@@ -29,7 +29,6 @@ from . import ads_backlog
 from . import cosmos_common as common
 from . import genesis_render
 from . import genesis_store as store
-from . import studio_create
 from . import studio_media
 from . import studio_workspaces
 from . import youtube_channels
@@ -52,11 +51,6 @@ ADS_ELIGIBLE_STATUSES = ("approved", "ready_for_creation")
 ADS_INTAKE_STATUS = "in_production"
 YOUTUBE_ELIGIBLE_STATUS = "scripted"
 YOUTUBE_INTAKE_STATUS = "in_production"
-# Ads Create briefs are owner-reviewed creative briefs. Only a brief that
-# the owner explicitly handed off to an Ads Studio project (and that project
-# was then approved) can enter production.
-BRIEF_ELIGIBLE_STATUSES = ("handed_off",)
-BRIEF_INTAKE_STATUS = "in_production"
 # Studio projects must be approved before GENESIS takes them over.
 STUDIO_ELIGIBLE_STATUS = "approved"
 STUDIO_INTAKE_STATUS = "in_progress"
@@ -489,53 +483,6 @@ def _youtube_queue(channel_id=None):
     return rows
 
 
-def _ads_briefs_queue():
-    """Handed-off Ads Create briefs whose Studio project is approved."""
-    try:
-        listed = studio_create.list_briefs(limit=200)
-    except Exception:
-        return []
-    rows = []
-    for brief in listed.get("briefs") or []:
-        if brief.get("status") not in BRIEF_ELIGIBLE_STATUSES:
-            continue
-        project_id = brief.get("handoff_project_id")
-        if not project_id:
-            continue
-        try:
-            project = studio_workspaces.get_project("ads", project_id)
-        except Exception:
-            continue
-        if project.get("status") != STUDIO_ELIGIBLE_STATUS:
-            continue
-        product = brief.get("product") or {}
-        title = product.get("name") or brief.get("instruction") or "Ad creative brief"
-        rows.append({
-            "division": "ads",
-            "source_kind": "ads_brief",
-            "source_id": brief.get("id"),
-            "title": title,
-            "subtitle": brief.get("instruction") or brief.get("prompt") or "",
-            "status": brief.get("status"),
-            "origin": "Ads Studio Create brief",
-            "destination": "Ads Studio project · %s" % project.get("title"),
-            "source_label": "Ads brief",
-            "provenance": {
-                "brief_id": brief.get("id"),
-                "studio_project_id": project.get("id"),
-                "template_id": brief.get("template_id"),
-            },
-            "assets": {
-                "brief_id": brief.get("id"),
-                "product": product,
-                "template_name": brief.get("template_name"),
-                "target_platforms": brief.get("target_platforms"),
-                "duration_seconds": brief.get("duration_seconds"),
-            },
-        })
-    return rows
-
-
 def _studio_projects_queue(workspace):
     division = "youtube" if workspace == "youtube" else "ads"
     try:
@@ -547,14 +494,6 @@ def _studio_projects_queue(workspace):
     rows = []
     for project in listed.get("projects") or []:
         metadata = project.get("metadata") or {}
-        # The brief row represents a handed-off Ads brief; do not offer the
-        # same creative twice. If the brief is gone, keep the project row.
-        if workspace == "ads" and metadata.get("brief_id"):
-            try:
-                studio_create.get_brief(metadata["brief_id"])
-                continue
-            except Exception:
-                pass
         source_kind = "youtube_project" if workspace == "youtube" else "ads_project"
         channel_id = project.get("channel_id") or metadata.get("channel_id")
         platforms = metadata.get("target_platforms") or []
@@ -608,7 +547,6 @@ def queue(division=None, query=None):
     rows = []
     if wanted in (None, "ads"):
         rows.extend(_ads_queue())
-        rows.extend(_ads_briefs_queue())
         rows.extend(_studio_projects_queue("ads"))
     if wanted in (None, "youtube"):
         rows.extend(_youtube_queue())
@@ -723,92 +661,6 @@ def _source_youtube_topic(topic_id, channel_id=None):
     }
 
 
-def _source_ads_brief(brief_id):
-    try:
-        brief = studio_create.get_brief(brief_id).get("brief") or {}
-    except Exception:
-        raise common.CosmosError("not_eligible", "Creative brief not found.", 404)
-    if brief.get("status") not in BRIEF_ELIGIBLE_STATUSES:
-        raise common.CosmosError(
-            "not_eligible",
-            "Brief status is '%s'. Hand the brief off to an Ads Studio project first."
-            % (brief.get("status") or "unknown"),
-            409,
-        )
-    project_id = brief.get("handoff_project_id")
-    if not project_id:
-        raise common.CosmosError(
-            "not_eligible",
-            "This brief has no Ads Studio project yet. Hand it off before production.",
-            409,
-        )
-    try:
-        project = studio_workspaces.get_project("ads", project_id)
-    except Exception:
-        raise common.CosmosError(
-            "not_eligible", "The brief's Ads Studio project could not be found.", 409
-        )
-    if project.get("archived") or project.get("deleted_at"):
-        raise common.CosmosError("not_eligible", "The linked Ads Studio project is archived.", 409)
-    if project.get("status") != STUDIO_ELIGIBLE_STATUS:
-        raise common.CosmosError(
-            "not_eligible",
-            "The linked Ads Studio project is '%s'. Approve it before production."
-            % (project.get("status") or "unknown"),
-            409,
-        )
-    product = brief.get("product") or {}
-    title = product.get("name") or brief.get("instruction") or "Ad creative brief"
-
-    def advance():
-        studio_workspaces.update_project("ads", project_id, {
-            "status": STUDIO_INTAKE_STATUS,
-            "stage": STUDIO_INTAKE_STAGE,
-        })
-        try:
-            studio_create.set_status(brief_id, BRIEF_INTAKE_STATUS)
-        except Exception:
-            # Keep the two stores consistent if the brief cannot advance.
-            try:
-                studio_workspaces.update_project("ads", project_id, {
-                    "status": STUDIO_ELIGIBLE_STATUS,
-                    "stage": project.get("stage") or "script",
-                })
-            except Exception:
-                pass
-            raise
-
-    return {
-        "record": brief,
-        "source": {
-            "kind": "ads_brief",
-            "id": brief.get("id"),
-            "title": title,
-            "description": brief.get("prompt") or brief.get("instruction"),
-            "creative_direction": brief.get("creative_style"),
-            "channel_id": None,
-            "brief_id": brief.get("id"),
-            "studio_project_id": project.get("id"),
-            "topic_id": None,
-            "recommendation_id": None,
-            "execution_id": None,
-            "agent_id": None,
-            "status_at_intake": brief.get("status"),
-            "studio_status_at_intake": project.get("status"),
-            "config_snapshot": {
-                "template_id": brief.get("template_id"),
-                "template_name": brief.get("template_name"),
-                "target_platforms": brief.get("target_platforms"),
-                "video_format": brief.get("video_format"),
-                "duration_seconds": brief.get("duration_seconds"),
-                "disclosures": brief.get("disclosures"),
-            },
-        },
-        "product": product,
-        "advance": advance,
-    }
-
-
 def _source_studio_project(workspace, project_id):
     workspace = str(workspace or "").strip().lower()
     if workspace not in ("ads", "youtube"):
@@ -890,11 +742,11 @@ def create_project(payload):
     source_kind = common.clean_text(payload.get("source_kind") or payload.get("kind"), "Source kind", 40)
     source_id = common.clean_text(payload.get("source_id"), "Source id", 80, required=True)
     if source_kind not in (
-        "ads_product", "ads_brief", "ads_project", "youtube_topic", "youtube_project",
+        "ads_product", "ads_project", "youtube_topic", "youtube_project",
     ):
         raise common.CosmosError(
             "invalid_field",
-            "Source kind must be ads_product, ads_brief, ads_project, youtube_topic or youtube_project.",
+            "Source kind must be ads_product, ads_project, youtube_topic or youtube_project.",
         )
     existing = store.find_active_by_source(source_kind, source_id)
     if existing:
@@ -919,8 +771,6 @@ def create_project(payload):
         resolved = _source_ads_product(source_id)
     elif source_kind == "youtube_topic":
         resolved = _source_youtube_topic(source_id, payload.get("channel_id"))
-    elif source_kind == "ads_brief":
-        resolved = _source_ads_brief(source_id)
     else:
         resolved = _source_studio_project(
             "youtube" if source_kind == "youtube_project" else "ads", source_id

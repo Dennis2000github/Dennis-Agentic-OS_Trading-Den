@@ -424,9 +424,9 @@
       }).join("") + "</div>",
       '  <input type="search" class="genesis-search" placeholder="Search the queue…" value="' + attr(S.queueQuery) + '" data-cg-queue-search>',
       "</div>",
-      '<p class="cosmos-muted">' + esc(S.queueTotal) + " eligible item(s). Intake covers approved Ads products, handed-off Ads briefs, approved Ads/YouTube Studio projects, and scripted YouTube topics. Sources already in an active production project are hidden, and every lifecycle gate is enforced by the backend.</p>",
+      '<p class="cosmos-muted">' + esc(S.queueTotal) + " eligible item(s). Intake covers approved Ads products, approved Ads/YouTube Studio projects, and scripted YouTube topics. Sources already in an active production project are hidden, and every lifecycle gate is enforced by the backend.</p>",
       S.queue.length ? '<div class="genesis-queue">' + S.queue.map(queueItem).join("") + "</div>"
-        : emptyBlock("Queue is empty", "Approved Ads products and briefs, approved Studio projects, and scripted YouTube topics will appear here for production intake.")
+        : emptyBlock("Queue is empty", "Approved Ads products, approved Studio projects, and scripted YouTube topics will appear here for production intake.")
     ].join("\n");
   }
 

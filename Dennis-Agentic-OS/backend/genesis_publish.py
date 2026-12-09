@@ -41,7 +41,13 @@ from . import studio_media
 
 OAUTH_CLIENT_FILE = os.path.join(common.COSMOS_DIR, "..", "studio", "youtube", "google-oauth.json")
 
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
+# YouTube login is a read-only Google sign-in used only to save channel
+# identity. It never touches the publishing token set.
+LOGIN_SCOPES = ["https://www.googleapis.com/auth/youtube.readonly"]
 TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 UPLOAD_ENDPOINT = "https://www.googleapis.com/upload/youtube/v3/videos"
@@ -52,6 +58,12 @@ UPLOAD_TIMEOUT = 60 * 60
 _status_lock = threading.RLock()
 _scheduler_started = False
 _pending_states = {}
+
+# The live channel identity is read-only data shared with the COSMOS YouTube
+# division. A short cache keeps dashboard renders from calling Google on every
+# request; `refresh=1` deliberately bypasses it.
+CHANNEL_CACHE_TTL = 120.0
+_channel_cache = {"payload": None, "expires": 0.0}
 
 
 class PublishError(Exception):
@@ -192,22 +204,32 @@ def redirect_uri(port=None):
 # ---------------------------------------------------------------------------
 # OAuth flow
 # ---------------------------------------------------------------------------
-def start_youtube_authorization(port=None):
+def start_youtube_authorization(port=None, kind="publish"):
+    """Start a Google OAuth flow.
+
+    ``kind="publish"`` requests upload + read scopes and replaces the
+    publishing token set on completion. ``kind="login"`` requests read-only
+    access and only saves the resolved channel identity.
+    """
     client_id, client_secret, source = _oauth_client()
     if not (client_id and client_secret):
         raise PublishError(
             "oauth_not_configured",
-            "Google OAuth is not configured (%s). YouTube publishing cannot start." % source,
+            "Google OAuth is not configured (%s). YouTube connection cannot start." % source,
             409,
         )
+    kind = "login" if kind == "login" else "publish"
+    scopes = LOGIN_SCOPES if kind == "login" else SCOPES
     state = secrets.token_urlsafe(24)
     with _status_lock:
-        _pending_states[state] = {"created": time.time(), "port": port or DEFAULT_PORT}
+        _pending_states[state] = {
+            "created": time.time(), "port": port or DEFAULT_PORT, "kind": kind
+        }
     params = {
         "client_id": client_id,
         "redirect_uri": redirect_uri(port or DEFAULT_PORT),
         "response_type": "code",
-        "scope": " ".join(SCOPES),
+        "scope": " ".join(scopes),
         "access_type": "offline",
         "prompt": "consent",
         "include_granted_scopes": "true",
@@ -216,7 +238,8 @@ def start_youtube_authorization(port=None):
     return {
         "authorization_url": AUTH_ENDPOINT + "?" + urllib.parse.urlencode(params),
         "redirect_uri": redirect_uri(port or DEFAULT_PORT),
-        "scopes": SCOPES,
+        "scopes": scopes,
+        "kind": kind,
         "expires_in": 600,
     }
 
@@ -230,10 +253,50 @@ def _pop_state(state, port=None):
         raise PublishError("oauth_state_expired", "The authorization state expired. Restart the flow.", 400)
     if port and record.get("port") and int(record["port"]) != int(port):
         raise PublishError("oauth_state_invalid", "The authorization callback arrived on an unexpected port.", 400)
+    return record
+
+
+def _save_authorized_channel(provider, access_token):
+    """Resolve the channel for a just-completed OAuth and save it locally.
+
+    Returns the sanitized saved row, or None when Google returned no usable
+    channel. Imported lazily to keep the integrations package decoupled from
+    GENESIS publishing.
+    """
+    from .integrations import youtube_connections
+
+    try:
+        status, payload, _ = _http_json(
+            "GET",
+            "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",
+            headers={"Authorization": "Bearer %s" % access_token},
+        )
+    except PublishError:
+        return None
+    if status != 200:
+        return None
+    items = payload.get("items") or []
+    if not items:
+        return None
+    item = items[0] or {}
+    snippet = item.get("snippet") or {}
+    localized = snippet.get("localized") or {}
+    name = _identity_text(localized.get("title") or snippet.get("title"), 160)
+    channel_id = _identity_text(item.get("id"), 80)
+    if not (name and channel_id):
+        return None
+    return youtube_connections.save_channel(
+        provider, channel_id, name,
+        handle=_identity_text(snippet.get("customUrl"), 80),
+    )
 
 
 def complete_youtube_authorization(query, port=None):
-    """OAuth callback: validate state, exchange the code, store refresh token."""
+    """OAuth callback: validate state, exchange the code, resolve the channel.
+
+    Publish flows store the refresh token for GENESIS. Login flows only add
+    the channel to the unified saved list and never replace publishing tokens.
+    """
     code = (query.get("code") or [None])[0]
     state = (query.get("state") or [None])[0]
     error = (query.get("error") or [None])[0]
@@ -241,7 +304,8 @@ def complete_youtube_authorization(query, port=None):
         raise PublishError("oauth_denied", "Google returned an authorization error: %s" % error, 400)
     if not code:
         raise PublishError("oauth_code_missing", "The authorization callback contained no code.", 400)
-    _pop_state(state, port)
+    record = _pop_state(state, port)
+    kind = record.get("kind") or "publish"
     client_id, client_secret, _ = _oauth_client()
     if not (client_id and client_secret):
         raise PublishError("oauth_not_configured", "Google OAuth is not configured.", 409)
@@ -258,8 +322,27 @@ def complete_youtube_authorization(query, port=None):
             "Google rejected the token exchange (HTTP %s): %s" % (status, payload.get("error_description") or payload.get("error") or "unknown"),
             502,
         )
+    access = payload["access_token"]
+
+    if kind == "login":
+        saved = _save_authorized_channel("youtube-login", access)
+        if not saved:
+            raise PublishError(
+                "channel_not_found",
+                "The signed-in Google account has no YouTube channel to save.",
+                400,
+            )
+        return {
+            "authorized": True,
+            "kind": "login",
+            "scopes": LOGIN_SCOPES,
+            "channel_title": saved.get("name"),
+            "channel_id": saved.get("channel_id"),
+            "saved": saved,
+        }
+
     tokens = {
-        "access_token": payload["access_token"],
+        "access_token": access,
         "refresh_token": payload.get("refresh_token") or _tokens().get("refresh_token"),
         "expires_at": time.time() + int(payload.get("expires_in") or 3600),
         "scope": payload.get("scope") or " ".join(SCOPES),
@@ -272,23 +355,31 @@ def complete_youtube_authorization(query, port=None):
             "Google did not grant a refresh token. Re-run the authorization with prompt=consent.",
             502,
         )
+    # One channel read serves both the token metadata and the saved list.
+    saved = _save_authorized_channel("google-oauth", access)
+    if saved:
+        tokens["channel_title"] = saved.get("name")
+        tokens["channel_id"] = saved.get("channel_id")
     _save_tokens(tokens)
-    channel = _fetch_channel(tokens)
-    if channel:
-        tokens["channel_title"] = channel.get("title")
-        tokens["channel_id"] = channel.get("id")
-        _save_tokens(tokens)
+    with _status_lock:
+        _channel_cache["payload"] = None
+        _channel_cache["expires"] = 0.0
     return {
         "authorized": True,
+        "kind": "publish",
         "scopes": SCOPES,
         "channel_title": tokens.get("channel_title"),
         "channel_id": tokens.get("channel_id"),
+        "saved": saved,
     }
 
 
 def disconnect_youtube():
     with store.acquire():
         common.write_json(store.TOKENS_FILE, {"version": 1, "updated_iso": common.iso()})
+    with _status_lock:
+        _channel_cache["payload"] = None
+        _channel_cache["expires"] = 0.0
     return {"authorized": False}
 
 
@@ -340,6 +431,111 @@ def _fetch_channel(tokens):
     except PublishError:
         return None
     return None
+
+
+def _identity_text(value, limit=160):
+    """Return a short, clean string for a channel identity field."""
+    return common.clean_text(str(value), "Channel identity", limit) if value else None
+
+
+def connected_channel(refresh=False):
+    """Resolve the live YouTube channel from Direct Google OAuth.
+
+    This is the identity source for the COSMOS YouTube division. It never
+    consults Composio: the refresh token stored by the Direct Google OAuth
+    flow is the single source of truth. Editorial channel profiles are
+    separate configuration and are never presented as a live connection.
+    """
+    cached = _channel_cache.get("payload")
+    if not refresh and cached and time.time() < _channel_cache.get("expires", 0):
+        return dict(cached)
+
+    client_id, _, source = _oauth_client()
+    tokens = _tokens()
+    payload = {
+        "status": "not_connected",
+        "id": None,
+        "name": None,
+        "handle": None,
+        "avatar_url": None,
+        "authorized": bool(tokens.get("refresh_token")),
+        "configured": bool(client_id),
+        "configured_source": source,
+        "checked_at": common.iso(),
+        "source": "google-oauth",
+        "error": None,
+    }
+    if not payload["configured"]:
+        payload["error"] = (
+            "Google OAuth is not configured. Add a Google Cloud OAuth client "
+            "(env GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET, or the "
+            "client file) to enable channel switching."
+        )
+    elif not payload["authorized"]:
+        payload["error"] = (
+            "YouTube is not connected. Use Switch Channel to authorize a channel "
+            "with Google OAuth."
+        )
+    else:
+        try:
+            access = _access_token()
+            status, result, _ = _http_json(
+                "GET",
+                "https://www.googleapis.com/youtube/v3/channels"
+                "?part=snippet&mine=true",
+                headers={"Authorization": "Bearer %s" % access},
+            )
+            if status != 200:
+                error = result.get("error", {}) if isinstance(result, dict) else {}
+                message = error.get("message") if isinstance(error, dict) else None
+                raise PublishError(
+                    "channel_read_failed",
+                    "YouTube rejected the channel read (HTTP %s): %s"
+                    % (status, str(message or result)[:300]),
+                    502,
+                )
+            items = result.get("items") or []
+            if not items:
+                payload["error"] = (
+                    "The authorized Google account has no YouTube channel. "
+                    "Switch Channel with an account that owns a channel."
+                )
+            else:
+                item = items[0] or {}
+                snippet = item.get("snippet") or {}
+                localized = snippet.get("localized") or {}
+                thumbnails = snippet.get("thumbnails") or {}
+                avatar = None
+                for key in ("high", "medium", "default"):
+                    thumb = thumbnails.get(key)
+                    if isinstance(thumb, dict) and thumb.get("url"):
+                        avatar = str(thumb["url"])[:500]
+                        break
+                name = _identity_text(
+                    localized.get("title") or snippet.get("title"), 160
+                )
+                channel_id = _identity_text(item.get("id"), 80)
+                if not (name and channel_id):
+                    payload["error"] = "The channel response contained no usable identity."
+                else:
+                    payload.update({
+                        "status": "connected",
+                        "id": channel_id,
+                        "name": name,
+                        "handle": _identity_text(snippet.get("customUrl"), 80),
+                        "avatar_url": avatar,
+                        "error": None,
+                    })
+        except PublishError as exc:
+            payload["error"] = exc.message
+        except Exception as exc:  # noqa: BLE001 - identity must degrade honestly
+            payload["error"] = common.clean_text(str(exc), "Channel read", 400) or "Channel read failed."
+
+    payload["checked_at"] = common.iso()
+    with _status_lock:
+        _channel_cache["payload"] = dict(payload)
+        _channel_cache["expires"] = time.time() + CHANNEL_CACHE_TTL
+    return dict(payload)
 
 
 # ---------------------------------------------------------------------------
