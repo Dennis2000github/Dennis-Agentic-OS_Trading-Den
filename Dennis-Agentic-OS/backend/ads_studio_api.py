@@ -12,7 +12,8 @@ production handoff), and Drive organization status.
 
 from __future__ import annotations
 
-from . import ads_characters, ads_drive, ads_products, ads_recommendations, ads_styles, video_formats
+from . import (ads_characters, ads_drive, ads_image_engines, ads_products,
+               ads_recommendations, ads_styles, video_formats)
 
 
 class AdsApiError(Exception):
@@ -94,6 +95,17 @@ def _route(method, parts, query, body):
     # -- recommendations ------------------------------------------------------------
     if head == "recommendations":
         return _route_recommendations(method, parts[1:], query, body)
+
+    # -- image engines + preference ---------------------------------------------------
+    if head == "image-engines" and method == "GET":
+        return 200, {"engines": ads_image_engines.list_engines(),
+                     "preferred": ads_image_engines.get_preferred_engine()}
+    if head == "image-engine":
+        if method == "GET":
+            return 200, {"preferred": ads_image_engines.get_preferred_engine()}
+        if method == "POST":
+            return 200, ads_image_engines.set_preferred_engine(_body(body, "engine"))
+        raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
 
     # -- drive -----------------------------------------------------------------------
     if head == "drive":

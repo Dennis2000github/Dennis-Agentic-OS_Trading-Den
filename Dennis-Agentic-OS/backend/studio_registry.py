@@ -33,6 +33,7 @@ _SECRETS_ID = {
     "luma": "luma",
     "minimax": "minimax",
     "replicate": "replicate",
+    "openai": "openai",
 }
 
 #: Human labels for registry providers (secrets labels otherwise).
@@ -46,6 +47,7 @@ _LABELS = {
     "luma": "Luma AI",
     "minimax": "MiniMax / Hailuo",
     "replicate": "Replicate",
+    "openai": "OpenAI — gpt-image-1 (paid, craft engine)",
 }
 
 #: Providers whose engine adapter is wired into Studio generation. The rest
@@ -89,7 +91,7 @@ def registry():
     """The Setup-page view: every provider, its status and credential fields."""
     providers = []
     for provider_id in ("auto", "pollinations", "google", "higgsfield",
-                        "fal", "runway", "luma", "minimax", "replicate"):
+                        "fal", "runway", "luma", "minimax", "replicate", "openai"):
         connected = _connected(provider_id)
         entry = {
             "id": provider_id,

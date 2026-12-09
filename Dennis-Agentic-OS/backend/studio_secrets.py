@@ -71,6 +71,12 @@ PROVIDERS = {
         "field_labels": {"api_key": "API token"},
         "env": {"api_key": ("REPLICATE_API_TOKEN",)},
     },
+    "openai": {
+        "label": "OpenAI",
+        "fields": ("api_key",),
+        "field_labels": {"api_key": "API key"},
+        "env": {"api_key": ("OPENAI_API_KEY",)},
+    },
 }
 
 _lock = threading.RLock()

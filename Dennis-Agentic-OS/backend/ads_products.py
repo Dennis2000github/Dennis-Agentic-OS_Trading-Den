@@ -36,9 +36,10 @@ import time
 import uuid
 
 from . import config
-from . import studio_affiliate  # noqa: F401 — module-level so tests can patch
-from . import studio_free       # noqa: F401
-from . import studio_media      # noqa: F401
+from . import ads_image_engines  # noqa: F401 — craft image engine router
+from . import studio_affiliate   # noqa: F401 — module-level so tests can patch
+from . import studio_free        # noqa: F401
+from . import studio_media       # noqa: F401
 
 DATA_DIR = os.path.join(config.DATA_DIR, "studio")
 PRODUCTS_FILE = os.path.join(DATA_DIR, "ads_products.json")
@@ -652,45 +653,21 @@ def _compose_image_prompt(record, analysis, style, variation, character_block):
 
 
 def _run_image_job(prompt, reference_urls, aspect_ratio, engine_hint):
-    """Submit one free-engine image job and poll it to completion.
-    Returns (job_snapshot, warning) — warning explains reference fallbacks."""
-    from . import studio_free
-    plan = {"kind": "image", "engine": engine_hint or "auto", "prompt": prompt,
-            "image_urls": reference_urls, "aspect_ratio": aspect_ratio or "9:16"}
-    job = studio_free.submit_job(plan)
-    job_id = job.get("id")
-    deadline = time.time() + CRAFT_IMAGE_TIMEOUT_S
-    warning = None
-    while time.time() < deadline:
-        time.sleep(2)
-        snapshot = studio_free.job_status(job_id)
-        state = snapshot.get("state")
-        if state == "complete":
-            if reference_urls and snapshot.get("references_used") is False:
-                warning = "Generated without reference conditioning."
-            return snapshot, warning
-        if state == "failed":
-            error = snapshot.get("error") or {}
-            message = str(error.get("message") or error or "unknown error")
-            # Reference conditioning unavailable on this engine: retry
-            # prompt-only ONCE and flag the limitation honestly.
-            if reference_urls and ("reference" in message.lower() or "key" in message.lower()):
-                plan["image_urls"] = []
-                retry = studio_free.submit_job(plan)
-                warning = ("Reference conditioning unavailable (%s) — generated without product "
-                           "reference; verify fidelity before use." % message[:120])
-                deadline = time.time() + CRAFT_IMAGE_TIMEOUT_S
-                job_id = retry.get("id")
-                reference_urls = []
-                continue
-            return snapshot, warning
-    return {"state": "failed", "error": {"code": "timeout", "message": "Image job timed out."}}, warning
+    """Run one craft image through the engine router (Gemini free tier by
+    default; OpenAI gpt-image-1 the moment its key is configured).
+    Returns (result, warning): result = {outputs, engine, warning|error}."""
+    try:
+        result = ads_image_engines.generate_image(
+            prompt, reference_urls, aspect_ratio, engine=engine_hint or None)
+    except Exception as exc:  # noqa: BLE001 — engine surface is wide
+        return {"outputs": [], "engine": None,
+                "error": str(exc)[:300], "state": "failed"}, None
+    return result, result.get("warning")
 
 
 def _craft_images(record, analysis, style, character_block):
     """Craft 2 image variations with full generation metadata. A failed
     variation never deletes the originals."""
-    from . import studio_free
     references = ["/api/studio/media/%s" % img["media_id"]
                   for img in record.get("images") or [] if img.get("media_id")]
     engine_hint = "auto"
@@ -699,35 +676,28 @@ def _craft_images(record, analysis, style, character_block):
         prompt = _compose_image_prompt(record, analysis, style, variation,
                                        character_block if character_block.get("mode") == "character" else None)
         try:
-            snapshot, warning = _run_image_job(prompt, references, style.get("aspect_ratio"), engine_hint)
+            result, warning = _run_image_job(prompt, references, style.get("aspect_ratio"), engine_hint)
         except Exception as exc:
             crafted.append({
                 "status": "failed", "variation": variation, "error": str(exc)[:300],
                 "created_iso": _iso_now(),
             })
             continue
+        outputs = result.get("outputs") or []
+        complete = bool(outputs) and not result.get("error")
         entry = {
-            "status": snapshot.get("state"),
+            "status": "complete" if complete else "failed",
             "variation": variation,
             "prompt": prompt,
-            "engine": snapshot.get("engine_label") or snapshot.get("engine"),
-            "job_id": snapshot.get("id"),
+            "engine": result.get("engine"),
             "references": list(references),
             "reference_conditioned": bool(references) and not warning,
             "warning": warning,
             "created_iso": _iso_now(),
-            "media_id": None,
+            "media_id": outputs[0].get("media_id") if outputs else None,
         }
-        outputs = snapshot.get("outputs") or []
-        if snapshot.get("state") == "complete" and outputs:
-            first = outputs[0] or {}
-            entry["media_id"] = first.get("media_id")
-            entry["status"] = "complete"
-        elif snapshot.get("state") == "complete" and not outputs:
-            entry["status"] = "failed"
-            entry["error"] = "Engine finished without an output image."
-        else:
-            entry["error"] = (snapshot.get("error") or {}).get("message", "Generation failed.")
+        if not complete:
+            entry["error"] = result.get("error") or "Generation failed."
         crafted.append(entry)
     return crafted
 

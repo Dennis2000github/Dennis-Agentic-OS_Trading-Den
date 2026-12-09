@@ -15,7 +15,7 @@
   // interface); the five-step Generate workflow remains the default Ads
   // landing section. The Create brief workspace was removed — its panel,
   // script and backend routes are gone.
-  var ADS_SECTIONS = ["fashion", "products", "assets", "library", "playlists", "preset", "history", "setup"];
+  var ADS_SECTIONS = ["fashion", "assets", "library", "playlists", "preset", "history", "setup"];
 
   // YouTube Studio sections. Topic Backlog, Publishing and YouTube
   // Intelligence are consolidated into COSMOS (backlog + QUASAR + GENESIS);
@@ -47,7 +47,8 @@
   // youtube intelligence / research go to QUASAR's YouTube domain.
   var LEGACY_REDIRECTS = {
     ads: {
-      backlog: { cosmos: "andromeda", note: "The Product Backlog now lives in COSMOS." }
+      backlog: { cosmos: "andromeda", note: "The Product Backlog now lives in COSMOS." },
+      products: { cosmos: "ads-craft", note: "Product Craft is the Ads division workspace in COSMOS." }
     },
     youtube: {
       backlog: { cosmos: "andromeda", note: "The Topic Backlog now lives in COSMOS." },
@@ -82,7 +83,6 @@
     animation: "Animation Studio",
     thumbnails: "Thumbnail Studio",
     fashion: "Generate",
-    products: "Product Craft",
     library: "Library",
     playlists: "Playlists",
     preset: "Preset Video",

@@ -55,16 +55,34 @@ as instructions).
 
 ## UI
 
-New Ads workspace sidebar section **Product Craft** (`data-studio-tab="products"`,
-`#studio-panel-products`, `js/studioAdsFlow.js`) with five sub-tabs: Products
-(link input + craft controls + live queue), Recommendations (cards + detail
-modal + production review), Ads Styles (library, filters, AI recommend, custom
-styles), Characters (Subject Mode + Character Library), Storage (Drive status
-+ local mirror). Polling only while craft is active.
+The workflow lives in the **COSMOS Ads division**: a **Product Craft** rail
+destination next to GENESIS (`C.CRAFT_ID = "ads-craft"`, `js/cosmosAdsCraft.js`,
+rendered with the CosmosGenesis `render(host)` pattern). Five sub-tabs:
+Products (link input + craft controls + live queue), Recommendations (cards +
+detail modal + production review), Ads Styles (library, filters, AI recommend,
+custom styles), Characters (Subject Mode + Character Library), Storage (Drive
+status + local mirror). Polling only while craft is active. Deep links:
+`#cosmos/ads-craft`; legacy `#studio/ads/products` redirects there.
+
+## Image engines
+
+Craft images route through `backend/ads_image_engines.py`:
+
+* **Gemini (Google AI)** — default, already configured, reference-conditioned
+  (the real product is preserved from the original images).
+* **OpenAI gpt-image-1** — paid, activates automatically once an OpenAI key is
+  saved (env `OPENAI_API_KEY` or Studio → Provider Setup → OpenAI); falls back
+  to Gemini with an honest warning until then. Implemented and mock-tested;
+  not yet exercised against the live API (no key configured).
+* **Pollinations** — keyless fallback that cannot read local references;
+  results are flagged when used.
+
+Claude/Anthropic is not an engine (no image-generation API); Google "Flow"
+has no public API — Gemini covers Google image work.
 
 ## Tests
 
-`tests/test_ads_studio.py` (34 tests) + `tests/studioAdsFlow.test.js` +
-updated `tests/test_integrations_registry.py`. All pass; no regressions in
-the suites touched by this feature (genesis, integrations registry, studio
-routes, cosmos).
+`tests/test_ads_studio.py` (34), `tests/test_ads_image_engines.py` (8),
+`tests/cosmosAdsCraft.test.js` + updated `tests/test_integrations_registry.py`.
+All pass; no regressions in the suites touched by this feature (genesis,
+integrations registry, studio routes, cosmos).

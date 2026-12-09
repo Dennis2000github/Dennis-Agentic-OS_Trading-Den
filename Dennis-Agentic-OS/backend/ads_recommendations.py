@@ -380,28 +380,25 @@ def regenerate_images(rec_id, variation_hints=None):
         prompt = ads_products._compose_image_prompt(fake_record, analysis, style, variation,
                                                     character_block if character_block.get("mode") == "character" else None)
         try:
-            snapshot, warning = ads_products._run_image_job(prompt, references,
-                                                            rec["creative_brief"].get("aspect_ratio"), "auto")
+            result, warning = ads_products._run_image_job(prompt, references,
+                                                          rec["creative_brief"].get("aspect_ratio"), "auto")
         except Exception as exc:  # noqa: BLE001
             new_images.append({"status": "failed", "variation": variation,
                                "error": str(exc)[:300], "created_iso": _iso_now()})
             continue
+        outputs = result.get("outputs") or []
+        complete = bool(outputs) and not result.get("error")
         entry = {
-            "status": snapshot.get("state"), "variation": variation, "prompt": prompt,
-            "engine": snapshot.get("engine_label") or snapshot.get("engine"),
-            "job_id": snapshot.get("id"), "references": list(references),
+            "status": "complete" if complete else "failed",
+            "variation": variation, "prompt": prompt,
+            "engine": result.get("engine"),
+            "references": list(references),
             "reference_conditioned": bool(references) and not warning, "warning": warning,
-            "created_iso": _iso_now(), "media_id": None, "regenerated": True,
+            "created_iso": _iso_now(), "media_id": outputs[0].get("media_id") if outputs else None,
+            "regenerated": True,
         }
-        outputs = snapshot.get("outputs") or []
-        if snapshot.get("state") == "complete" and outputs:
-            entry["media_id"] = outputs[0].get("media_id")
-            entry["status"] = "complete"
-        elif snapshot.get("state") == "complete":
-            entry["status"] = "failed"
-            entry["error"] = "Engine finished without an output image."
-        else:
-            entry["error"] = (snapshot.get("error") or {}).get("message", "Generation failed.")
+        if not complete:
+            entry["error"] = result.get("error") or "Generation failed."
         new_images.append(entry)
 
     def _mutate(store_rec):

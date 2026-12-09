@@ -197,6 +197,10 @@
         // GENESIS loads its own production data through its own module.
         return null;
       }
+      if (S.state.activeAgent === C.CRAFT_ID) {
+        // The craft workspace loads its own data through its module.
+        return null;
+      }
       return loadAgent(S.state.activeAgent);
     }).then(function () {
       // The saved active channel wins (Switch Channel is "set active only").
@@ -235,6 +239,10 @@
       if (window.CosmosGenesis) window.CosmosGenesis.refresh();
       return;
     }
+    if (id === C.CRAFT_ID) {
+      if (window.CosmosAdsCraft) window.CosmosAdsCraft.refresh();
+      return;
+    }
     loadAgent(id).catch(function (err) {
       S.state.error = err.message || String(err);
     }).then(function () {
@@ -251,6 +259,10 @@
     // other agents' headers and the backlog blocks display.
     if (S.state.activeAgent === C.GENESIS_ID) {
       if (window.CosmosGenesis) window.CosmosGenesis.refresh();
+      return Promise.resolve();
+    }
+    if (S.state.activeAgent === C.CRAFT_ID) {
+      if (window.CosmosAdsCraft) window.CosmosAdsCraft.refresh();
       return Promise.resolve();
     }
     return api("/api/cosmos/overview").then(function (overview) {
@@ -1069,6 +1081,17 @@
           (pending ? '<span class="cosmos-agent-tab-count">' + esc(pending) + "</span>" : "") +
           "</button>";
       });
+      // ADS CRAFT: the Ads division product-to-creative workspace (links,
+      // craft queue, Recommendations, Ads Styles, Characters). A division
+      // surface, not an agent.
+      var craftActive = S.state.activeAgent === C.CRAFT_ID;
+      var craftBusy = (window.CosmosAdsCraft && window.CosmosAdsCraft.activeCount && window.CosmosAdsCraft.activeCount()) || 0;
+      agentTabs.push('<button type="button" role="tab" aria-selected="' + (craftActive ? "true" : "false") +
+        '" class="cosmos-agent-tab cosmos-tab-craft' + (craftActive ? " is-active" : "") + '" data-cosmos-agent="' + attr(C.CRAFT_ID) + '">' +
+        emblemMark(C.CRAFT_ID, "P", "is-craft") +
+        '<span class="cosmos-agent-tab-copy"><b>Product Craft</b><em>Ads division · Craft · Recommendations</em></span>' +
+        (craftBusy ? '<span class="cosmos-agent-tab-count">' + esc(craftBusy) + "</span>" : "") +
+        "</button>");
       // GENESIS: the shared production destination, visually distinguished
       // from the five intelligence agents. A system dashboard, not an agent.
       var genesisActive = S.state.activeAgent === C.GENESIS_ID;
@@ -1111,6 +1134,11 @@
     if (S.state.activeAgent === C.GENESIS_ID) {
       // GENESIS owns the host while its tab is active.
       if (window.CosmosGenesis) window.CosmosGenesis.render(host);
+      return;
+    }
+    if (S.state.activeAgent === C.CRAFT_ID) {
+      // The Ads division Product Craft workspace owns the host.
+      if (window.CosmosAdsCraft) window.CosmosAdsCraft.render(host);
       return;
     }
     if (S.state.loading && !S.state.initialized) {

@@ -42,6 +42,7 @@ SKILLS = {
 
 ## Purpose
 Turn product context into an actionable creative direction — never a random pick.
+The owner-facing workflow lives in the COSMOS Ads division (Product Craft rail tab).
 
 ## Sources of truth (read, don't copy)
 - Video Format Library: `GET /api/studio/ads/formats` (11 categories, hierarchical formats/subformats).
@@ -72,7 +73,8 @@ Turn product context into an actionable creative direction — never a random pi
 
 ## Pipeline contract
 Craft = product intelligence + original asset retrieval + AI image crafting + a Recommendation.
-It never triggers video generation.
+It never triggers video generation. The owner-facing workflow is the Product Craft
+rail tab in the COSMOS Ads division.
 
 ## Access order (honest)
 1. Official Shopee Affiliate API when credentials exist (`/api/integrations/shopee/*`).

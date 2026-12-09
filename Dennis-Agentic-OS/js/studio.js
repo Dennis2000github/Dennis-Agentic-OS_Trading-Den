@@ -2719,7 +2719,7 @@
     }
     // "backlog" moved to COSMOS (single authoritative Product Backlog);
     // legacy deep links are redirected before reaching this whitelist.
-    if (["higgsfield", "fashion", "products", "setup", "assets", "preset"].indexOf(tab) === -1) tab = "fashion";
+    if (["higgsfield", "fashion", "setup", "assets", "preset"].indexOf(tab) === -1) tab = "fashion";
     S.tab = tab;
     updateHeader();
     Array.prototype.forEach.call(document.querySelectorAll("[data-studio-tab]"), function (button) {
@@ -2740,7 +2740,6 @@
     show($("studio-panel-templates"), inHiggsfield && S.higgsfieldTab === "templates");
     show($("studio-panel-history"), inHiggsfield && S.higgsfieldTab === "history");
     show($("studio-panel-fashion"), tab === "fashion");
-    show($("studio-panel-products"), tab === "products");
     show($("studio-panel-assets"), tab === "assets");
     show($("studio-panel-preset"), tab === "preset");
     show($("studio-panel-setup"), tab === "setup");
@@ -2757,7 +2756,6 @@
     if (tab === "fashion" && window.StudioFashion && window.StudioFashion.show) {
       window.StudioFashion.show();
     }
-    if (tab === "products" && window.StudioAdsFlow) window.StudioAdsFlow.show();
     if (tab === "assets" && window.StudioFashion && window.StudioFashion.showAssets) {
       window.StudioFashion.showAssets();
     }
