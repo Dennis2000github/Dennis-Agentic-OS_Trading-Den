@@ -1548,6 +1548,7 @@
             <div class="collart-side-top">
               <nav class="collart-side-nav">
                 <button type="button" class="collart-side-item is-active" data-studio-tab="fashion" data-nav-key="generate"><i data-lucide="sparkles" class="w-4 h-4"></i><span>Generate</span></button>
+                <button type="button" class="collart-side-item" data-studio-tab="products" data-nav-key="products"><i data-lucide="shopping-bag" class="w-4 h-4"></i><span>Product Craft</span></button>
                 <button type="button" class="collart-side-item" data-studio-tab="assets" data-nav-key="assets"><i data-lucide="folder" class="w-4 h-4"></i><span>Assets</span></button>
                 <button type="button" class="collart-side-item" data-studio-subtab="library" data-nav-key="library"><i data-lucide="library" class="w-4 h-4"></i><span>Library</span></button>
                 <button type="button" class="collart-side-item" data-studio-subtab="playlists" data-nav-key="playlists"><i data-lucide="list-music" class="w-4 h-4"></i><span>Playlists</span></button>
@@ -2496,6 +2497,96 @@
           <!-- Floating per-image action menu (⋯ on preset / generated model cards) -->
           <div id="fashion-kebab-menu" class="collart-kebabmenu hidden" role="menu"></div>
         </div>
+        <!-- ============ Product Craft (product-to-recommendation workflow) ============ -->
+        <div id="studio-panel-products" class="studio-panel hidden">
+          <div class="adsflow-subtabs" role="tablist">
+            <button type="button" class="adsflow-subtab is-active" data-adsflow-tab="products">Products</button>
+            <button type="button" class="adsflow-subtab" data-adsflow-tab="recommendations">Recommendations</button>
+            <button type="button" class="adsflow-subtab" data-adsflow-tab="styles">Ads Styles</button>
+            <button type="button" class="adsflow-subtab" data-adsflow-tab="characters">Characters</button>
+            <button type="button" class="adsflow-subtab" data-adsflow-tab="storage">Storage</button>
+          </div>
+
+          <section id="adsflow-panel-products" class="adsflow-section">
+            <div class="collart-banner" id="adsflow-hint">
+              <strong>Product → Creative workflow.</strong> Paste Shopee Affiliate links, craft them into
+              Recommendations (product intelligence + original images + AI-crafted ad images + an explained Ads
+              Style), then start GENESIS production only when YOU choose a Recommendation.
+              Craft never starts video generation.
+            </div>
+            <div class="adsflow-craft-card collart-card">
+              <div class="adsflow-craft-head">
+                <h3>Product Links</h3>
+                <span class="adsflow-hint">One or many — one per line. Shopee, Lazada and TikTok Shop links are supported. Your affiliate tracking is preserved.</span>
+              </div>
+              <textarea id="adsflow-links" class="collart-textarea" rows="3"
+                        placeholder="https://shopee.ph/product/123456&#10;https://s.shopee.ph/XXXXXX"></textarea>
+              <div class="adsflow-actions">
+                <button type="button" class="collart-btn" id="adsflow-add-links">Add Links</button>
+                <span id="adsflow-links-feedback" class="adsflow-feedback"></span>
+              </div>
+            </div>
+            <div class="adsflow-queue-head">
+              <h3>Processing Queue</h3>
+              <div class="adsflow-queue-meta">
+                <span id="adsflow-queue-counts" class="adsflow-counts"></span>
+                <button type="button" class="collart-btn collart-btn-soft" id="adsflow-craft-all">Craft All</button>
+                <button type="button" class="collart-btn-soft collart-btn-mini" id="adsflow-refresh-queue" title="Refresh"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></button>
+              </div>
+            </div>
+            <div id="adsflow-queue" class="adsflow-queue"></div>
+          </section>
+
+          <section id="adsflow-panel-recommendations" class="adsflow-section hidden">
+            <div class="adsflow-queue-head">
+              <h3>Recommendations</h3>
+              <div class="adsflow-queue-meta">
+                <input id="adsflow-recs-search" class="collart-textarea adsflow-search" rows="1" placeholder="Search recommendations…">
+                <button type="button" class="collart-btn-soft collart-btn-mini" id="adsflow-refresh-recs" title="Refresh"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></button>
+              </div>
+            </div>
+            <div id="adsflow-recs" class="collart-grid adsflow-recs-grid"></div>
+          </section>
+
+          <section id="adsflow-panel-styles" class="adsflow-section hidden">
+            <div class="adsflow-queue-head">
+              <h3>Ads Styles</h3>
+              <div class="adsflow-queue-meta">
+                <select id="adsflow-style-category" class="collart-select adsflow-inline-select" aria-label="Category filter"><option value="">All categories</option></select>
+                <select id="adsflow-style-mode" class="collart-select adsflow-inline-select" aria-label="Subject mode filter">
+                  <option value="">Any subject mode</option>
+                  <option value="faceless">Faceless</option>
+                  <option value="character">Character Sheet</option>
+                </select>
+                <button type="button" class="collart-btn collart-btn-soft" id="adsflow-style-recommend-btn">Recommend for product</button>
+                <button type="button" class="collart-btn" id="adsflow-style-add">New Style</button>
+              </div>
+            </div>
+            <div id="adsflow-style-recommend" class="adsflow-recommend hidden"></div>
+            <div id="adsflow-styles" class="collart-grid adsflow-styles-grid"></div>
+          </section>
+
+          <section id="adsflow-panel-characters" class="adsflow-section hidden">
+            <div class="adsflow-queue-head">
+              <h3>Subject Mode &amp; Characters</h3>
+              <div class="adsflow-queue-meta">
+                <div class="collart-subtabs adsflow-mode-tabs">
+                  <button type="button" class="collart-assetstab" data-adsflow-mode="faceless">Faceless</button>
+                  <button type="button" class="collart-assetstab" data-adsflow-mode="character">Character Sheet</button>
+                </div>
+                <button type="button" class="collart-btn" id="adsflow-character-add">New Character</button>
+              </div>
+            </div>
+            <div id="adsflow-mode-note" class="adsflow-hint"></div>
+            <div id="adsflow-characters" class="collart-grid adsflow-char-grid"></div>
+          </section>
+
+          <section id="adsflow-panel-storage" class="adsflow-section hidden">
+            <div class="adsflow-queue-head"><h3>Asset Storage</h3></div>
+            <div id="adsflow-drive" class="adsflow-drive"></div>
+          </section>
+        </div>
+
         <!-- ============ Assets dashboard (Creations / Uploads) ============ -->
         <div id="studio-panel-assets" class="studio-panel studio-panel-assets hidden">
           <div class="collart-assets-tabs">
@@ -4352,6 +4443,7 @@
   <script defer src="js/studio.js?v=20261125-marquee-highlight"></script>
   <script defer src="js/studioFashion.js?v=20261125-marquee-highlight"></script>
   <script defer src="js/studioShopee.js?v=20261126-shopee1"></script>
+  <script defer src="js/studioAdsFlow.js?v=20261210-adsflow1"></script>
   <script defer src="js/studioWorkspaceState.js?v=20261125-marquee-highlight"></script>
   <script defer src="js/studioTooltips.js?v=20261120-tooltips1"></script>
   <script defer src="js/studioYoutube.js?v=20261120-tooltips1"></script>

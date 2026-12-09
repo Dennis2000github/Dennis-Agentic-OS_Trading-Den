@@ -1,0 +1,575 @@
+"""Recommendations — the inspectable creative packages between product
+intelligence and manual video production.
+
+A Recommendation is created ONLY by the craft pipeline (backend.ads_products)
+and is the single handoff into GENESIS. Production NEVER starts implicitly:
+``start_production`` builds the complete GENESIS intake payload, but the
+project is created only when the caller (API/UI, after the owner's explicit
+production review + confirmation) invokes it.
+
+Integrity rules (goal Phase 10):
+* A recommendation freezes the exact Ads Style id + version, Subject Mode,
+  character snapshot, and both original + crafted image references at craft
+  time. Later style edits bump the style version — old recommendations keep
+  their frozen snapshot and only move when the owner explicitly updates them.
+* Regenerating crafted images never touches original images.
+* Production jobs accumulate under ``production_jobs`` with their GENESIS
+  project id; the recommendation survives production intact.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import tempfile
+import threading
+import time
+import uuid
+
+from . import config
+
+DATA_DIR = os.path.join(config.DATA_DIR, "studio")
+RECOMMENDATIONS_FILE = os.path.join(DATA_DIR, "ads_recommendations.json")
+
+SCHEMA_VERSION = 1
+MAX_RECOMMENDATIONS = 300
+
+_lock = threading.RLock()
+
+
+class RecommendationError(Exception):
+    def __init__(self, message, code="recommendation_error", status=400):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+def _read_store():
+    try:
+        with open(RECOMMENDATIONS_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) and data.get("version") == SCHEMA_VERSION else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_store(data):
+    data.setdefault("version", SCHEMA_VERSION)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=DATA_DIR, prefix=".ads-recs-", suffix=".json")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, RECOMMENDATIONS_FILE)
+        os.chmod(RECOMMENDATIONS_FILE, 0o600)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _iso_now():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _public(rec):
+    out = dict(rec)
+    for image in (out.get("original_images") or []) + (out.get("crafted_images") or []):
+        if image.get("media_id"):
+            image["url"] = "/api/studio/media/%s" % image["media_id"]
+    return out
+
+
+def _get_locked(store, rec_id):
+    for rec in store.get("recommendations") or []:
+        if rec.get("id") == str(rec_id or ""):
+            return rec
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Creation (called by the craft pipeline only)
+# ---------------------------------------------------------------------------
+def create_from_product(record, context):
+    """Build the Recommendation from a finished craft run.
+
+    ``context``: {style, analysis, subject_mode, character, character_block}.
+    """
+    product = record.get("product") or {}
+    analysis = context.get("analysis") or {}
+    inferred = analysis.get("inferred") or {}
+    verified = analysis.get("verified") or {}
+    style_snapshot = context.get("style") or {}
+    character = context.get("character")
+    character_block = context.get("character_block") or {}
+    subject_mode = context.get("subject_mode") or "faceless"
+
+    crafted = [dict(image) for image in record.get("crafted_images") or []
+               if image.get("status") == "complete" and image.get("media_id")]
+    preferred = crafted[0]["media_id"] if crafted else None
+
+    price = verified.get("price") or {}
+    brief = {
+        "angle": (analysis.get("angles") or ["Honest hands-on demo."])[0],
+        "angles_all": analysis.get("angles") or [],
+        "concept": inferred.get("what_it_is", ""),
+        "target_audience": inferred.get("audience", ""),
+        "hook": style_snapshot.get("hook") or "",
+        "story_structure": (record.get("style") or {}).get("story_structure") or "",
+        "cta": style_snapshot.get("cta") or "",
+        "format_id": style_snapshot.get("format_id", ""),
+        "duration_hint": style_snapshot.get("duration_hint") or "15-30s",
+        "aspect_ratio": style_snapshot.get("aspect_ratio") or "9:16",
+        "platforms": style_snapshot.get("platforms") or ["tiktok", "reels", "shorts"],
+        "audio_direction": style_snapshot.get("audio_direction") or "",
+        "image_instructions": style_snapshot.get("image_instructions") or "",
+        "video_instructions": style_snapshot.get("video_instructions") or "",
+    }
+    now = _iso_now()
+    rec = {
+        "id": "rec_" + uuid.uuid4().hex[:16],
+        "product_id": record["id"],
+        "status": "ready",
+        "title": verified.get("title") or product.get("title") or "Product recommendation",
+        "product": {
+            "title": verified.get("title"),
+            "description": verified.get("description"),
+            "category": inferred.get("category"),
+            "price": price or None,
+            "rating": verified.get("rating"),
+            "sold_count": verified.get("sold_count"),
+            "seller": verified.get("seller"),
+            "variations": verified.get("variations") or [],
+            "commission": verified.get("commission"),
+            "availability": verified.get("availability"),
+            "platform": record.get("platform"),
+            "affiliate_url": record.get("raw_url"),
+            "canonical_url": record.get("canonical_url"),
+            "resolved_via": verified.get("resolved_via"),
+            "data_gaps": analysis.get("data_gaps") or [],
+        },
+        "analysis": {
+            "verified": verified,
+            "inferred": inferred,
+            "angles": analysis.get("angles") or [],
+        },
+        "style": {
+            "style_id": style_snapshot.get("style_id"),
+            "style_name": style_snapshot.get("style_name"),
+            "style_version": style_snapshot.get("style_version", 1),
+            "reason": style_snapshot.get("reason", ""),
+            "alternates": style_snapshot.get("alternates") or [],
+            "selected_by": style_snapshot.get("selected_by", "ai"),
+            "frozen_iso": now,
+        },
+        "subject_mode": subject_mode,
+        "character": {
+            "character_id": (character or {}).get("id"),
+            "character_name": (character or {}).get("name"),
+            "source": character_block.get("source") if isinstance(character_block, dict) else None,
+            "reference_media_ids": character_block.get("reference_media_ids") or []
+            if isinstance(character_block, dict) else [],
+            "instructions": character_block.get("instructions") if isinstance(character_block, dict) else "",
+            "frozen_iso": now,
+        } if subject_mode == "character" else None,
+        "creative_brief": brief,
+        "brief_overrides": {},
+        "original_images": [dict(image) for image in record.get("images") or []],
+        "crafted_images": crafted,
+        "preferred_image_id": preferred,
+        "production_jobs": [],
+        "archived": False,
+        "created_at": time.time(),
+        "created_iso": now,
+        "updated_iso": now,
+    }
+    with _lock:
+        store = _read_store()
+        recs = store.get("recommendations") or []
+        recs.insert(0, rec)
+        # Cap: archive-oldest-first pruning of non-archived oldest records.
+        if len(recs) > MAX_RECOMMENDATIONS:
+            store["recommendations"] = recs[:MAX_RECOMMENDATIONS]
+        else:
+            store["recommendations"] = recs
+        store["updated_iso"] = now
+        _write_store(store)
+    return _public(rec)
+
+
+# ---------------------------------------------------------------------------
+# Reads
+# ---------------------------------------------------------------------------
+def list_recommendations(include_archived=False, query=None):
+    with _lock:
+        store = _read_store()
+    needle = str(query or "").strip().lower()
+    out = []
+    for rec in store.get("recommendations") or []:
+        if not include_archived and rec.get("archived"):
+            continue
+        if needle:
+            hay = " ".join([
+                rec.get("title", ""), (rec.get("product") or {}).get("seller") or "",
+                (rec.get("style") or {}).get("style_name") or "",
+                (rec.get("product") or {}).get("category") or "",
+            ]).lower()
+            if needle not in hay:
+                continue
+        out.append(_public(rec))
+    return out
+
+
+def get_recommendation(rec_id):
+    with _lock:
+        store = _read_store()
+    rec = _get_locked(store, rec_id)
+    if not rec:
+        raise RecommendationError("Unknown recommendation: %s" % rec_id, "recommendation_not_found", 404)
+    return _public(rec)
+
+
+def _update(rec_id, mutator, skip_archived=True):
+    with _lock:
+        store = _read_store()
+        rec = _get_locked(store, rec_id)
+        if not rec:
+            raise RecommendationError("Unknown recommendation: %s" % rec_id, "recommendation_not_found", 404)
+        if skip_archived and rec.get("archived") and mutator.__name__ != "_archive":
+            raise RecommendationError("This recommendation is archived.", "recommendation_archived", 409)
+        mutator(rec)
+        rec["updated_iso"] = _iso_now()
+        store["updated_iso"] = _iso_now()
+        _write_store(store)
+        return _public(rec)
+
+
+# ---------------------------------------------------------------------------
+# Owner actions
+# ---------------------------------------------------------------------------
+def edit_brief(rec_id, patch):
+    """Edit the creative brief (angle, hook, concept, cta, duration...)."""
+    if not isinstance(patch, dict) or not patch:
+        raise RecommendationError("A brief patch is required.", "invalid_patch")
+    allowed = ("angle", "concept", "target_audience", "hook", "story_structure", "cta",
+               "duration_hint", "aspect_ratio", "audio_direction",
+               "image_instructions", "video_instructions")
+    platforms = patch.get("platforms")
+
+    def _mutate(rec):
+        overrides = rec.setdefault("brief_overrides", {})
+        for key in allowed:
+            if key in patch and patch[key] is not None:
+                value = str(patch[key]).strip()[:4000]
+                if value:
+                    rec["creative_brief"][key] = value
+                    overrides[key] = value
+        if isinstance(platforms, list) and platforms:
+            rec["creative_brief"]["platforms"] = [str(p)[:40] for p in platforms[:8]]
+            overrides["platforms"] = rec["creative_brief"]["platforms"]
+        rec["style"]["edited_iso"] = _iso_now()
+    return _update(rec_id, _mutate)
+
+
+def change_style(rec_id, style_id):
+    """Owner-selected style change: freezes a NEW style snapshot (explicit
+    update — existing frozen snapshots are never silently rewritten)."""
+    from . import ads_styles
+    style = ads_styles.get_style(style_id)
+
+    def _mutate(rec):
+        rec["style"] = {
+            "style_id": style["id"],
+            "style_name": style["name"],
+            "style_version": style.get("version", 1),
+            "reason": "Owner-selected style change.",
+            "alternates": [],
+            "selected_by": "owner",
+            "frozen_iso": _iso_now(),
+        }
+        brief = rec["creative_brief"]
+        brief["image_instructions"] = style.get("image_instructions") or brief.get("image_instructions", "")
+        brief["video_instructions"] = style.get("video_instructions") or brief.get("video_instructions", "")
+        brief["hook"] = style.get("hook") or brief.get("hook", "")
+        brief["story_structure"] = style.get("story_structure") or brief.get("story_structure", "")
+        brief["cta"] = style.get("cta") or brief.get("cta", "")
+        brief["duration_hint"] = style.get("duration_hint") or brief.get("duration_hint", "")
+        brief["aspect_ratio"] = style.get("aspect_ratio") or brief.get("aspect_ratio", "")
+        brief["audio_direction"] = style.get("audio_direction") or brief.get("audio_direction", "")
+        if style.get("platforms"):
+            brief["platforms"] = list(style["platforms"])
+    return _update(rec_id, _mutate)
+
+
+def change_subject_mode(rec_id, mode, character_id=None):
+    """Change Subject Mode (and optionally the character) on a live
+    recommendation. Character mode without any resolvable character is
+    rejected instead of silently falling back."""
+    from . import ads_characters
+    if mode not in ads_characters.SUBJECT_MODES:
+        raise RecommendationError("Subject mode must be 'faceless' or 'character'.", "invalid_subject_mode")
+
+    def _mutate(rec):
+        if mode == "character":
+            resolved = ads_characters.resolve_character(
+                explicit_id=character_id,
+                product_override=(rec.get("character") or {}).get("character_id"),
+            )
+            if resolved["mode"] != "character":
+                raise RecommendationError(
+                    "Character mode needs a character. Save one in the Character Library first.",
+                    "character_required", 400)
+            block = ads_characters.character_brief(resolved)
+            rec["subject_mode"] = "character"
+            rec["character"] = {
+                "character_id": resolved["character"]["id"],
+                "character_name": resolved["character"]["name"],
+                "source": resolved["source"],
+                "reference_media_ids": block.get("reference_media_ids") or [],
+                "instructions": block.get("instructions", ""),
+                "frozen_iso": _iso_now(),
+            }
+        else:
+            rec["subject_mode"] = "faceless"
+            rec["character"] = None
+    return _update(rec_id, _mutate)
+
+
+def select_preferred_image(rec_id, media_id):
+    def _mutate(rec):
+        ids = [img.get("media_id") for img in rec.get("crafted_images") or []]
+        if media_id not in ids:
+            raise RecommendationError("That image is not one of this recommendation's crafted images.",
+                                      "image_not_found", 404)
+        rec["preferred_image_id"] = media_id
+    return _update(rec_id, _mutate)
+
+
+def regenerate_images(rec_id, variation_hints=None):
+    """Re-run image crafting from the SAME original references. Originals
+    are never touched; new variations are appended with fresh metadata."""
+    from . import ads_characters, ads_products, ads_styles
+    rec = get_recommendation(rec_id)
+    style = ads_styles.get_style(rec["style"]["style_id"])
+    references = ["/api/studio/media/%s" % img["media_id"]
+                  for img in rec.get("original_images") or [] if img.get("media_id")]
+    if not references:
+        raise RecommendationError(
+            "No original product images left to craft from. Re-craft the product.",
+            "no_references", 409)
+    resolved = ads_characters.resolve_character(
+        explicit_id=(rec.get("character") or {}).get("character_id"))
+    character_block = ads_characters.character_brief(resolved) if resolved["mode"] == "character" else {}
+    analysis = rec.get("analysis") or {}
+    fake_record = {
+        "id": rec["product_id"],
+        "product": rec.get("product") or {},
+        "manual_data": None,
+        "images": rec.get("original_images") or [],
+    }
+    new_images = []
+    hints = variation_hints if isinstance(variation_hints, list) and variation_hints else [1, 2]
+    for variation in hints[:2]:
+        prompt = ads_products._compose_image_prompt(fake_record, analysis, style, variation,
+                                                    character_block if character_block.get("mode") == "character" else None)
+        try:
+            snapshot, warning = ads_products._run_image_job(prompt, references,
+                                                            rec["creative_brief"].get("aspect_ratio"), "auto")
+        except Exception as exc:  # noqa: BLE001
+            new_images.append({"status": "failed", "variation": variation,
+                               "error": str(exc)[:300], "created_iso": _iso_now()})
+            continue
+        entry = {
+            "status": snapshot.get("state"), "variation": variation, "prompt": prompt,
+            "engine": snapshot.get("engine_label") or snapshot.get("engine"),
+            "job_id": snapshot.get("id"), "references": list(references),
+            "reference_conditioned": bool(references) and not warning, "warning": warning,
+            "created_iso": _iso_now(), "media_id": None, "regenerated": True,
+        }
+        outputs = snapshot.get("outputs") or []
+        if snapshot.get("state") == "complete" and outputs:
+            entry["media_id"] = outputs[0].get("media_id")
+            entry["status"] = "complete"
+        elif snapshot.get("state") == "complete":
+            entry["status"] = "failed"
+            entry["error"] = "Engine finished without an output image."
+        else:
+            entry["error"] = (snapshot.get("error") or {}).get("message", "Generation failed.")
+        new_images.append(entry)
+
+    def _mutate(store_rec):
+        produced = [img for img in new_images if img.get("status") == "complete"]
+        store_rec["crafted_images"] = [img for img in store_rec.get("crafted_images") or []
+                                       if img.get("status") == "complete"] + new_images
+        if produced and not store_rec.get("preferred_image_id"):
+            store_rec["preferred_image_id"] = produced[0].get("media_id")
+    return _update(rec_id, _mutate)
+
+
+def duplicate(rec_id):
+    source = get_recommendation(rec_id)
+    clone = copy.deepcopy(source)
+    clone["id"] = "rec_" + uuid.uuid4().hex[:16]
+    clone["title"] = "%s (copy)" % source["title"]
+    clone["created_iso"] = _iso_now()
+    clone["updated_iso"] = _iso_now()
+    clone["production_jobs"] = []
+    clone["archived"] = False
+    with _lock:
+        store = _read_store()
+        recs = store.get("recommendations") or []
+        recs.insert(0, clone)
+        store["recommendations"] = recs
+        store["updated_iso"] = _iso_now()
+        _write_store(store)
+    return _public(clone)
+
+
+def archive(rec_id, archived=True):
+    def _mutate(rec):
+        rec["archived"] = bool(archived)
+    return _update(rec_id, _mutate, skip_archived=False)
+
+
+def remove(rec_id):
+    with _lock:
+        store = _read_store()
+        rec = _get_locked(store, rec_id)
+        if not rec:
+            raise RecommendationError("Unknown recommendation: %s" % rec_id, "recommendation_not_found", 404)
+        store["recommendations"] = [r for r in store["recommendations"] if r.get("id") != rec["id"]]
+        store["updated_iso"] = _iso_now()
+        _write_store(store)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# GENESIS production handoff (explicit, never automatic)
+# ---------------------------------------------------------------------------
+def build_production_payload(rec_id):
+    """Compose the complete GENESIS intake payload from a recommendation.
+
+    Returns the dict the owner reviews on the production screen. Nothing
+    runs until ``start_production`` is called after explicit confirmation.
+    """
+    rec = get_recommendation(rec_id)
+    brief = rec.get("creative_brief") or {}
+    product = rec.get("product") or {}
+    style = rec.get("style") or {}
+    character = rec.get("character") or {}
+    preferred = rec.get("preferred_image_id")
+    product_media = [img.get("media_id") for img in rec.get("original_images") or [] if img.get("media_id")]
+    crafted_media = [img.get("media_id") for img in rec.get("crafted_images") or [] if img.get("media_id")]
+    creative_direction = " ".join([
+        "Ads Style: %s (v%s)." % (style.get("style_name"), style.get("style_version", 1)),
+        "Angle: %s" % brief.get("angle", ""),
+        "Hook: %s" % brief.get("hook", ""),
+        "Story: %s" % brief.get("story_structure", ""),
+        "Presentation: %s" % brief.get("video_instructions", ""),
+        "Subject mode: %s%s" % (
+            rec.get("subject_mode"),
+            " — %s" % character.get("character_name") if rec.get("subject_mode") == "character" else "",
+        ),
+        "CTA: %s" % brief.get("cta", ""),
+    ]).strip()
+    scenes = []
+    if brief.get("hook"):
+        scenes.append({"title": "Hook", "description": brief["hook"], "kind": "image"})
+    scenes.append({
+        "title": product.get("title") or "Product showcase",
+        "description": brief.get("video_instructions") or brief.get("concept") or "Show the product honestly.",
+        "kind": "video" if preferred else "image",
+    })
+    if brief.get("cta"):
+        scenes.append({"title": "Call to action", "description": brief["cta"], "kind": "image"})
+    payload = {
+        "recommendation_id": rec["id"],
+        "source_kind": "ads_recommendation",
+        "source_id": rec["id"],
+        "title": rec.get("title") or "Ads recommendation",
+        "description": product.get("description") or brief.get("concept") or "",
+        "creative_direction": creative_direction[:3900],
+        "scenes": scenes,
+        "settings": {
+            "aspect_ratio": brief.get("aspect_ratio") or "9:16",
+            "target_platforms": brief.get("platforms") or ["meta_ads"],
+        },
+        "model_media_ids": (character.get("reference_media_ids") or [])[:12],
+        "product_media_ids": (crafted_media[:6] or product_media[:6]),
+        "publishing_metadata": {
+            "title": rec.get("title") or "Ads recommendation",
+            "description": brief.get("concept") or product.get("description") or "",
+            "affiliate_url": product.get("affiliate_url") or "",
+            "sponsored": True,
+            "privacy_status": "private",
+        },
+        "review_context": {
+            "style": style,
+            "subject_mode": rec.get("subject_mode"),
+            "character": character,
+            "preferred_image_id": preferred,
+            "crafted_media_ids": crafted_media,
+            "original_media_ids": product_media,
+            "duration_hint": brief.get("duration_hint"),
+            "platforms": brief.get("platforms"),
+        },
+    }
+    return payload
+
+
+def start_production(rec_id, confirmed=False, overrides=None):
+    """Explicit production entry point. Creates the GENESIS project with the
+    full recommendation context. Returns {recommendation, project}.
+
+    ``confirmed`` must be True — the API layer enforces that the owner saw
+    the production review screen; this double-check is the hard stop that
+    keeps Craft from ever reaching GENESIS.
+    """
+    if not confirmed:
+        raise RecommendationError(
+            "Video production requires explicit confirmation on the production review screen.",
+            "production_not_confirmed", 400)
+    from . import genesis
+    payload = build_production_payload(rec_id)
+    overrides = overrides if isinstance(overrides, dict) else {}
+    for key in ("title", "description", "creative_direction"):
+        if overrides.get(key):
+            payload[key] = str(overrides[key])[:4000]
+    if isinstance(overrides.get("settings"), dict):
+        payload["settings"].update({
+            k: v for k, v in overrides["settings"].items() if v
+        })
+    if isinstance(overrides.get("model_media_ids"), list):
+        payload["model_media_ids"] = [str(m)[:40] for m in overrides["model_media_ids"][:12]]
+    if isinstance(overrides.get("product_media_ids"), list) and overrides["product_media_ids"]:
+        payload["product_media_ids"] = [str(m)[:40] for m in overrides["product_media_ids"][:12]]
+    project = genesis.create_project(payload)
+    job_entry = {
+        "project_id": project["id"],
+        "started_iso": _iso_now(),
+        "status": project.get("status"),
+        "division": project.get("division"),
+    }
+
+    def _mutate(rec):
+        rec.setdefault("production_jobs", []).append(job_entry)
+        rec["status"] = "in_production"
+    updated = _update(rec_id, _mutate)
+    return {"recommendation": updated, "project": project}
+
+
+def record_drive_sync(rec_id, sync_result):
+    """Attach a Google Drive organization result (best-effort, honest)."""
+    def _mutate(rec):
+        rec.setdefault("drive_syncs", []).append({
+            "iso": _iso_now(),
+            "result": sync_result if isinstance(sync_result, dict) else {"status": str(sync_result)[:200]},
+        })
+    return _update(rec_id, _mutate, skip_archived=False)

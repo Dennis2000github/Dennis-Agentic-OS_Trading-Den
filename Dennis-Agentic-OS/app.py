@@ -91,6 +91,10 @@ from backend import studio_secrets as dennis_studio_secrets
 from backend import studio_tools as dennis_studio_tools
 from backend import studio_videokit as dennis_studio_videokit
 from backend import studio_workspaces as dennis_studio_workspaces
+from backend import ads_studio_api as dennis_ads_api
+from backend import ads_products as dennis_ads_products
+from backend import ads_styles as dennis_ads_styles
+from backend import video_formats as dennis_video_formats
 from backend import upif_contracts as dennis_upif_contracts
 from backend import upif_service as dennis_upif_service
 from backend import upif_tools as dennis_upif_tools
@@ -1475,6 +1479,12 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
         # Shared integration registry: providers, capabilities, health, audit.
         if path == '/api/integrations' or path.startswith('/api/integrations/'):
             status, payload = dennis_integrations_api.handle('GET', path, parse_qs(parsed.query), None)
+            return self.send_json(payload, status)
+
+        # Ads Studio product-to-creative workflow (styles, formats, characters,
+        # product links, craft queue, recommendations, Drive organization).
+        if path == '/api/studio/ads' or path.startswith('/api/studio/ads/'):
+            status, payload = dennis_ads_api.handle('GET', path, parse_qs(parsed.query), None)
             return self.send_json(payload, status)
 
         if path.startswith('/api/studio/workspaces/'):
@@ -3246,6 +3256,11 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
 
         if path.startswith('/api/studio/youtube/'):
             status, payload = dennis_youtube_api.handle('POST', path, parse_qs(parsed.query), body)
+            return self.send_json(payload, status)
+
+        # Ads Studio workflow writes (links, craft, characters, styles, production).
+        if path == '/api/studio/ads' or path.startswith('/api/studio/ads/'):
+            status, payload = dennis_ads_api.handle('POST', path, parse_qs(parsed.query), body)
             return self.send_json(payload, status)
 
         if path == '/api/studio/workspaces/active':
@@ -5530,6 +5545,11 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
             status, payload = dennis_youtube_api.handle('PATCH', path, parse_qs(parsed.query), body)
             return self.send_json(payload, status)
 
+        # Ads Studio workflow edits (styles, formats, characters, briefs, overrides).
+        if path == '/api/studio/ads' or path.startswith('/api/studio/ads/'):
+            status, payload = dennis_ads_api.handle('PATCH', path, parse_qs(parsed.query), body)
+            return self.send_json(payload, status)
+
         self.send_error(404, "Endpoint not found")
 
     def do_DELETE(self):
@@ -5607,6 +5627,11 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
         # YouTube Studio editorial APIs.
         if path.startswith('/api/studio/youtube/'):
             status, payload = dennis_youtube_api.handle('DELETE', path, parse_qs(parsed.query), None)
+            return self.send_json(payload, status)
+
+        # Ads Studio workflow removals (links, characters, styles, recommendations).
+        if path == '/api/studio/ads' or path.startswith('/api/studio/ads/'):
+            status, payload = dennis_ads_api.handle('DELETE', path, parse_qs(parsed.query), None)
             return self.send_json(payload, status)
 
         if path.startswith('/api/studio/fashion/model-library/'):
@@ -6031,6 +6056,25 @@ def run(port=PORT):
     # own capability every six hours and tops up after a draft. Override
     # divisions are never touched by the scheduler.
     dennis_cosmos_scheduler.start_scheduler()
+    # Ads Studio: recover craft runs interrupted by a restart (honest
+    # requires_attention states, originals preserved) and keep the shared
+    # Ads Style + Video Format Vault skills current.
+    try:
+        recovered = dennis_ads_products.recover_interrupted()
+        if recovered.get("recovered"):
+            print(f"  Ads Studio craft recovery: {recovered['recovered']} product(s) need attention.")
+    except Exception as exc:
+        print(f"  Ads Studio craft recovery skipped: {exc}")
+    try:
+        dennis_ads_styles.ensure_vault_skill()
+    except Exception as exc:
+        print(f"  Ads style skill refresh skipped: {exc}")
+    try:
+        from backend import ads_skills as dennis_ads_skills
+        published = dennis_ads_skills.publish_all()
+        print(f"  Ads intelligence skills: {', '.join(published['published'])}")
+    except Exception as exc:
+        print(f"  Ads intelligence skills skipped: {exc}")
     # UPIF: register provider adapters + discover generation models. Read-only
     # bootstrap; no credentials required, no generation executed.
     from backend import upif_bootstrap as dennis_upif_bootstrap

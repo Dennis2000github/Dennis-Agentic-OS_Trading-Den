@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend.integrations import executions, registry, store
+from backend.integrations import executions, permissions, registry, store
 
 
 class RegistryTestCase(unittest.TestCase):
@@ -38,10 +38,21 @@ class RegistryTestCase(unittest.TestCase):
                 os.environ[key] = value
 
     # -- providers ---------------------------------------------------------
-    def test_both_providers_registered(self):
+    def test_all_providers_registered(self):
         view = registry.registry()
         ids = {p["provider"] for p in view["providers"]}
-        self.assertEqual(ids, {"shopee", "composio"})
+        self.assertEqual(ids, {"shopee", "composio", "ads_studio"})
+
+    def test_ads_studio_reports_active(self):
+        view = registry.provider_view("ads_studio")
+        self.assertEqual(view["status"], "active")
+        capability_ids = {c["id"] for c in view["capabilities"]}
+        self.assertIn("ads.styles", capability_ids)
+        self.assertIn("ads.recommendations", capability_ids)
+        # Drive organization is a write capability and stays approval-gated.
+        drive = next(c for c in view["capabilities"] if c["id"] == "ads.drive_organizer")
+        self.assertEqual(drive["permission"], permissions.WRITE)
+        self.assertTrue(drive["approval_required"])
 
     def test_shopee_reports_not_configured_without_credentials(self):
         view = registry.provider_view("shopee")

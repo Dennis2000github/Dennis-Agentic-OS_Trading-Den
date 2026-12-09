@@ -118,6 +118,65 @@ PROVIDERS = {
             },
         ),
     },
+    "ads_studio": {
+        "provider": "ads_studio",
+        "label": "Ads Studio Intelligence",
+        "kind": "native",
+        "description": (
+            "Native Ads Studio product-to-creative layer: Ads Styles, the "
+            "Video Format Library, the Character Library, product craft "
+            "pipeline and Recommendations. Served by /api/studio/ads/*."
+        ),
+        "mechanism": "native_api",
+        "credential_env": None,
+        "credential_file": None,
+        "domains": ("ads",),
+        "capabilities": (
+            {
+                "id": "ads.styles",
+                "label": "Ads Style presets",
+                "permission": permissions.READ,
+                "phase": PHASE_SHOPEE,
+                "summary": "Complete creative-direction presets; AI-recommended per product with reasons.",
+            },
+            {
+                "id": "ads.formats",
+                "label": "Video Format Library",
+                "permission": permissions.READ,
+                "phase": PHASE_SHOPEE,
+                "summary": "11-category format catalog with subformats for ad creative planning.",
+            },
+            {
+                "id": "ads.characters",
+                "label": "Character Library & Subject Mode",
+                "permission": permissions.READ,
+                "phase": PHASE_SHOPEE,
+                "summary": "Persistent character sheets + faceless/character subject mode resolution.",
+            },
+            {
+                "id": "ads.products",
+                "label": "Product craft pipeline",
+                "permission": permissions.READ,
+                "phase": PHASE_SHOPEE,
+                "summary": "Affiliate link intake, product extraction, original image preservation, analysis.",
+            },
+            {
+                "id": "ads.recommendations",
+                "label": "Recommendations (creative packages)",
+                "permission": permissions.READ,
+                "phase": PHASE_SHOPEE,
+                "summary": "Frozen creative packages handed to GENESIS only on explicit owner action.",
+            },
+            {
+                "id": "ads.drive_organizer",
+                "label": "Drive asset organization",
+                "permission": permissions.WRITE,
+                "approval_required": True,
+                "phase": PHASE_SHOPEE,
+                "summary": "Per-product folder trees (Composio Drive + guaranteed local mirror).",
+            },
+        ),
+    },
 }
 
 
@@ -190,6 +249,11 @@ def _shopee_status():
         "warning": "" if state.get("configured") else "Add the Shopee Affiliate AppId and secret to configure this provider.",
         "credentials": {"configured": state.get("configured", False), "source": state.get("source")},
     }
+
+
+def _ads_studio_status():
+    """Native Ads Studio layer: always active — it is the local API surface."""
+    return {"status": ACTIVE, "warning": ""}
 
 
 def _youtube_execution_state():
@@ -337,6 +401,8 @@ def provider_view(provider_id):
         status_view = {"status": DISABLED, "warning": "Provider disabled by the owner."}
     elif provider_id == "shopee":
         status_view = _shopee_status()
+    elif provider_id == "ads_studio":
+        status_view = _ads_studio_status()
     else:
         status_view = _composio_status()
     detail = {k: v for k, v in status_view.items() if k not in ("status", "warning")}

@@ -587,6 +587,12 @@ SHARED_INTEGRATION_ACCESS = frozenset({
     "shopee.affiliate_links",
     "composio.youtube.read",
     "composio.youtube.write",
+    "ads.styles",
+    "ads.formats",
+    "ads.characters",
+    "ads.products",
+    "ads.recommendations",
+    "ads.drive_organizer",
 })
 
 

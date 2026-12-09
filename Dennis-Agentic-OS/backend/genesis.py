@@ -368,7 +368,7 @@ def _active_project_keys():
         source = record.get("source") or {}
         if source.get("kind") and source.get("id"):
             keys.add((source["kind"], source["id"]))
-        for field in ("brief_id", "studio_project_id", "topic_id"):
+        for field in ("brief_id", "studio_project_id", "topic_id", "recommendation_id"):
             if source.get(field):
                 keys.add((field, source[field]))
     return keys
@@ -378,7 +378,7 @@ def _row_is_active(row, keys):
     if (row.get("source_kind"), row.get("source_id")) in keys:
         return True
     provenance = row.get("provenance") or {}
-    for field in ("brief_id", "studio_project_id", "topic_id"):
+    for field in ("brief_id", "studio_project_id", "topic_id", "recommendation_id"):
         value = provenance.get(field)
         if value and (field, value) in keys:
             return True
@@ -389,9 +389,9 @@ def _find_related_active(source):
     """Find an active project linked by brief/project/topic identity.
 
     This prevents a brief and its handed-off Studio project (or a topic and
-    its Studio project) from entering production twice.
+    its Studio project, or a Recommendation) from entering production twice.
     """
-    fields = ("brief_id", "studio_project_id", "topic_id")
+    fields = ("brief_id", "studio_project_id", "topic_id", "recommendation_id")
     for record in store.load_projects():
         if not _source_is_active(record):
             continue
@@ -571,6 +571,48 @@ def queue(division=None, query=None):
 # ---------------------------------------------------------------------------
 # Intake — create a production project from an eligible backlog record
 # ---------------------------------------------------------------------------
+def _source_ads_recommendation(rec_id):
+    """Intake source: a crafted Ads Studio Recommendation (explicit handoff).
+
+    Recommendations do not advance a status machine like backlog rows — the
+    recommendation record itself tracks its production jobs — so the
+    advance hook is an honest no-op.
+    """
+    from . import ads_recommendations
+    rec = ads_recommendations.get_recommendation(rec_id)
+    if rec.get("archived"):
+        raise common.CosmosError("not_eligible", "Archived recommendations cannot enter production.", 409)
+    record = dict(rec)
+    product_info = dict(rec.get("product") or {})
+    product_info.setdefault("product_url", product_info.get("affiliate_url") or "")
+    product_info.setdefault("id", rec.get("product_id"))
+    record["product"] = product_info
+    return {
+        "record": record,
+        "source": {
+            "kind": "ads_recommendation",
+            "id": rec.get("id"),
+            "title": rec.get("title"),
+            "description": (rec.get("product") or {}).get("description"),
+            "channel_id": None,
+            "brief_id": None,
+            "studio_project_id": None,
+            "topic_id": None,
+            "recommendation_id": rec.get("id"),
+            "execution_id": None,
+            "agent_id": None,
+            "status_at_intake": rec.get("status"),
+            "config_snapshot": {
+                "style": rec.get("style"),
+                "subject_mode": rec.get("subject_mode"),
+                "character": rec.get("character"),
+                "creative_brief": rec.get("creative_brief"),
+            },
+        },
+        "advance": lambda: None,
+    }
+
+
 def _source_ads_product(product_id):
     product = ads_backlog.get_product(product_id)
     if product.get("archived") or product.get("deleted_at"):
@@ -743,10 +785,12 @@ def create_project(payload):
     source_id = common.clean_text(payload.get("source_id"), "Source id", 80, required=True)
     if source_kind not in (
         "ads_product", "ads_project", "youtube_topic", "youtube_project",
+        "ads_recommendation",
     ):
         raise common.CosmosError(
             "invalid_field",
-            "Source kind must be ads_product, ads_project, youtube_topic or youtube_project.",
+            "Source kind must be ads_product, ads_project, youtube_topic, youtube_project "
+            "or ads_recommendation.",
         )
     existing = store.find_active_by_source(source_kind, source_id)
     if existing:
@@ -769,6 +813,8 @@ def create_project(payload):
             )
     if source_kind == "ads_product":
         resolved = _source_ads_product(source_id)
+    elif source_kind == "ads_recommendation":
+        resolved = _source_ads_recommendation(source_id)
     elif source_kind == "youtube_topic":
         resolved = _source_youtube_topic(source_id, payload.get("channel_id"))
     else:
