@@ -305,6 +305,35 @@ class ProductPipelineTests(unittest.TestCase):
             self.assertIn("verified", finished["analysis"])
             self.assertEqual(finished["analysis"]["verified"]["price"]["raw"], "₱299")
 
+    def test_image_failure_does_not_block_recommendation(self):
+        """Original Shopee images alone are enough: when AI crafting fails,
+        the Recommendation still publishes with the originals and the product
+        completes. Crafting is an enhancement, never a gate."""
+        payload = {
+            "title": "Resilient gadget", "description": "useful tool",
+            "price": {"raw": "₱99"}, "images": ["https://img.example.com/ok.jpg"],
+            "resolved_via": "static",
+        }
+        fake_media = {"id": "med_orig", "width": 500, "height": 500}
+        with mock.patch.object(ads_products.studio_affiliate, "resolve", return_value=payload), \
+                mock.patch.object(ads_products.studio_media, "add_from_url", return_value=fake_media), \
+                mock.patch.object(ads_products.studio_free, "submit_job",
+                                  side_effect=RuntimeError("provider down")):
+            added = ads_products.add_links({"links": "https://shopee.ph/product/resilient"})
+            product_id = added["added"][0]["id"]
+            ads_products.craft_product(product_id)
+            finished = self._wait(product_id)
+        self.assertEqual(finished["status"], "completed")
+        self.assertTrue(finished["recommendation_id"])
+        rec = ads_recommendations.get_recommendation(finished["recommendation_id"])
+        # the Recommendation stands on the ORIGINAL images
+        self.assertEqual(rec["original_images"][0]["media_id"], "med_orig")
+        self.assertEqual([img for img in rec["crafted_images"] if img.get("status") == "complete"], [])
+        self.assertIsNone(rec.get("preferred_image_id"))
+        # product history records the honest crafting limitation
+        notes = " ".join(entry["note"] for entry in finished["progress"])
+        self.assertIn("original", notes.lower())
+
     def test_failed_product_does_not_block_batch(self):
         added = ads_products.add_links({"links": "https://shopee.ph/product/1\nhttps://shopee.ph/product/2"})
         ids = [record["id"] for record in added["added"]]

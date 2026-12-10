@@ -48,7 +48,7 @@
   var LEGACY_REDIRECTS = {
     ads: {
       backlog: { cosmos: "andromeda", note: "The Product Backlog now lives in COSMOS." },
-      products: { cosmos: "ads-craft", note: "Product Craft is the Ads division workspace in COSMOS." }
+      products: { cosmos: "andromeda", note: "Product Craft lives in every agent's Ads division panel in COSMOS." }
     },
     youtube: {
       backlog: { cosmos: "andromeda", note: "The Topic Backlog now lives in COSMOS." },

@@ -12,14 +12,18 @@ images are generated against an Ads Style, and the result is published as a
 
 ```
 Craft                 = Product Intelligence + Original Asset Retrieval
-                        + AI Image Crafting + Creative Recommendation
+                        + Creative Recommendation (original images suffice)
+                        + AI-crafted images as an OPTIONAL enhancement
 Start Video Production = Explicit Owner Approval + GENESIS Production
 ```
 
-Craft NEVER starts video generation. Only `POST /api/studio/ads/recommendations/
-<id>/production` with `confirmed: true` (after the production review modal)
-creates a GENESIS project. The backend enforces this in
-`ads_recommendations.start_production`; the UI mirrors it.
+Craft NEVER starts video generation. Original Shopee images alone are enough
+to publish a Recommendation — if AI image crafting fails, the Recommendation
+still stands on the originals (the product history records the limitation
+honestly). Only `POST /api/studio/ads/recommendations/<id>/production` with
+`confirmed: true` (after the production review modal) creates a GENESIS
+project. The backend enforces this in `ads_recommendations.start_production`;
+the UI mirrors it.
 
 ## Backend modules
 
@@ -55,14 +59,16 @@ as instructions).
 
 ## UI
 
-The workflow lives in the **COSMOS Ads division**: a **Product Craft** rail
-destination next to GENESIS (`C.CRAFT_ID = "ads-craft"`, `js/cosmosAdsCraft.js`,
-rendered with the CosmosGenesis `render(host)` pattern). Five sub-tabs:
-Products (link input + craft controls + live queue), Recommendations (cards +
-detail modal + production review), Ads Styles (library, filters, AI recommend,
-custom styles), Characters (Subject Mode + Character Library), Storage (Drive
-status + local mirror). Polling only while craft is active. Deep links:
-`#cosmos/ads-craft`; legacy `#studio/ads/products` redirects there.
+The workflow is a **capability of the Ads division itself**, rendered inside
+the Ads division panel of **every COSMOS intelligence** (same shared
+products/recommendations for all five agents — one pipeline, one data layer).
+`js/cosmosAdsCraft.js` exposes `divisionBlock()` which `cosmosDashboard.js`
+embeds in the ads division panel: a collapsible **Product Craft** block with
+the link input, Craft controls, the live queue, Recommendations, and modal
+access to the Ads Styles library, the Character Library (Subject Mode) and
+Drive storage. Document-level event delegation survives panel re-renders;
+polling only runs while craft is active. Legacy `#studio/ads/products` deep
+links redirect to the COSMOS Ads division.
 
 ## Image engines
 

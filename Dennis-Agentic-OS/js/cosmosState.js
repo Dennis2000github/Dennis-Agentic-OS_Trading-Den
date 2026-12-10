@@ -22,12 +22,6 @@
   // rendering, quality review and publishing.
   var GENESIS_ID = "genesis";
 
-  // ADS_CRAFT is the Ads division's product-to-creative workspace (affiliate
-  // link intake, craft queue, Recommendations, Ads Styles, Characters). It
-  // sits in the COSMOS rail next to GENESIS and renders through its own
-  // module, exactly like GENESIS does.
-  var CRAFT_ID = "ads-craft";
-
   var DIVISION_TITLES = {
     ads: "Ads Intelligence",
     youtube: "YouTube Intelligence"
@@ -37,14 +31,9 @@
     return String(value || "").trim().toLowerCase() === GENESIS_ID;
   }
 
-  function isCraft(value) {
-    return String(value || "").trim().toLowerCase() === CRAFT_ID;
-  }
-
   function normalizeAgent(value, fallback) {
     var text = String(value || "").trim().toLowerCase();
     if (isGenesis(text)) return GENESIS_ID;
-    if (isCraft(text)) return CRAFT_ID;
     if (AGENT_ORDER.indexOf(text) !== -1) return text;
     return fallback == null ? AGENT_ORDER[0] : fallback;
   }
@@ -138,9 +127,7 @@
 
   function setActiveAgent(state, agentId) {
     state.activeAgent = normalizeAgent(agentId, state.activeAgent);
-    if (state.activeAgent !== GENESIS_ID && state.activeAgent !== CRAFT_ID) {
-      agentState(state, state.activeAgent);
-    }
+    if (state.activeAgent !== GENESIS_ID) agentState(state, state.activeAgent);
     return state.activeAgent;
   }
 
@@ -225,10 +212,8 @@
     state.llmSelections = (data.llm_selections && typeof data.llm_selections === "object")
       ? data.llm_selections : {};
     state.counts = data.counts || state.counts;
-    // GENESIS and the Ads Craft workspace stay selected across refreshes;
-    // only unknown agent ids fall back.
-    if (state.activeAgent !== GENESIS_ID && state.activeAgent !== CRAFT_ID &&
-        AGENT_ORDER.indexOf(state.activeAgent) === -1) state.activeAgent = AGENT_ORDER[0];
+    // GENESIS stays selected across refreshes; only unknown agent ids fall back.
+    if (state.activeAgent !== GENESIS_ID && AGENT_ORDER.indexOf(state.activeAgent) === -1) state.activeAgent = AGENT_ORDER[0];
     AGENT_ORDER.concat(state.agents.map(function (agent) { return agent.id; })).forEach(function (id) {
       if (id) agentState(state, id);
     });
@@ -425,13 +410,11 @@
     var parts = text.split("/").filter(function (part) { return part; });
     if (parts[0] !== "cosmos") return { view: null, agent: null };
     if (parts[1] && isGenesis(parts[1])) return { view: "cosmos", agent: GENESIS_ID };
-    if (parts[1] && isCraft(parts[1])) return { view: "cosmos", agent: CRAFT_ID };
     return { view: "cosmos", agent: parts[1] ? normalizeAgent(parts[1]) : null };
   }
 
   function hashForAgent(agentId) {
     if (isGenesis(agentId)) return "#cosmos/" + GENESIS_ID;
-    if (isCraft(agentId)) return "#cosmos/" + CRAFT_ID;
     return "#cosmos/" + normalizeAgent(agentId);
   }
 
@@ -504,9 +487,7 @@
     AGENT_ORDER: AGENT_ORDER,
     DIVISIONS: DIVISIONS,
     GENESIS_ID: GENESIS_ID,
-    CRAFT_ID: CRAFT_ID,
     isGenesis: isGenesis,
-    isCraft: isCraft,
     normalizeAgent: normalizeAgent,
     normalizeDivision: normalizeDivision,
     divisionTitle: divisionTitle,

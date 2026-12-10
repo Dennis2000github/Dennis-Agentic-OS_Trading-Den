@@ -824,9 +824,11 @@ def _craft_worker(product_id):
             record["style"] = style_snapshot
             _commit_quiet(record)
 
-        # 7. Craft images ---------------------------------------------------------
+        # 7. Recommendation FIRST — original Shopee images alone are enough.
+        #    AI crafting is an enhancement layered on top and can never block
+        #    the Recommendation or fail the product.
         with _lock:
-            _progress(record, "crafting_images", "Generating advertising images from the originals.")
+            _progress(record, "preparing_recommendation", "Publishing the recommendation from the original images.")
             _commit_quiet(record)
         resolved_character = ads_characters.resolve_character(
             explicit_id=record.get("character_id_override"))
@@ -834,20 +836,6 @@ def _craft_worker(product_id):
             if resolved_character["mode"] == "character" else None
         if resolved_character["mode"] == "character" and subject_mode != "character":
             subject_mode = "character"
-        crafted = _craft_images(record, analysis, style, character_block or {})
-        with _lock:
-            record["crafted_images"] = crafted
-            good = [c for c in crafted if c.get("status") == "complete" and c.get("media_id")]
-            if not good:
-                _fail(record, "image_generation_failed",
-                      "No advertising image could be generated. Original product images are preserved.",
-                      attention=True)
-                _commit(record)
-                return
-            _progress(record, "preparing_recommendation", "Preparing the recommendation.")
-            _commit_quiet(record)
-
-        # 8. Recommendation ---------------------------------------------------------
         recommendation = ads_recommendations.create_from_product(record, {
             "style": style_snapshot,
             "analysis": analysis,
@@ -857,11 +845,36 @@ def _craft_worker(product_id):
         })
         with _lock:
             record["recommendation_id"] = recommendation["id"]
+            _progress(record, "completed", "Recommendation ready (original product images).")
+            _commit(record)
+
+        # 8. AI-crafted images — OPTIONAL enhancement, appended when they succeed.
+        with _lock:
+            _progress(record, "crafting_images", "Enhancing the recommendation with AI-crafted images.")
+            _commit_quiet(record)
+        try:
+            crafted = _craft_images(record, analysis, style, character_block or {})
+        except Exception as exc:  # noqa: BLE001 — crafting must never fail the product
+            crafted = [{"status": "failed", "error": str(exc)[:300], "created_iso": _iso_now()}]
+        good = [c for c in crafted if c.get("status") == "complete" and c.get("media_id")]
+        with _lock:
+            record["crafted_images"] = crafted
+            if good:
+                try:
+                    ads_recommendations.attach_crafted_images(recommendation["id"], crafted)
+                    note = "Recommendation enhanced with %d AI-crafted image(s)." % len(good)
+                except Exception as exc:  # noqa: BLE001 — attach is best-effort
+                    note = "AI-crafted %d image(s) locally; attaching to the recommendation failed (%s)." % (
+                        len(good), str(exc)[:120])
+            else:
+                note = "AI image crafting unavailable (%s) — Recommendation stands on the original images." % (
+                    (crafted[0].get("error") or crafted[0].get("warning") or "generation failed")[:120])
             record["craft"] = {
                 "finished_iso": _iso_now(),
                 "image_jobs": [c.get("job_id") for c in crafted if c.get("job_id")],
+                "crafted_count": len(good),
             }
-            _progress(record, "completed", "Recommendation ready.")
+            _progress(record, "completed", note)
             _commit(record)
     except Exception as exc:  # noqa: BLE001 — worker must never die silently
         try:

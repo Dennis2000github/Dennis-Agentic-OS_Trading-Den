@@ -1586,3 +1586,21 @@
   #cosmos-view .cosmos-craft-detailgrid { grid-template-columns: 1fr; }
   #cosmos-view .cosmos-craft-grid { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---- Product Craft division block (collapsed by default) ---- */
+#cosmos-view .cosmos-craft-details {
+  border: 1px solid var(--cosmos-border); border-left: 3px solid var(--cosmos-ads);
+  background: var(--cosmos-panel); border-radius: 12px; padding: 0 14px;
+}
+#cosmos-view .cosmos-craft-details > summary {
+  display: flex; align-items: center; gap: 8px; cursor: pointer; padding: 11px 2px;
+  font-size: 12.5px; color: var(--cosmos-fg); list-style: none;
+}
+#cosmos-view .cosmos-craft-details > summary::-webkit-details-marker { display: none; }
+#cosmos-view .cosmos-craft-details > summary svg { color: var(--cosmos-ads); }
+#cosmos-view .cosmos-craft-sub { color: var(--cosmos-muted); font-size: 11px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#cosmos-view .cosmos-craft-blockbody { display: flex; flex-direction: column; gap: 12px; padding: 2px 2px 14px; }
+#cosmos-view .cosmos-craft-inline { display: flex; flex-direction: column; gap: 8px; }
+#cosmos-view .cosmos-craft-subhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#cosmos-view .cosmos-craft-subhead h4 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--cosmos-muted); }
+#cosmos-view .cosmos-craft-modalgrid { max-height: 52vh; overflow-y: auto; padding-right: 4px; }

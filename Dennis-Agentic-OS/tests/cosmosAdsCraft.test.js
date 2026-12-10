@@ -1,4 +1,4 @@
-/* Tests for the COSMOS Ads division Product Craft module.
+/* Tests for the COSMOS Ads division Product Craft block module.
    Node-runnable via the UMD factory: no DOM is present, so every call must
    degrade to a safe no-op. Run: node tests/cosmosAdsCraft.test.js */
 const assert = require("assert");
@@ -14,22 +14,31 @@ const ok = (name, fn) => {
   }
 };
 
-ok("module exports the CosmosGenesis-style API", () => {
-  for (const key of ["init", "render", "refresh", "setTab", "activeCount",
+ok("module exports the division-block API", () => {
+  for (const key of ["init", "divisionBlock", "refresh", "activeCount",
     "startPolling", "stopPolling"]) {
     assert.strictEqual(typeof CosmosAdsCraft[key], "function", key + " missing");
   }
 });
 
-ok("render/refresh/setTab without DOM are safe no-ops", () => {
-  CosmosAdsCraft.render(null);
-  CosmosAdsCraft.render("cosmos-agent");
-  CosmosAdsCraft.refresh();
-  CosmosAdsCraft.setTab("products");
-  CosmosAdsCraft.setTab("does-not-exist");
+ok("divisionBlock returns the shared-block markup", () => {
+  const html = CosmosAdsCraft.divisionBlock();
+  assert.ok(html.includes('id="cosmos-craft-block"'), "block root missing");
+  assert.ok(html.includes("Product Craft"), "title missing");
+  assert.ok(html.includes("cosmos-craft-links"), "link input missing");
+  assert.ok(html.includes("data-adsflow-open=\"styles\""), "styles entry missing");
+  assert.ok(html.includes("data-adsflow-open=\"characters\""), "characters entry missing");
+  assert.ok(html.includes("data-adsflow-open=\"storage\""), "storage entry missing");
+  assert.ok(!html.includes("Start Video Production"), "production must only exist in modals");
 });
 
-ok("activeCount reports zero with no queue state", () => {
+ok("divisionBlock states craft never auto-produces video", () => {
+  const html = CosmosAdsCraft.divisionBlock();
+  assert.ok(html.includes("Craft never starts video production"), "rule must be visible");
+});
+
+ok("refresh/activeCount without DOM are safe no-ops", () => {
+  CosmosAdsCraft.refresh();
   assert.strictEqual(CosmosAdsCraft.activeCount(), 0);
 });
 

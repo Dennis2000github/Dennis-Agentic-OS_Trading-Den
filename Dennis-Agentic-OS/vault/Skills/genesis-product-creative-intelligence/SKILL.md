@@ -8,7 +8,8 @@ description: >-
 
 ## Pipeline contract
 Craft = product intelligence + original asset retrieval + AI image crafting + a Recommendation.
-It never triggers video generation.
+It never triggers video generation. The owner-facing workflow is the Product Craft
+rail tab in the COSMOS Ads division.
 
 ## Access order (honest)
 1. Official Shopee Affiliate API when credentials exist (`/api/integrations/shopee/*`).

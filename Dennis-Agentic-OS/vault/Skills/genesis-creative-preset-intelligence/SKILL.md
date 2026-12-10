@@ -8,6 +8,7 @@ description: >-
 
 ## Purpose
 Turn product context into an actionable creative direction — never a random pick.
+The owner-facing workflow lives in the COSMOS Ads division (Product Craft rail tab).
 
 ## Sources of truth (read, don't copy)
 - Video Format Library: `GET /api/studio/ads/formats` (11 categories, hierarchical formats/subformats).

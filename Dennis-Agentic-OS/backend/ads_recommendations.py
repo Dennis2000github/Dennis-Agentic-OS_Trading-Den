@@ -410,6 +410,25 @@ def regenerate_images(rec_id, variation_hints=None):
     return _update(rec_id, _mutate)
 
 
+def attach_crafted_images(rec_id, crafted):
+    """Attach successfully AI-crafted images to an existing Recommendation
+    (post-publish enhancement — the originals were already enough)."""
+    good = [dict(image) for image in crafted or []
+            if image.get("status") == "complete" and image.get("media_id")]
+    if not good:
+        raise RecommendationError("No completed crafted images to attach.", "no_crafted_images", 400)
+
+    def _mutate(rec):
+        existing = {img.get("media_id") for img in rec.get("crafted_images") or []}
+        added = [img for img in good if img["media_id"] not in existing]
+        rec["crafted_images"] = [img for img in rec.get("crafted_images") or []
+                                 if img.get("status") == "complete"] + added
+        if not rec.get("preferred_image_id"):
+            rec["preferred_image_id"] = added[0]["media_id"]
+        rec["enhanced_iso"] = _iso_now()
+    return _update(rec_id, _mutate)
+
+
 def duplicate(rec_id):
     source = get_recommendation(rec_id)
     clone = copy.deepcopy(source)
