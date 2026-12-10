@@ -1002,7 +1002,11 @@
       '    <div class="cosmos-division-stats"><span><b>' + cards.length + "</b>/" + BOARD_SIZE + " cards</span></div>",
       "  </header>",
       llmRowBlock(division),
-      configBlock(division, agent),
+      // ADS division: Product Craft REPLACES the active-configuration panel —
+      // the affiliate-link → Recommendation workflow is the division's config.
+      (division === "ads" && window.CosmosAdsCraft)
+        ? window.CosmosAdsCraft.divisionBlock()
+        : configBlock(division, agent),
       autonomyBlock(division, agent),
       '<section class="cosmos-results">',
       '  <div class="cosmos-section-head"><div><h3>Recommendations</h3><p>' +
@@ -1013,7 +1017,6 @@
           ? "The agent fills this board automatically (every 6 hours) or you can switch to Override and run it now."
           : "Switch to Autonomous, or supply a task and press " + (((agent.capabilities || {})[division] || {}).action_label || "Discover") + "."),
       "</section>",
-      (division === "ads" && window.CosmosAdsCraft) ? window.CosmosAdsCraft.divisionBlock() : "",
       (division === "youtube" && agent.id === "quasar") ? quasarResearchBlock() : "",
       '<details class="cosmos-history-details">',
       '  <summary><i data-lucide="chevron-right" class="cosmos-history-caret w-3 h-3"></i> Execution history' +

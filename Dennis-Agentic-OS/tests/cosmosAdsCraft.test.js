@@ -21,14 +21,15 @@ ok("module exports the division-block API", () => {
   }
 });
 
-ok("divisionBlock returns the shared-block markup", () => {
+ok("divisionBlock returns the open config-panel markup", () => {
   const html = CosmosAdsCraft.divisionBlock();
-  assert.ok(html.includes('id="cosmos-craft-block"'), "block root missing");
-  assert.ok(html.includes("Product Craft"), "title missing");
+  assert.ok(html.includes('id="cosmos-craft-panel"'), "panel root missing");
+  assert.ok(html.includes("cosmos-config-head"), "must match the config-panel chrome it replaces");
+  assert.ok(!html.includes("<details"), "panel must be open, not collapsed");
   assert.ok(html.includes("cosmos-craft-links"), "link input missing");
-  assert.ok(html.includes("data-adsflow-open=\"styles\""), "styles entry missing");
-  assert.ok(html.includes("data-adsflow-open=\"characters\""), "characters entry missing");
-  assert.ok(html.includes("data-adsflow-open=\"storage\""), "storage entry missing");
+  assert.ok(html.includes('data-adsflow-open="styles"'), "styles entry missing");
+  assert.ok(html.includes('data-adsflow-open="characters"'), "characters entry missing");
+  assert.ok(html.includes('data-adsflow-open="storage"'), "storage entry missing");
   assert.ok(!html.includes("Start Video Production"), "production must only exist in modals");
 });
 

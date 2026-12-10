@@ -20,7 +20,17 @@
 (function (root, factory) {
   var api = factory();
   if (typeof module !== "undefined" && module.exports) module.exports = api;
-  if (root) root.CosmosAdsCraft = api;
+  if (root) {
+    root.CosmosAdsCraft = api;
+    // Self-init (inside scope — a trailing block here cannot see `api`).
+    if (typeof document !== "undefined") {
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", function () { api.init(); });
+      } else {
+        api.init();
+      }
+    }
+  }
 })(typeof window !== "undefined" ? window : null, function () {
   "use strict";
 
@@ -167,13 +177,14 @@
 
   function divisionBlock() {
     var summary = craftCountsSummary();
-    return '<details class="cosmos-craft-details" id="cosmos-craft-block">' +
-      "<summary><i data-lucide=\"shopping-bag\" class=\"w-3.5 h-3.5\"></i>" +
-      "<b>Product Craft</b><span class=\"cosmos-craft-sub\">Shopee affiliate links → Recommendations (shared by all intelligences)</span>" +
-      '<span class="cosmos-count" id="cosmos-craft-summary-counts">' + esc(summary || "idle") + "</span>" +
-      "</summary>" +
+    return '<section class="cosmos-config cosmos-craft-panel" id="cosmos-craft-panel">' +
+      '<div class="cosmos-config-head"><span>Product Craft</span>' +
+      '<em id="cosmos-craft-summary-counts">' + esc(summary || "idle") + "</em></div>" +
       '<div class="cosmos-craft-blockbody">' +
-      '<p class="cosmos-craft-hint">Original Shopee images are always preserved and are enough to publish a Recommendation; AI-crafted images are added as an enhancement when generation succeeds. Craft never starts video production.</p>' +
+      '<p class="cosmos-craft-hint">Paste Shopee affiliate links — the pipeline preserves the original product images, ' +
+      "analyzes the product, recommends an explained Ads Style and publishes a Recommendation. Originals alone are " +
+      "enough; AI-crafted images are added as an enhancement. Craft never starts video production — that is an " +
+      "explicit handoff to GENESIS from a Recommendation." + "</p>" +
       '<div class="cosmos-craft-inline">' +
       '<textarea id="cosmos-craft-links" class="cosmos-craft-input" rows="2" placeholder="https://shopee.ph/product/123&#10;https://s.shopee.ph/XXXXXX (one per line)"></textarea>' +
       '<div class="cosmos-craft-actions">' +
@@ -191,7 +202,7 @@
       '<button type="button" class="cosmos-btn" id="cosmos-craft-refresh-recs" title="Refresh"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></button></div>' +
       '<div id="cosmos-craft-recs" class="cosmos-craft-grid"></div>' +
       "</div>" +
-      "</details>";
+      "</section>";
   }
 
   // ------------------------------------------------------------------
@@ -317,7 +328,7 @@
   }
 
   function refresh() {
-    if (!$("cosmos-craft-block")) return; // not on an ads division panel right now
+    if (!$("cosmos-craft-panel")) return; // no ads division panel in the DOM right now
     loadQueue();
     loadRecs();
   }
@@ -1138,8 +1149,3 @@
     stopPolling: stopPolling,
   };
 });
-
-if (typeof document !== "undefined") {
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { api.init(); });
-  else api.init();
-}
