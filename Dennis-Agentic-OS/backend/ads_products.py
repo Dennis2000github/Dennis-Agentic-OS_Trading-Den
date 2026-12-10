@@ -814,6 +814,18 @@ def _craft_worker(product_id):
             "subject_mode_note": selection.get("subject_mode_note", ""),
             "selected_by": "ai",
             "snapshot_iso": _iso_now(),
+            # Recipe fields so the Recommendation's creative brief carries the
+            # full frozen direction (hook, CTA, duration, instructions...).
+            "format_id": style.get("format_id", ""),
+            "story_structure": style.get("story_structure", ""),
+            "hook": style.get("hook", ""),
+            "cta": style.get("cta", ""),
+            "duration_hint": style.get("duration_hint", ""),
+            "aspect_ratio": style.get("aspect_ratio", ""),
+            "platforms": style.get("platforms") or [],
+            "audio_direction": style.get("audio_direction", ""),
+            "image_instructions": style.get("image_instructions", ""),
+            "video_instructions": style.get("video_instructions", ""),
         }
         analysis["style_selection"] = {
             "style_id": style_snapshot["style_id"],

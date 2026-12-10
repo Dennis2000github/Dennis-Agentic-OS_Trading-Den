@@ -498,6 +498,11 @@ def _run_image(plan, job_id):
     refs = [url for url in (plan.get("image_urls") or []) if url]
     engine = str(plan.get("engine") or "auto").strip().lower()
 
+    # "auto" honors its documented contract: Google Gemini when a key exists
+    # (reference-conditioned edits work), Pollinations otherwise.
+    if engine == "auto" and google_available():
+        engine = "google"
+
     if engine in ("google", "google-gemini-image"):
         if not google_available():
             raise FreeError(
