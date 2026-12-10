@@ -26,6 +26,8 @@
 
   var S = {
     initialized: false,
+    mediaToken: null,
+    mediaTokenLoading: false,
     queue: { counts: {}, active: [], total: 0 },
     products: [],
     recs: [],
@@ -108,6 +110,35 @@
 
   function describeError(err) {
     return String(err && err.message ? err.message : err || "Request failed.");
+  }
+
+  // Media endpoints are owner-gated: previews need the session token on the
+  // URL (the same mechanism the Studio module uses). The token is public
+  // bootstrap data from /api/auth/session, stable per app process.
+  function loadToken(force) {
+    if (typeof fetch === "undefined") return Promise.resolve(null);
+    if (S.mediaToken && !force) return Promise.resolve(S.mediaToken);
+    if (S.mediaTokenLoading) return Promise.resolve(null);
+    S.mediaTokenLoading = true;
+    return fetch("/api/auth/session").then(function (response) { return response.json(); })
+      .then(function (data) {
+        S.mediaToken = (data && data.token) || null;
+        S.mediaTokenLoading = false;
+        if (S.mediaToken) refresh(); // re-render previews that loaded before the token
+        return S.mediaToken;
+      }).catch(function () {
+        S.mediaTokenLoading = false;
+        return null;
+      });
+  }
+
+  function mediaSrc(url) {
+    var text = String(url || "");
+    if (!S.mediaToken || text.indexOf("/api/studio/media/") !== 0 || text.indexOf("token=") !== -1) {
+      return text;
+    }
+    return text + (text.indexOf("?") === -1 ? "?" : "&") +
+      "token=" + encodeURIComponent(S.mediaToken);
   }
 
   function timeAgo(iso) {
@@ -201,7 +232,7 @@
       (product.progress || []).slice(-1).forEach(function (entry) { note = entry.note || entry.state; });
       var image = (product.images || [])[0];
       var thumb = image && image.url
-        ? '<img class="cosmos-craft-thumb" src="' + esc(image.url) + '" alt="">'
+        ? '<img class="cosmos-craft-thumb" src="' + esc(mediaSrc(image.url)) + '" alt="">'
         : '<div class="cosmos-craft-thumb cosmos-craft-thumb-empty"><i data-lucide="image"></i></div>';
       var actions = [];
       if (["pending", "failed", "requires_attention"].indexOf(product.status) !== -1) {
@@ -243,7 +274,7 @@
     (rec.crafted_images || []).forEach(function (img) { if (img.media_id === rec.preferred_image_id) image = img; });
     if (!image) image = (rec.crafted_images || [])[0] || (rec.original_images || [])[0];
     var thumb = image && image.url
-      ? '<img class="cosmos-craft-cardimg" src="' + esc(image.url) + '" alt="">'
+      ? '<img class="cosmos-craft-cardimg" src="' + esc(mediaSrc(image.url)) + '" alt="">'
       : '<div class="cosmos-craft-cardimg cosmos-craft-thumb-empty"><i data-lucide="image"></i></div>';
     var price = product.price && (product.price.raw || product.price.min)
       ? esc(product.price.raw || product.price.min) : "";
@@ -382,12 +413,12 @@
       var character = rec.character || {};
       var price = product.price && (product.price.raw || product.price.min) ? esc(product.price.raw || product.price.min) : "—";
       var originalImgs = (rec.original_images || []).map(function (img) {
-        return img.url ? '<img class="cosmos-craft-shot" src="' + esc(img.url) + '" alt="original">' : "";
+        return img.url ? '<img class="cosmos-craft-shot" src="' + esc(mediaSrc(img.url)) + '" alt="original">' : "";
       }).join("");
       var craftedImgs = (rec.crafted_images || []).filter(function (img) { return img.status === "complete"; }).map(function (img) {
         var preferred = img.media_id === rec.preferred_image_id ? " is-preferred" : "";
         return '<div class="cosmos-craft-shotwrap' + preferred + '" data-adsflow-pick="' + esc(img.media_id) + '" title="Select as preferred">' +
-          '<img class="cosmos-craft-shot" src="' + esc(img.url) + '" alt="crafted">' +
+          '<img class="cosmos-craft-shot" src="' + esc(mediaSrc(img.url)) + '" alt="crafted">' +
           (img.media_id === rec.preferred_image_id ? '<span class="cosmos-craft-pickbadge">Preferred</span>' : "") +
           "</div>";
       }).join("");
@@ -707,7 +738,7 @@
     host.innerHTML = S.characters.map(function (character) {
       var reference = (character.references || [])[0];
       var thumb = reference && reference.url
-        ? '<img class="cosmos-craft-cardimg" src="' + esc(reference.url) + '" alt="">'
+        ? '<img class="cosmos-craft-cardimg" src="' + esc(mediaSrc(reference.url)) + '" alt="">'
         : '<div class="cosmos-craft-cardimg cosmos-craft-thumb-empty"><i data-lucide="user"></i></div>';
       var isDefault = character.id === S.defaultCharacterId;
       return '<div class="cosmos-craft-card cosmos-craft-charcard">' +
@@ -1095,6 +1126,7 @@
   // ------------------------------------------------------------------
   function init() {
     bind();
+    loadToken();
   }
 
   return {
