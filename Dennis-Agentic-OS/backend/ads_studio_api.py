@@ -107,6 +107,17 @@ def _route(method, parts, query, body):
             return 200, ads_image_engines.set_preferred_engine(_body(body, "engine"))
         raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
 
+    # -- creative-direction selection (3-level dropdown state) ------------------------
+    if head == "creative-selection":
+        if method == "GET":
+            from . import ads_products as _products
+            return 200, _products.get_creative_selection()
+        if method == "POST":
+            from . import ads_products as _products
+            return 200, _products.set_creative_selection(
+                _body(body, "mode"), _body(body, "format_id"), _body(body, "style_id"))
+        raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
+
     # -- drive -----------------------------------------------------------------------
     if head == "drive":
         if method == "GET" and not parts[1:]:
@@ -279,6 +290,10 @@ def _route_characters(head, method, parts, query, body):
         raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
 
     character_id = parts[0]
+    if character_id == "default" and len(parts) == 2 and parts[1] == "clear" and method == "POST":
+        # POST /characters/default/clear — remove the global default so the
+        # hierarchy falls through to Faceless.
+        return 200, ads_characters.clear_default()
     if len(parts) == 1:
         if method == "GET":
             return 200, ads_characters.get_character(character_id)

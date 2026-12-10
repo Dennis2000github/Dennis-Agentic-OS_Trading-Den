@@ -948,6 +948,76 @@ def recommend_style(product, subject_mode=None, platform=None):
     }
 
 
+def style_from_format(format_record):
+    """Synthesize a complete Ads Style recipe FROM a manually selected format.
+
+    Level-2 manual selection in the UI picks a single format; the craft
+    pipeline still needs full production direction, so the format's own
+    metadata (visual traits, camera, scene structure, pacing, example)
+    is expanded into a frozen-style-shaped recipe. The result is an
+    in-memory style record — never persisted into the catalog — marked
+    with ``id = "format:<format_id>"`` so recommendations can re-resolve it.
+    """
+    fmt = dict(format_record or {})
+    if not fmt.get("id"):
+        raise StyleError("A format record is required.", "format_required")
+    look = fmt.get("visual_traits") or "Clean, honest presentation with soft key light."
+    camera = fmt.get("camera") or "Steady, deliberate camera moves that keep the product readable."
+    scene = fmt.get("scene_structure") or "Open on the product, one clear demonstration beat, hold the result."
+    pacing = fmt.get("editing_pacing") or "Simple cuts that never hide the product."
+    example = fmt.get("example_instructions") or ""
+    identity = (
+        "Preserve the product's exact identity from the reference images: shape, color, materials, "
+        "proportions, logos and distinctive details. Do not redesign the product."
+    )
+    image_instructions = (example or look) + " " + identity
+    video_instructions = ". ".join(part for part in (example, camera, pacing) if part) or look
+    return {
+        "id": "format:%s" % fmt["id"],
+        "name": "%s (format)" % (fmt.get("name") or fmt["id"]),
+        "group": "From format",
+        "summary": fmt.get("description") or "",
+        "platform": ", ".join(fmt.get("platforms") or []) or "TikTok, Reels",
+        "source": "format",
+        "best_for": list(fmt.get("intended_for") or []),
+        "keywords": list(fmt.get("tags") or []),
+        "format_id": fmt["id"],
+        "subformat_id": "",
+        "visual_aesthetic": look,
+        "presentation_style": "%s presentation" % (fmt.get("name") or "format"),
+        "camera_direction": camera,
+        "subject_direction": fmt.get("subject_movement") or "",
+        "scene_design": scene,
+        "lighting": "Soft key light with honest color; product always readable.",
+        "editing_direction": pacing,
+        "story_structure": scene,
+        "hook": "Open on the product already doing something interesting.",
+        "product_presentation": "The product is the hero of every frame.",
+        "cta": "Point to the link: 'check the price below'.",
+        "audio_direction": "Light music bed; product sounds kept.",
+        "image_instructions": image_instructions.strip()[:1900],
+        "video_instructions": video_instructions.strip()[:1900],
+        "duration_hint": fmt.get("duration_hint") or "10-25s",
+        "aspect_ratio": fmt.get("aspect_ratio") or "9:16",
+        "platforms": list(fmt.get("platforms") or ["tiktok", "reels", "shorts"]),
+        "subject_modes": list(fmt.get("subject_modes") or SUBJECT_MODES),
+        "required_references": ["product image"],
+        "prompt": video_instructions.strip()[:1900],
+        "version": 1,
+        "enabled": True,
+    }
+
+
+def resolve_style_or_format(reference):
+    """Resolve a style reference that may be a normal style id OR a
+    ``"format:<format_id>"`` reference produced by manual format selection."""
+    reference = str(reference or "")
+    if reference.startswith("format:"):
+        fmt = video_formats.get_format(reference[len("format:"):])
+        return style_from_format(fmt)
+    return get_style(reference)
+
+
 # Legacy one-shot matcher kept for callers (studio_affiliate) and quick checks.
 _MATCHERS = [
     ("car-pov", ["car", "vehicle", "automotive", "dashboard", "driving", "dash mount", "phone holder", "car mount"]),

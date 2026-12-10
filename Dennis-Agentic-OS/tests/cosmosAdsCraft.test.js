@@ -27,9 +27,19 @@ ok("divisionBlock returns the open config-panel markup", () => {
   assert.ok(html.includes("cosmos-config-head"), "must match the config-panel chrome it replaces");
   assert.ok(!html.includes("<details"), "panel must be open, not collapsed");
   assert.ok(html.includes("cosmos-craft-links"), "link input missing");
-  assert.ok(html.includes('data-adsflow-open="styles"'), "styles entry missing");
-  assert.ok(html.includes('data-adsflow-open="characters"'), "characters entry missing");
+  assert.ok(html.includes("cosmos-craft-direction"), "3-level creative-direction dropdown missing");
+  assert.ok(html.includes("cosmos-craft-format-search"), "format search missing");
+  assert.ok(html.includes("data-adsflow-mode="), "subject mode toggle missing");
+  assert.ok(html.includes("cosmos-craft-character"), "character dropdown missing");
+  assert.ok(html.includes("cosmos-craft-upload-char"), "character upload missing");
+  assert.ok(html.includes('data-adsflow-open="formats"'), "formats library entry missing");
   assert.ok(html.includes('data-adsflow-open="storage"'), "storage entry missing");
+  assert.ok(html.includes("cosmos-craft-char-file"), "hidden file input missing");
+  // character/subject controls must sit BELOW the input box, before the queue
+  const inputAt = html.indexOf("cosmos-craft-links");
+  const charRowAt = html.indexOf("cosmos-craft-charrow");
+  const queueAt = html.indexOf("cosmos-craft-queue\"");
+  assert.ok(inputAt !== -1 && charRowAt > inputAt && charRowAt < queueAt, "character row must be between input and queue");
   assert.ok(!html.includes("Start Video Production"), "production must only exist in modals");
 });
 

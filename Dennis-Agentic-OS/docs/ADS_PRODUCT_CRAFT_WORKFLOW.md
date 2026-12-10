@@ -1,6 +1,33 @@
-# Ads Studio — Product Craft Workflow (Ads Style, Product Intelligence & Character-Driven Creative)
+# Ads Studio — Product Craft Workflow (Ads Formats, Ads Styles & Product Intelligence)
 
-_Implemented: 2026-12-10_
+_Implemented: 2026-12-10 · Format Library: 2026-12-10_
+
+## Terminology (locked)
+
+* **Ads Format** — one individual video presentation format (the central
+  registry: 220+ formats, 14 categories, `backend/video_formats.py`).
+* **Ads Style** — a complete creative preset combining formats, aesthetics,
+  camera, storytelling and production instructions (`backend/ads_styles.py`).
+* **Ads Recommendation** — the product-specific creative concept produced by
+  crafting an affiliate link (`backend/ads_recommendations.py`).
+
+## The 3-level creative-direction dropdown
+
+Sits below the link input in the Product Craft panel and its state applies
+to products crafted from then on:
+
+1. **Level 1 — Ads Styles (complete presets · AI Auto-Select):** the agent
+   analyzes the product and recommends an explained style; the owner can pin
+   a preset instead.
+2. **Level 2 — Ads Formats (manual):** all 220+ formats, grouped by category,
+   filterable via the search field; a pinned format is synthesized into a
+   complete production recipe (`ads_styles.style_from_format`).
+3. **Level 3 — Custom combination:** build a format + production elements
+   into a new saved Ads Style.
+
+Character & Subject Mode controls sit directly below the input box: a
+Faceless/Character Sheet toggle, the character dropdown (default marked,
+upload button included) — never a separate panel below the recommendations.
 
 The Ads Studio workspace gained a complete **product-to-creative-recommendation**
 workflow. The user pastes Shopee Affiliate links, agents analyze the products,

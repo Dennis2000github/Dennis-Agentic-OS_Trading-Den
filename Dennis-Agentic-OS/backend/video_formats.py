@@ -32,10 +32,10 @@ FORMATS_FILE = os.path.join(DATA_DIR, "video_formats.json")
 SCHEMA_VERSION = 1
 
 # ---------------------------------------------------------------------------
-# Categories (fixed vocabulary — 11, per the creative-system spec)
+# Categories (fixed vocabulary — 14, per the Ads Format Library spec)
 # ---------------------------------------------------------------------------
 CATEGORIES = [
-    {"id": "fashion-appearance", "name": "Fashion & Appearance",
+    {"id": "fashion-appearance", "name": "Fashion, Outfit & Appearance",
      "description": "Worn items presented on a body: apparel, shoes, bags, jewelry, watches, beauty looks.",
      "icon": "shirt"},
     {"id": "product-showcase", "name": "Product Showcase",
@@ -44,7 +44,7 @@ CATEGORIES = [
     {"id": "ugc-influencer", "name": "UGC & Influencer",
      "description": "Creator-voice content: talking to camera, honest reactions, casual framing.",
      "icon": "user"},
-    {"id": "pov-perspective", "name": "POV & Perspective",
+    {"id": "pov-perspective", "name": "POV (Point of View)",
      "description": "First-person camera: hands, dashboards, desks, mirrors — the viewer IS the user.",
      "icon": "eye"},
     {"id": "demo-educational", "name": "Demonstration & Educational",
@@ -68,6 +68,15 @@ CATEGORIES = [
     {"id": "specialized-commercial", "name": "Specialized Commercial",
      "description": "Sales-driven commercial structures: offers, bundles, live-shopping, catalogue spots.",
      "icon": "megaphone"},
+    {"id": "commerce-shopping", "name": "Commerce & Shopping",
+     "description": "Marketplace-native selling formats: listings, carts, price reveals, finds and deals.",
+     "icon": "shopping-cart"},
+    {"id": "character-presenter", "name": "Character & Presenter-Based",
+     "description": "Persistent characters and presenters carrying the ad: reviews, demos, story ads.",
+     "icon": "drama"},
+    {"id": "comparison-decision", "name": "Comparison & Decision-Making",
+     "description": "Head-to-head and decision-support formats that help buyers choose.",
+     "icon": "scale"},
 ]
 
 _CATEGORY_IDS = {c["id"] for c in CATEGORIES}
@@ -497,6 +506,551 @@ DEFAULT_FORMATS = [
 
 _DEFAULT_IDS = {f["id"] for f in DEFAULT_FORMATS}
 
+# ---------------------------------------------------------------------------
+# The Ads Format Library seed — the 220 individual presentation formats,
+# organized in the 14 categories above. Stored as compact tuples and expanded
+# with per-category defaults; new formats join via add_format() without any
+# agent-workflow changes. Records whose concept already exists as a curated
+# rich record (same normalized name) are skipped in favor of the rich one.
+# Tuple: (name, description, tags, intended_for, subject_modes or None)
+# ---------------------------------------------------------------------------
+_CATEGORY_DEFAULTS = {
+    "fashion-appearance": ("12-25s", ["tiktok", "reels", "shorts"]),
+    "product-showcase": ("8-20s", ["tiktok", "reels", "shorts", "marketplace"]),
+    "ugc-influencer": ("15-40s", ["tiktok", "reels", "shorts"]),
+    "pov-perspective": ("10-25s", ["tiktok", "reels", "shorts"]),
+    "demo-educational": ("20-45s", ["tiktok", "reels", "shorts", "youtube"]),
+    "story-advertising": ("15-35s", ["tiktok", "reels", "meta_ads"]),
+    "transformation": ("10-25s", ["tiktok", "reels", "shorts"]),
+    "cinematic-creative": ("12-30s", ["tiktok", "reels", "meta_ads"]),
+    "social-viral": ("7-20s", ["tiktok", "reels", "shorts"]),
+    "lifestyle": ("15-35s", ["tiktok", "reels", "shorts"]),
+    "specialized-commercial": ("10-25s", ["tiktok", "reels", "meta_ads"]),
+    "commerce-shopping": ("10-25s", ["tiktok", "reels", "marketplace"]),
+    "character-presenter": ("15-35s", ["tiktok", "reels", "shorts"]),
+    "comparison-decision": ("15-30s", ["tiktok", "reels", "shorts", "youtube"]),
+}
+
+SEED_FORMATS = {
+    # -- 1. Fashion, Outfit & Appearance (items 1-20) ------------------------
+    "fashion-appearance": [
+        # "Mirror Selfie Showcase" exists as the rich curated record; its four
+        # list items below ALSO exist as standalone formats (and remain
+        # subformats on the parent) so Level-2 manual selection can pick each.
+        ("Mirror Outfit Check", "Quick fit-check beats in the mirror: step in, turn, adjust, approve.",
+         "mirror", "apparel", None),
+        ("Mirror Try-On", "Garment goes on camera — unboxing-to-wearing inside the mirror frame.",
+         "mirror", "apparel", None),
+        ("Full-Body Mirror Showcase", "Head-to-toe mirror reads with slow 360 turns and drape moments.",
+         "mirror", "apparel", None),
+        ("Mirror POV", "Phone-raised first-person mirror angle; the reflection leads the frame.",
+         "mirror", "apparel", ["faceless"]),
+        ("Outfit of the Day (OOTD)", "One outfit, one day: quick styled beats from morning to out the door.",
+         "ootd", "apparel", None),
+        ("Outfit Haul", "Several newly bought pieces styled one after another in rhythm.",
+         "haul", "apparel", None),
+        ("Get Ready With Me (GRWM)", "The product slots into a getting-ready routine with satisfying application beats.",
+         "grwm", "beauty", ["character"]),
+        ("Outfit Transformation", "From basic to styled: the same base outfit upgraded with the product.",
+         "transformation", "apparel", None),
+        ("Fashion Lookbook", "Editorial-style sequence of looks built around the product.",
+         "lookbook", "apparel", None),
+        ("Runway Showcase", "Catwalk-style walk presentation of the product.",
+         "runway", "apparel", None),
+        ("Streetwear Showcase", "Urban, attitude-led presentation with city backdrops.",
+         "streetwear", "apparel", None),
+        ("Shoe Try-On Showcase", "Feet-first try-on: on-foot shots, walk cycles, detail passes.",
+         "shoes", "shoes", None),
+        ("Bag Showcase", "Carry, open and style the bag; capacity and hardware moments.",
+         "bag", "bags", None),
+        ("Accessories Showcase", "Jewelry, watches and small accessories styled into looks.",
+         "accessories", "jewelry", None),
+        ("Clothing Fit Demonstration", "Fit-focused: stretch, drape, sizing truth on a real body.",
+         "fit", "apparel", None),
+        ("Styling Tutorial", "Teach 2-3 ways to style the product.",
+         "styling", "apparel", None),
+        ("Outfit Combination Showcase", "Mix-and-match: the product paired into multiple combos.",
+         "combos", "apparel", None),
+        ("Seasonal Fashion Showcase", "Season-anchored styling (holiday, rainy season, school opening).",
+         "seasonal", "apparel", None),
+    ],
+    # -- 2. Product Showcase (21-42) ------------------------------------------
+    "product-showcase": [
+        ("Classic Product Showcase", "Straightforward staged presentation: angles, details, use.",
+         "classic", "any", ["faceless", "character"]),
+        ("Cinematic Product Showcase", "Graded, dramatic-light presentation of the product.",
+         "cinematic", "premium", ["faceless"]),
+        ("360-Degree Product Showcase", "Full rotation so every side reads.",
+         "360", "gadgets", ["faceless"]),
+        ("Rotating Product Showcase", "Continuous turntable rotation on a clean set.",
+         "rotate", "any", ["faceless"]),
+        ("Floating Product Showcase", "Levitating product with soft shadows and slow drift.",
+         "floating", "premium", ["faceless"]),
+        ("Macro Product Showcase", "Extreme close-ups of materials, textures and mechanisms.",
+         "macro", "electronics", ["faceless"]),
+        ("Product Close-Up", "Tight framing on the product's most selling detail.",
+         "closeup", "any", ["faceless"]),
+        ("Feature Highlight Showcase", "One feature, demonstrated clearly, one beat each.",
+         "features", "gadgets", None),
+        ("Benefits Showcase", "Each benefit visualized as a quick outcome beat.",
+         "benefits", "any", None),
+        ("Product Specification Showcase", "Specs presented as clean on-product callouts.",
+         "specs", "electronics", None),
+        ("Product-in-Use Showcase", "The product doing its real job in context.",
+         "in use", "any", None),
+        ("Hands-On Product Showcase", "Hands manipulate, assemble and demonstrate the product.",
+         "hands", "tools", ["faceless"]),
+        ("Product Hero Shot", "Single dramatic hero frame built into a short spot.",
+         "hero", "premium", ["faceless"]),
+        ("Product Unboxing", "Sealed-to-revealed packaging moment with satisfying peel.",
+         "unboxing", "gadgets", None),
+        ("Product Collection Showcase", "A product family presented as one lineup.",
+         "collection", "any", ["faceless"]),
+        ("Multiple-Angle Showcase", "Front, side, back, top — a deliberate angle tour.",
+         "angles", "any", ["faceless"]),
+        ("Product Comparison Showcase", "The product beside its obvious alternative.",
+         "comparison", "any", None),
+        ("Product Packaging Showcase", "Packaging quality as the premium signal.",
+         "packaging", "premium", ["faceless"]),
+        ("Product Texture Showcase", "Touch-driven texture tour: grain, weave, finish.",
+         "texture", "fashion", ["faceless"]),
+        ("Product Assembly Showcase", "Assembly from parts to finished product.",
+         "assembly", "tools", ["faceless"]),
+        ("Product Demonstration", "Plain, credible demonstration of what it does.",
+         "demo", "any", None),
+        ("Lifestyle Product Showcase", "The product staged inside an aspirational setting.",
+         "lifestyle", "home", None),
+    ],
+    # -- 3. UGC & Influencer (43-60) --------------------------------------------
+    "ugc-influencer": [
+        ("Selfie UGC", "Selfie-camera authenticity, product in the other hand.",
+         "selfie", "beauty", ["character"]),
+        ("Mirror UGC", "Mirror-filmed creator content with the product featured.",
+         "mirror", "apparel", None),
+        ("Talking-Head UGC", "Straight-to-camera creator commentary about the product.",
+         "talking", "any", ["character"]),
+        ("Face-to-Camera Review", "Direct review energy: claim, proof, verdict.",
+         "review", "any", ["character"]),
+        ("Faceless UGC", "Creator pacing without a face: hands, desk, product only.",
+         "faceless", "any", ["faceless"]),
+        ("Voiceover UGC", "Narrated b-roll with creator-voice warmth.",
+         "voiceover", "any", None),
+        ("Influencer Endorsement", "A trusted creator recommends the product outright.",
+         "endorsement", "any", ["character"]),
+        ("Customer Testimonial", "Buyer-voice testimonial with the product in use.",
+         "testimonial", "any", ["character"]),
+        ("First-Impression Review", "Fresh-out-of-the-box reaction and verdict.",
+         "first impressions", "gadgets", ["character"]),
+        ("Personal Recommendation", "'This is the one I actually use' energy.",
+         "recommendation", "any", ["character"]),
+        ("Unboxing Reaction", "Genuine reaction while opening the package.",
+         "reaction", "toys", ["character"]),
+        ("Product Haul", "Creator shows a batch of finds featuring the product.",
+         "haul", "fashion", None),
+        ("GRWM Product Integration", "The product woven into a get-ready routine.",
+         "grwm", "beauty", ["character"]),
+        ("Everyday Product Experience", "A normal day where the product quietly proves itself.",
+         "everyday", "home", None),
+        ("Authentic Product Review", "Balanced, honest review with pros and cons.",
+         "honest", "any", None),
+        ("Creator Product Demonstration", "Creator demonstrates the product's core use.",
+         "creator demo", "any", ["character"]),
+        ("Influencer Lifestyle Showcase", "The product inside the influencer's lifestyle aesthetic.",
+         "lifestyle", "fashion", None),
+        ("Social Proof Showcase", "Reviews, ratings and sold counts presented as proof.",
+         "social proof", "any", ["faceless"]),
+    ],
+    # -- 4. POV (61-75) ------------------------------------------------------------
+    "pov-perspective": [
+        ("First-Person POV", "Viewer IS the user: head-height first-person task.",
+         "pov", "any", ["faceless"]),
+        ("Third-Person POV", "Follow-cam just behind the user's shoulder.",
+         "third person", "any", None),
+        ("Over-the-Shoulder POV", "OTS framing of hands and product at work.",
+         "ots", "kitchen", ["faceless"]),
+        ("Hands-Only POV", "Only hands and product; identity-free precision.",
+         "hands", "crafts", ["faceless"]),
+        ("Top-Down POV", "Bird's-eye table view of the task and product.",
+         "top down", "desk", ["faceless"]),
+        ("Chest-Mounted POV", "Chest-rig perspective moving through the task.",
+         "chest mount", "outdoor", ["faceless"]),
+        ("Walking POV", "Walking through a space toward the product moment.",
+         "walking", "home", ["faceless"]),
+        ("Driving POV", "Steering-wheel perspective with the product in the cabin.",
+         "driving", "automotive", ["faceless"]),
+        ("Car Interior POV", "Cabin-focused product moments during a drive.",
+         "car", "automotive", None),
+        ("Shopping POV", "First-person browsing that lands on the product.",
+         "shopping", "marketplace", ["faceless"]),
+        ("Unboxing POV", "First-person opening of the package.",
+         "unboxing", "gadgets", ["faceless"]),
+        ("Product-Usage POV", "First-person using the product to finish a task.",
+         "usage", "any", ["faceless"]),
+        ("Mirror POV", "Phone-raised mirror perspective featuring the product.",
+         "mirror", "apparel", None),
+        ("Desk POV", "Desk-level first person: setup, use, result.",
+         "desk", "office", ["faceless"]),
+        ("Day-in-the-Life POV", "First-person routine beats with the product slotted in.",
+         "day in life", "any", None),
+    ],
+    # -- 5. Demonstration & Educational (76-89) -------------------------------------
+    "demo-educational": [
+        ("Step-by-Step Demonstration", "Numbered steps from start to finished result.",
+         "steps", "any", None),
+        ("How-To Tutorial", "Teach the core skill the product enables.",
+         "how to", "any", None),
+        ("Product Usage Demonstration", "Show correct, confident usage end to end.",
+         "usage", "any", None),
+        ("Installation Tutorial", "Install or mount the product cleanly on camera.",
+         "installation", "home", ["faceless"]),
+        ("Assembly Tutorial", "Put the product together, step by numbered step.",
+         "assembly", "furniture", ["faceless"]),
+        ("Product Testing", "Put the product through a visible, fair test.",
+         "testing", "gadgets", None),
+        ("Stress Test", "Push the product to its limit on camera.",
+         "stress test", "tools", ["faceless"]),
+        ("Feature-by-Feature Demonstration", "Walk each feature in deliberate sequence.",
+         "features", "electronics", None),
+        ("Product Tips", "Three quick tips that make the product better.",
+         "tips", "any", None),
+        ("Beginner's Guide", "Zero-to-first-success for new users.",
+         "beginner", "any", None),
+        ("Expert Demonstration", "Expert hands showing pro-level technique.",
+         "expert", "tools", ["faceless"]),
+        ("Frequently Asked Questions", "Answer the top three buyer questions with proof.",
+         "faq", "any", None),
+        ("Product Care Tutorial", "How to clean, store and maintain the product.",
+         "care", "fashion", None),
+        ("Maintenance Tutorial", "Keep-it-working maintenance routine.",
+         "maintenance", "appliances", ["faceless"]),
+    ],
+    # -- 6. Storytelling & Advertising (90-106) ----------------------------------------
+    "story-advertising": [
+        ("Problem-Solution Ad", "Frustration, product, relief — the classic arc.",
+         "problem solution", "home", None),
+        ("Hook-Benefit-CTA Ad", "Three-beat structure: hook, benefit proof, CTA.",
+         "hook", "any", None),
+        ("Story-Driven Advertisement", "A small narrative where the product enables the payoff.",
+         "story", "gifts", None),
+        ("Emotional Advertisement", "Feeling-first spot: warmth, pride, relief.",
+         "emotional", "family", None),
+        ("Relatable Scenario Ad", "An everyday moment buyers recognize instantly.",
+         "relatable", "home", None),
+        ("Everyday Situation Ad", "Ordinary task made better by the product.",
+         "everyday", "kitchen", None),
+        ("Pain Point Advertisement", "Name the pain precisely, then remove it.",
+         "pain point", "health", None),
+        ("Product Discovery Story", "'I found this and you need to see it' arc.",
+         "discovery", "any", ["character"]),
+        ("Unexpected Product Reveal", "Setup misdirects; the product reveals as the surprise.",
+         "reveal", "gadgets", None),
+        ("Mini Commercial", "A compact 15s commercial with a full arc.",
+         "commercial", "any", None),
+        ("Lifestyle Advertisement", "Aspirational everyday life starring the product.",
+         "lifestyle", "home", None),
+        ("Aspirational Advertisement", "The person the buyer wants to become, using it.",
+         "aspirational", "fitness", None),
+        ("Social Proof Advertisement", "Everyone's buying it — show the receipts.",
+         "social proof", "any", ["faceless"]),
+        ("Testimonial Advertisement", "Structured testimonial as the ad itself.",
+         "testimonial", "any", ["character"]),
+        ("Direct Response Advertisement", "Offer, proof, urgency, CTA — no wasted frames.",
+         "direct response", "any", ["faceless"]),
+        ("Limited-Time Offer Advertisement", "Countdown urgency around a real deadline.",
+         "urgency", "any", ["faceless"]),
+        ("Product Launch Advertisement", "New-arrival energy: first look, first use.",
+         "launch", "any", None),
+    ],
+    # -- 7. Transformation (107-118) --------------------------------------------------------
+    "transformation": [
+        ("Before-and-After", "Honest problem state, product works, satisfying solved state.",
+         "before after", "cleaning", None),
+        ("Makeover Transformation", "Full makeover reveal powered by the product.",
+         "makeover", "beauty", ["character"]),
+        ("Outfit Transformation", "Base outfit upgraded into a look via the product.",
+         "outfit", "apparel", None),
+        ("Room Transformation", "A corner or room visibly upgraded.",
+         "room", "home", ["faceless"]),
+        ("Product Restoration", "Restore something worn back to life with the product.",
+         "restoration", "tools", ["faceless"]),
+        ("Cleaning Transformation", "Grime to gleam in one satisfying pass.",
+         "cleaning", "cleaning", ["faceless"]),
+        ("Organization Transformation", "Chaos to ordered: the organizer pays off.",
+         "organization", "storage", ["faceless"]),
+        ("Setup Transformation", "Desk/entertainment setup upgraded with the product.",
+         "setup", "electronics", ["faceless"]),
+        ("Beauty Transformation", "Stepwise beauty change with the product as hero step.",
+         "beauty", "beauty", ["character"]),
+        ("Unboxing-to-Final-Result", "Sealed box to finished result in one arc.",
+         "unboxing", "any", None),
+        ("Old-vs-New Comparison", "Side-by-side of the old way and the product way.",
+         "old vs new", "any", ["faceless"]),
+        ("Progress Showcase", "Checkpointed progress toward the final result.",
+         "progress", "fitness", None),
+    ],
+    # -- 8. Cinematic & Creative (119-137) ------------------------------------------------------
+    "cinematic-creative": [
+        ("Cinematic Commercial", "Film-grade spot: graded imagery, deliberate pacing.",
+         "cinematic", "premium", ["faceless"]),
+        ("Slow-Motion Showcase", "Hero moments in slow motion.",
+         "slow motion", "any", ["faceless"]),
+        ("Fast-Motion Showcase", "Energetic fast-motion assembly or styling.",
+         "fast motion", "any", ["faceless"]),
+        ("Aesthetic B-Roll Montage", "Beautiful vignettes cut to music.",
+         "b-roll", "any", ["faceless"]),
+        ("Macro Cinematography", "Extreme macro moves across surfaces.",
+         "macro", "jewelry", ["faceless"]),
+        ("Tracking Shot Showcase", "Camera tracks alongside the product in motion.",
+         "tracking", "automotive", ["faceless"]),
+        ("Dolly-In Showcase", "Slow push toward the product to build tension.",
+         "dolly in", "premium", ["faceless"]),
+        ("Dolly-Out Showcase", "Pull back to reveal the product's context.",
+         "dolly out", "home", ["faceless"]),
+        ("Pan-and-Tilt Showcase", "Smooth pans and tilts touring the product.",
+         "pan", "any", ["faceless"]),
+        ("Orbit Camera Showcase", "Full orbit around the product.",
+         "orbit", "gadgets", ["faceless"]),
+        ("Rack Focus Showcase", "Focus pulls between product details.",
+         "rack focus", "premium", ["faceless"]),
+        ("One-Take Showcase", "Single continuous take, no cuts.",
+         "one take", "any", None),
+        ("Match-Cut Showcase", "Shape/motion matched cuts between scenes.",
+         "match cut", "any", ["faceless"]),
+        ("Seamless Transition Showcase", "Invisible transitions chaining the beats.",
+         "transitions", "any", ["faceless"]),
+        ("Stop-Motion Showcase", "Frame-by-frame product animation charm.",
+         "stop motion", "toys", ["faceless"]),
+        ("Hyperlapse Showcase", "Sped space-travel into the product moment.",
+         "hyperlapse", "travel", ["faceless"]),
+        ("Timelapse Showcase", "Time compressed around the product's effect.",
+         "timelapse", "home", ["faceless"]),
+        ("Silhouette Showcase", "Backlit silhouette presentation of the form.",
+         "silhouette", "fashion", ["faceless"]),
+        ("Luxury Editorial Showcase", "Magazine-editorial luxury presentation.",
+         "luxury", "premium", ["faceless"]),
+    ],
+    # -- 9. Social & Viral (138-155) -----------------------------------------------------------------
+    "social-viral": [
+        ("Viral Hook Video", "Pattern-interrupt hook in the first 0.5s, payoff fast.",
+         "hook", "any", None),
+        ("Trending Audio Video", "Beats land on whatever audio is moving now.",
+         "trending audio", "any", None),
+        ("Meme-Based Advertisement", "Recognizable meme structure, product punchline.",
+         "meme", "any", None),
+        ("Reaction Video", "Genuine reaction to the product in action.",
+         "reaction", "gadgets", ["character"]),
+        ("Duet-Style Video", "Split response to another clip, product as the answer.",
+         "duet", "any", ["character"]),
+        ("Green-Screen Video", "Creator over changing backgrounds explaining the product.",
+         "green screen", "any", ["character"]),
+        ("Split-Screen Video", "Two parallel truths in one frame.",
+         "split screen", "any", ["faceless"]),
+        ("Side-by-Side Comparison", "Literal side-by-side of outcomes.",
+         "comparison", "any", ["faceless"]),
+        ("Challenge Video", "A challenge the product makes winnable.",
+         "challenge", "fitness", None),
+        ("Q&A Video", "Rapid-fire buyer questions answered with the product.",
+         "q&a", "any", ["character"]),
+        ("Listicle Video", "Numbered reasons this product earns the click.",
+         "listicle", "any", ["faceless"]),
+        ("Product Ranking Video", "Rank variants or related items; hero product wins.",
+         "ranking", "beauty", None),
+        ("Myth-vs-Fact Video", "Bust myths about the product category.",
+         "myth vs fact", "health", None),
+        ("Expectation-vs-Reality Video", "Doubt first, product proves the reality better.",
+         "expectation", "any", None),
+        ("Unpopular Opinion Video", "Contrarian take the product backs up.",
+         "hot take", "any", ["character"]),
+        ("Quick Tips Video", "Three 5-second tips featuring the product.",
+         "tips", "kitchen", ["faceless"]),
+        ("Satisfying Product Video", "Oddly-satisfying product moment, loopable.",
+         "satisfying", "any", ["faceless"]),
+        ("Seamless Loop Video", "Perfect-loop action that rewatches itself.",
+         "loop", "toys", ["faceless"]),
+    ],
+    # -- 10. Lifestyle (156-170) -------------------------------------------------------------------------
+    "lifestyle": [
+        ("Daily Routine Showcase", "The product earning its slot in a real day.",
+         "routine", "any", None),
+        ("Morning Routine", "Sunrise routine where the product starts the day right.",
+         "morning", "wellness", None),
+        ("Night Routine", "Wind-down routine featuring the product.",
+         "night", "wellness", None),
+        ("Work-from-Home Lifestyle", "WFH flow upgraded by the product.",
+         "wfh", "office", None),
+        ("Travel Lifestyle", "The product as travel companion.",
+         "travel", "bags", None),
+        ("Outdoor Lifestyle", "Outside use: park, beach, trail.",
+         "outdoor", "sports", None),
+        ("Home Lifestyle", "Cozy home context for the product.",
+         "home", "home", None),
+        ("Kitchen Lifestyle", "Kitchen-life moments around the product.",
+         "kitchen", "kitchen", None),
+        ("Fitness Lifestyle", "Training context where the product supports the grind.",
+         "fitness", "sports", None),
+        ("Couple Lifestyle", "Two people, shared moments, one product.",
+         "couple", "gifts", ["character"]),
+        ("Shopping Lifestyle", "The joy-of-shopping arc ending in the product.",
+         "shopping", "any", None),
+        ("Gift-Giving Showcase", "Wrapping, giving, reaction — gifting made easy.",
+         "gift", "any", None),
+        ("Seasonal Lifestyle", "Season-anchored life moments (holidays, fiestas).",
+         "seasonal", "any", None),
+        ("Car Lifestyle", "Car-owner life upgraded by the product.",
+         "car", "automotive", None),
+        ("Desk Setup Showcase", "The desk-build aesthetic with the product installed.",
+         "desk setup", "electronics", ["faceless"]),
+    ],
+    # -- 11. Specialized Commercial (171-185) ------------------------------------------------------------------
+    "specialized-commercial": [
+        ("Studio Product Advertisement", "Controlled studio-lit commercial treatment.",
+         "studio", "any", ["faceless"]),
+        ("White Background Product Showcase", "Marketplace-clean white background presentation.",
+         "white background", "any", ["faceless"]),
+        ("Green-Screen Product Advertisement", "Product composited over dynamic backgrounds.",
+         "green screen", "any", ["faceless"]),
+        ("CGI Product Advertisement", "Computer-graphics product world.",
+         "cgi", "tech", ["faceless"]),
+        ("3D Product Animation", "Rendered 3D product turn/explode/fly-through.",
+         "3d", "tech", ["faceless"]),
+        ("Exploded-View Animation", "Product separates into labeled parts and reassembles.",
+         "exploded", "electronics", ["faceless"]),
+        ("Product Cross-Section Animation", "Cutaway view showing inside the product.",
+         "cross section", "appliances", ["faceless"]),
+        ("Infographic Advertisement", "Clean stat-and-icon presentation of value.",
+         "infographic", "any", ["faceless"]),
+        ("Motion Graphics Advertisement", "Type and shape motion carrying the offer.",
+         "motion graphics", "any", ["faceless"]),
+        ("Kinetic Typography Advertisement", "Words as the visuals, product as the proof.",
+         "typography", "any", ["faceless"]),
+        ("Virtual Presenter Advertisement", "AI/virtual presenter delivers the pitch.",
+         "virtual presenter", "any", ["character"]),
+        ("AI Avatar UGC", "AI-avatar creator-style UGC presentation.",
+         "ai avatar", "any", ["character"]),
+        ("Character-Based Advertisement", "A persistent character carries the brand spot.",
+         "character", "any", ["character"]),
+        ("Animated Story Advertisement", "Short animation telling the product story.",
+         "animated", "kids", ["faceless"]),
+        ("Documentary-Style Product Advertisement", "Documentary gravity: origin, craft, proof.",
+         "documentary", "premium", None),
+    ],
+    # -- 12. Commerce & Shopping (186-200) ----------------------------------------------------------------------------
+    "commerce-shopping": [
+        ("Shopee Product Listing Showcase", "Listing-native presentation: images, price, vouchers, CTA.",
+         "shopee", "any", ["faceless"]),
+        ("Shopping Cart Add-to-Cart Demo", "Screen-recorded add-to-cart journey to checkout.",
+         "add to cart", "any", ["faceless"]),
+        ("Price Reveal Advertisement", "Build value first, reveal the price late.",
+         "price reveal", "any", ["faceless"]),
+        ("Product Deal Showcase", "Deal framing: struck price, voucher, final price.",
+         "deal", "any", ["faceless"]),
+        ("Best-Seller Showcase", "Best-seller energy: sold counts, reviews, restock urgency.",
+         "best seller", "any", ["faceless"]),
+        ("Budget-Friendly Product Showcase", "Budget angle: small price, real utility.",
+         "budget", "any", ["faceless"]),
+        ("Affordable Alternative Comparison", "The smart-budget alternative to the expensive option.",
+         "alternative", "any", ["faceless"]),
+        ("Product Bundle Showcase", "Bundle value stack: what you get together.",
+         "bundle", "any", ["faceless"]),
+        ("Multi-Product Haul", "Several products, one order, quick beats.",
+         "haul", "any", ["faceless"]),
+        ("Shopping Recommendation", "Curated recommendation: why this one, from experience.",
+         "recommendation", "any", ["character"]),
+        ("Unmissable Finds Showcase", "Finds-energy: scroll-stopping discovery beats.",
+         "finds", "any", ["faceless"]),
+        ("Online Shopping Discovery", "Search-to-discovery journey ending on the product.",
+         "discovery", "any", ["faceless"]),
+        ("Product Wishlist Showcase", "Wishlist framing: the thing everyone is saving.",
+         "wishlist", "any", ["faceless"]),
+        ("Must-Have Product Showcase", "Must-have conviction backed by quick proof.",
+         "must have", "any", ["faceless"]),
+        ("Hidden Gem Product Showcase", "Under-the-radar gem energy with proof of quality.",
+         "hidden gem", "any", ["faceless"]),
+    ],
+    # -- 13. Character & Presenter-Based (201-210) --------------------------------------------------------------------------------
+    "character-presenter": [
+        ("Character Product Review", "The saved character reviews the product to camera.",
+         "character review", "any", ["character"]),
+        ("Character Product Demonstration", "The character demonstrates the product's use.",
+         "character demo", "any", ["character"]),
+        ("Virtual Influencer Showcase", "Virtual influencer presents the product lifestyle.",
+         "virtual influencer", "fashion", ["character"]),
+        ("Animated Character Testimonial", "Animated character delivers the testimonial.",
+         "animated", "any", ["character"]),
+        ("Character Lifestyle Advertisement", "The character's life features the product naturally.",
+         "character lifestyle", "any", ["character"]),
+        ("Character Storytelling Ad", "The character tells a story that lands the product.",
+         "character story", "any", ["character"]),
+        ("Faceless Character Advertisement", "A faceless persona (hands/silhouette) carries the ad.",
+         "faceless persona", "any", ["faceless"]),
+        ("Product Presenter Showcase", "A presenter hosts the product walkthrough.",
+         "presenter", "any", ["character"]),
+        ("Two-Character Conversation", "Two characters discuss the product to a decision.",
+         "conversation", "any", ["character"]),
+        ("Character Problem-Solution Ad", "The character lives the problem and the fix.",
+         "character", "home", ["character"]),
+    ],
+    # -- 14. Comparison & Decision-Making (211-220) -----------------------------------------------------------------------------------
+    "comparison-decision": [
+        ("Product A vs Product B", "Head-to-head: the product wins on the beats that matter.",
+         "versus", "any", ["faceless"]),
+        ("Cheap vs Premium Comparison", "Budget vs premium framing with honest tradeoffs.",
+         "cheap vs premium", "any", ["faceless"]),
+        ("Feature Comparison", "Feature-by-feature table in motion.",
+         "features", "electronics", ["faceless"]),
+        ("Size Comparison", "True-to-life sizing against familiar objects.",
+         "size", "any", ["faceless"]),
+        ("Color Variation Showcase", "Every colorway shown in rhythm.",
+         "colors", "fashion", None),
+        ("Material Comparison", "Materials compared: what changes and why it matters.",
+         "materials", "fashion", ["faceless"]),
+        ("Pros and Cons Showcase", "Honest pros/cons that still land on the product.",
+         "pros and cons", "any", None),
+        ("Worth-Buying Review", "The worth-it verdict with the reasoning shown.",
+         "worth it", "any", ["character"]),
+        ("Purchase Decision Guide", "Help the buyer choose the right variant.",
+         "guide", "any", None),
+        ("Top Product Picks", "Ranked picks where the product earns the top spot.",
+         "top picks", "any", ["faceless"]),
+    ],
+}
+
+
+def _seed_records():
+    """Expand the compact seeds into normalized format records."""
+    seeds = []
+    taken_ids = {f["id"] for f in DEFAULT_FORMATS}
+    for category_id, items in SEED_FORMATS.items():
+        duration, platforms = _CATEGORY_DEFAULTS[category_id]
+        existing_names = {re.sub(r"\s+", " ", f["name"].strip().lower()) for f in DEFAULT_FORMATS}
+        for name, description, tags, intended, modes in items:
+            norm = re.sub(r"\s+", " ", name.strip().lower())
+            if norm in existing_names:
+                continue  # the rich curated record already covers this concept
+            base = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:52] or "format"
+            format_id, counter = base, 2
+            while format_id in taken_ids:
+                format_id = "%s-%d" % (base, counter)
+                counter += 1
+            taken_ids.add(format_id)
+            fmt = _fmt(
+                format_id, name, category_id, description,
+                intended_for=[item.strip() for item in intended.split(",") if item.strip()],
+                tags=[tag.strip() for tag in tags.split(",") if tag.strip()],
+                duration_hint=duration,
+                platforms=platforms,
+                subject_modes=modes or ["faceless", "character"],
+            )
+            fmt["source"] = "library"
+            seeds.append(fmt)
+    return seeds
+
+
+_SEED_RECORDS = _seed_records()
+
+# Built-in ids = curated rich records + the whole Ads Format Library seed.
+_DEFAULT_IDS = _DEFAULT_IDS | {f["id"] for f in _SEED_RECORDS}
+
 _lock = threading.RLock()
 
 
@@ -566,14 +1120,15 @@ def list_categories():
 
 
 def list_formats(category_id=None, query=None, enabled_only=True):
-    """Full catalog: curated defaults + edit overlay + custom additions."""
+    """Full catalog: curated rich records + the Ads Format Library seed
+    (220 items) + edit overlay + custom additions."""
     with _lock:
         store = _read_store()
     edits = store.get("edits") or {}
     custom = store.get("custom") or []
     disabled = set(store.get("disabled") or [])
     formats = []
-    for fmt in DEFAULT_FORMATS:
+    for fmt in DEFAULT_FORMATS + _SEED_RECORDS:
         merged = copy.deepcopy(fmt)
         patch = edits.get(fmt["id"])
         if isinstance(patch, dict):
@@ -620,7 +1175,7 @@ def suggest_formats(text_blob, limit=3):
         for needle in [fmt.get("name", "").lower()] + list(fmt.get("tags") or []) + list(fmt.get("intended_for") or []):
             needle = needle.strip().lower()
             if needle and needle in blob:
-                score += 3 if len(needle) > 6 else 1
+                score += 3 if len(needle) >= 6 else 1
                 hits.append(needle)
         for sub in fmt.get("subformats") or []:
             name = str(sub.get("name", "")).lower()
@@ -628,10 +1183,41 @@ def suggest_formats(text_blob, limit=3):
                 score += 2
         if score:
             scored.append((score, fmt["id"], hits))
+    if not scored:
+        # Category-level fallback: map product vocabulary to categories and
+        # offer that category's flagship formats.
+        category_keywords = {
+            "fashion-appearance": ["jeans", "pants", "denim", "dress", "shirt", "outfit", "wear",
+                                   "clothing", "shoes", "sneakers", "bag", "watch", "jewelry"],
+            "beauty": ["serum", "makeup", "skincare", "cream", "lipstick"],
+            "product-showcase": ["gadget", "device", "product", "item"],
+            "demo-educational": ["install", "setup", "assemble", "how to"],
+            "home": ["organizer", "storage", "kitchen", "home"],
+        }
+        # beauty keywords fold into the fashion-adjacent set via the store
+        for cat_id, needles in category_keywords.items():
+            resolved = "beauty-routine" if cat_id == "beauty" else None
+            if cat_id == "beauty":
+                candidates = [f for f in list_formats(category_id="fashion-appearance")
+                              + list_formats(category_id="ugc-influencer")]
+            else:
+                candidates = list_formats(category_id=cat_id)
+            if not any(needle in blob for needle in needles):
+                continue
+            for fmt in candidates[:3]:
+                scored.append((2, fmt["id"], [cat_id.replace("-", " ")]))
+            if resolved:
+                scored.append((2, resolved, [cat_id]))
     scored.sort(key=lambda item: (-item[0], item[1]))
     out = []
-    for score, fmt_id, hits in scored[:limit]:
+    seen = set()
+    for score, fmt_id, hits in scored:
+        if fmt_id in seen:
+            continue
+        seen.add(fmt_id)
         out.append({"format_id": fmt_id, "score": score, "matched": sorted(set(hits))[:4]})
+        if len(out) >= limit:
+            break
     return out
 
 

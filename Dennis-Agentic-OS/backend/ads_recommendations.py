@@ -280,9 +280,10 @@ def edit_brief(rec_id, patch):
 
 def change_style(rec_id, style_id):
     """Owner-selected style change: freezes a NEW style snapshot (explicit
-    update — existing frozen snapshots are never silently rewritten)."""
+    update — existing frozen snapshots are never silently rewritten).
+    Accepts a normal style id or a ``format:<format_id>`` reference."""
     from . import ads_styles
-    style = ads_styles.get_style(style_id)
+    style = ads_styles.resolve_style_or_format(style_id)
 
     def _mutate(rec):
         rec["style"] = {

@@ -31,6 +31,7 @@ import json
 import os
 import queue
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -40,15 +41,23 @@ from . import ads_image_engines  # noqa: F401 — craft image engine router
 from . import studio_affiliate   # noqa: F401 — module-level so tests can patch
 from . import studio_free        # noqa: F401
 from . import studio_media       # noqa: F401
+from . import video_formats      # noqa: F401 — format registry access
 
 DATA_DIR = os.path.join(config.DATA_DIR, "studio")
 PRODUCTS_FILE = os.path.join(DATA_DIR, "ads_products.json")
+SELECTION_FILE = os.path.join(DATA_DIR, "ads_craft_selection.json")
 
 SCHEMA_VERSION = 1
 MAX_PRODUCTS = 300
 MAX_IMAGES_PER_PRODUCT = 8
 CRAFT_WORKERS = 2
 CRAFT_IMAGE_TIMEOUT_S = 300
+
+# Creative-direction selection modes (the 3-level dropdown):
+#   auto   — AI analyzes the product and recommends a complete Ads Style
+#   format — the owner manually pinned one Ads Format (Level 2)
+#   style  — the owner manually pinned one Ads Style preset (Level 1)
+SELECTION_MODES = ("auto", "format", "style")
 
 STATES = (
     "pending", "validating", "accessing_product", "extracting_information",
@@ -439,6 +448,62 @@ def recover_interrupted():
 
 
 # ---------------------------------------------------------------------------
+# Creative-direction selection (the 3-level dropdown state)
+# ---------------------------------------------------------------------------
+def get_creative_selection():
+    try:
+        with open(SELECTION_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        data = {}
+    mode = data.get("mode") if data.get("mode") in SELECTION_MODES else "auto"
+    return {
+        "mode": mode,
+        "format_id": str(data.get("format_id") or "") if mode == "format" else None,
+        "style_id": str(data.get("style_id") or "") if mode == "style" else None,
+        "updated_iso": data.get("updated_iso"),
+    }
+
+
+def set_creative_selection(mode, format_id=None, style_id=None):
+    mode = str(mode or "auto").strip()
+    if mode not in SELECTION_MODES:
+        raise ProductError("Selection mode must be auto, format or style.", "invalid_selection_mode")
+    payload = {"mode": mode, "format_id": None, "style_id": None}
+    if mode == "format":
+        from . import video_formats
+        video_formats.get_format(format_id)  # raises when unknown
+        payload["format_id"] = str(format_id)[:80]
+    if mode == "style":
+        from . import ads_styles
+        if str(style_id or "").startswith("format:"):
+            payload["mode"] = "format"
+            payload["format_id"] = str(style_id)[len("format:"):]
+        else:
+            ads_styles.get_style(style_id)  # raises when unknown
+            payload["style_id"] = str(style_id)[:80]
+    import datetime
+    payload["updated_iso"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=DATA_DIR, prefix=".ads-selection-", suffix=".json")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, SELECTION_FILE)
+        os.chmod(SELECTION_FILE, 0o600)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # Product intelligence (heuristic; verified facts vs inferred suggestions)
 # ---------------------------------------------------------------------------
 _CATEGORY_BUCKETS = [
@@ -785,26 +850,45 @@ def _craft_worker(product_id):
             _commit_quiet(record)
         analysis = _analyze_product(record)
 
-        # 6. Select Ads Style ---------------------------------------------------
+        # 6. Select the creative direction (3-level dropdown state) -----------
         with _lock:
-            _progress(record, "selecting_style", "Recommending an Ads Style.")
+            _progress(record, "selecting_style", "Selecting the creative direction.")
             _commit_quiet(record)
         subject_mode = record.get("subject_mode_override") or ads_characters.get_subject_mode()
-        selection = ads_styles.recommend_style(
-            {
-                "title": (record.get("product") or {}).get("title"),
-                "description": (record.get("product") or {}).get("description"),
-                "category": (analysis.get("inferred") or {}).get("category"),
-                "keywords": ((record.get("product") or {}).get("keywords") or []),
-            },
-            subject_mode=subject_mode,
-        )
-        try:
-            style = ads_styles.get_style(selection["style_id"])
-        except ads_styles.StyleError:
-            style = ads_styles.get_default()
-            selection = {"style_id": style["id"], "reason": "Fallback to the default style.",
-                         "alternates": [], "subject_mode_note": ""}
+        craft_selection = get_creative_selection()
+        if craft_selection["mode"] == "format":
+            # Level 2 — the owner manually pinned an Ads Format.
+            fmt = video_formats.get_format(craft_selection["format_id"])
+            style = ads_styles.style_from_format(fmt)
+            selection = {
+                "style_id": style["id"], "reason": "Owner-selected format: %s." % fmt["name"],
+                "alternates": [], "subject_mode_note": "",
+            }
+        elif craft_selection["mode"] == "style":
+            # Level 1 — the owner pinned a complete Ads Style preset.
+            style = ads_styles.get_style(craft_selection["style_id"])
+            selection = {
+                "style_id": style["id"], "reason": "Owner-selected Ads Style.",
+                "alternates": [], "subject_mode_note": "",
+            }
+        else:
+            # Level 1 auto — the agent evaluates the product and recommends,
+            # never randomly, with the reason surfaced to the owner.
+            selection = ads_styles.recommend_style(
+                {
+                    "title": (record.get("product") or {}).get("title"),
+                    "description": (record.get("product") or {}).get("description"),
+                    "category": (analysis.get("inferred") or {}).get("category"),
+                    "keywords": ((record.get("product") or {}).get("keywords") or []),
+                },
+                subject_mode=subject_mode,
+            )
+            try:
+                style = ads_styles.get_style(selection["style_id"])
+            except ads_styles.StyleError:
+                style = ads_styles.get_default()
+                selection = {"style_id": style["id"], "reason": "Fallback to the default style.",
+                             "alternates": [], "subject_mode_note": ""}
         style_snapshot = {
             "style_id": style["id"],
             "style_name": style["name"],
@@ -812,7 +896,9 @@ def _craft_worker(product_id):
             "reason": selection.get("reason", ""),
             "alternates": selection.get("alternates") or [],
             "subject_mode_note": selection.get("subject_mode_note", ""),
-            "selected_by": "ai",
+            "selected_by": {
+                "auto": "ai", "format": "owner-format", "style": "owner-style",
+            }[craft_selection["mode"]],
             "snapshot_iso": _iso_now(),
             # Recipe fields so the Recommendation's creative brief carries the
             # full frozen direction (hook, CTA, duration, instructions...).

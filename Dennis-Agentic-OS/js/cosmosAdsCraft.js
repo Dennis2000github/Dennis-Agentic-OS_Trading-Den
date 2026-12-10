@@ -42,8 +42,10 @@
     products: [],
     recs: [],
     styles: [],
-    styleCategory: "",
-    styleMode: "",
+    formats: [],
+    formatsLoaded: false,
+    formatSearch: "",
+    selection: { mode: "auto", format_id: null, style_id: null },
     characters: [],
     subjectMode: "faceless",
     defaultStyleId: "",
@@ -182,19 +184,31 @@
       '<em id="cosmos-craft-summary-counts">' + esc(summary || "idle") + "</em></div>" +
       '<div class="cosmos-craft-blockbody">' +
       '<p class="cosmos-craft-hint">Paste Shopee affiliate links — the pipeline preserves the original product images, ' +
-      "analyzes the product, recommends an explained Ads Style and publishes a Recommendation. Originals alone are " +
+      "analyzes the product, evaluates the Ads Format Library and publishes a Recommendation. Originals alone are " +
       "enough; AI-crafted images are added as an enhancement. Craft never starts video production — that is an " +
       "explicit handoff to GENESIS from a Recommendation." + "</p>" +
-      '<div class="cosmos-craft-inline">' +
       '<textarea id="cosmos-craft-links" class="cosmos-craft-input" rows="2" placeholder="https://shopee.ph/product/123&#10;https://s.shopee.ph/XXXXXX (one per line)"></textarea>' +
       '<div class="cosmos-craft-actions">' +
       '<button type="button" class="cosmos-btn is-primary" id="cosmos-craft-add-links">Add &amp; Craft</button>' +
       '<button type="button" class="cosmos-btn" id="cosmos-craft-craft-all">Craft All</button>' +
-      '<button type="button" class="cosmos-btn" data-adsflow-open="styles">Ads Styles</button>' +
-      '<button type="button" class="cosmos-btn" data-adsflow-open="characters">Characters</button>' +
+      '<button type="button" class="cosmos-btn" data-adsflow-open="formats">Formats</button>' +
       '<button type="button" class="cosmos-btn" data-adsflow-open="storage">Storage</button>' +
-      "</div>" +
       '<span id="cosmos-craft-links-feedback" class="cosmos-craft-feedback"></span>' +
+      "</div>" +
+      '<div class="cosmos-craft-dirrow">' +
+      '<label class="cosmos-craft-label cosmos-craft-dirlabel">Creative direction' +
+      '<select id="cosmos-craft-direction" class="cosmos-craft-input">' +
+      '<option value="auto">Loading…</option></select></label>' +
+      '<label class="cosmos-craft-label cosmos-craft-dirlabel">Search formats' +
+      '<input id="cosmos-craft-format-search" class="cosmos-craft-input" placeholder="Filter formats…"></label>' +
+      "</div>" +
+      '<div class="cosmos-craft-actions cosmos-craft-charrow">' +
+      '<button type="button" class="cosmos-btn" data-adsflow-mode="faceless" id="cosmos-craft-mode-faceless">Faceless</button>' +
+      '<button type="button" class="cosmos-btn" data-adsflow-mode="character" id="cosmos-craft-mode-character">Character Sheet</button>' +
+      '<select id="cosmos-craft-character" class="cosmos-craft-input cosmos-craft-charsel" title="Default character">' +
+      '<option value="">No character (Faceless)</option></select>' +
+      '<button type="button" class="cosmos-btn" id="cosmos-craft-upload-char">Upload character sheet</button>' +
+      '<input type="file" id="cosmos-craft-char-file" accept="image/*" hidden>' +
       "</div>" +
       '<div class="cosmos-craft-subhead"><h4>Queue</h4></div>' +
       '<div id="cosmos-craft-queue" class="cosmos-craft-queue"></div>' +
@@ -327,10 +341,146 @@
     icons();
   }
 
+  // ------------------------------------------------------------------
+  // Creative-direction selection (3-level dropdown)
+  // ------------------------------------------------------------------
+  function loadSelection() {
+    return api("/creative-selection").then(function (data) {
+      S.selection = data || { mode: "auto", format_id: null, style_id: null };
+      buildDirectionDropdown();
+    }).catch(function (err) { /* non-fatal: dropdown stays on auto */ });
+  }
+
+  function loadAllFormats() {
+    if (S.formatsLoaded) return Promise.resolve();
+    return api("/formats").then(function (data) {
+      S.formats = data.formats || [];
+      S.formatsLoaded = true;
+      buildDirectionDropdown();
+    }).catch(function (err) { /* non-fatal */ });
+  }
+
+  function directionValue() {
+    if (S.selection.mode === "format" && S.selection.format_id) return "format:" + S.selection.format_id;
+    if (S.selection.mode === "style" && S.selection.style_id) return "style:" + S.selection.style_id;
+    return "auto";
+  }
+
+  function buildDirectionDropdown() {
+    var select = $("cosmos-craft-direction");
+    if (!select || !S.formatsLoaded) return;
+    var current = directionValue();
+    var needle = S.formatSearch.trim().toLowerCase();
+    var groups = ['<optgroup label="Level 1 — Ads Styles (complete presets · AI Auto-Select)">'];
+    groups.push('<option value="auto"' + (current === "auto" ? " selected" : "") + ">AI Auto-Select — agent analyzes the product</option>");
+    S.styles.forEach(function (style) {
+      if (style.enabled === false) return;
+      groups.push('<option value="style:' + esc(style.id) + '"' + (current === "style:" + style.id ? " selected" : "") + ">" +
+        esc(style.name) + " — " + esc((style.subject_modes || []).join("/")) + "</option>");
+    });
+    groups.push("</optgroup>");
+    var byCategory = {};
+    S.formats.forEach(function (fmt) {
+      if (fmt.enabled === false) return;
+      if (needle) {
+        var hay = (fmt.name + " " + (fmt.description || "") + " " + (fmt.tags || []).join(" ")).toLowerCase();
+        if (hay.indexOf(needle) === -1) return;
+      }
+      (byCategory[fmt.category_id] = byCategory[fmt.category_id] || []).push(fmt);
+    });
+    (S.categories || []).forEach(function (category) {
+      var items = byCategory[category.id];
+      if (!items || !items.length) return;
+      groups.push('<optgroup label="Level 2 · ' + esc(category.name) + '">');
+      items.forEach(function (fmt) {
+        groups.push('<option value="format:' + esc(fmt.id) + '"' + (current === "format:" + fmt.id ? " selected" : "") + ">" +
+          esc(fmt.name) + "</option>");
+      });
+      groups.push("</optgroup>");
+    });
+    groups.push('<optgroup label="Level 3 — Custom combination">');
+    groups.push('<option value="custom">Custom combination… (build &amp; save a new Ads Style)</option>');
+    groups.push("</optgroup>");
+    select.innerHTML = groups.join("");
+  }
+
+  function loadCategories() {
+    return api("/formats/categories").then(function (data) {
+      S.categories = data.categories || [];
+      buildDirectionDropdown();
+    }).catch(function (err) { /* non-fatal */ });
+  }
+
+  function onDirectionChange(value) {
+    if (value === "custom") {
+      var prefillFormat = S.selection.mode === "format" ? S.selection.format_id : null;
+      openStyleAddModal(prefillFormat);
+      buildDirectionDropdown(); // revert the select to the saved selection
+      return;
+    }
+    var payload = { mode: "auto" };
+    if (value.indexOf("format:") === 0) payload = { mode: "format", format_id: value.slice(7) };
+    else if (value.indexOf("style:") === 0) payload = { mode: "style", style_id: value.slice(6) };
+    api("/creative-selection", { method: "POST", body: payload }).then(function (saved) {
+      S.selection = saved;
+      var label = saved.mode === "auto" ? "AI Auto-Select"
+        : saved.mode === "format" ? "Format: " + saved.format_id
+        : "Style: " + saved.style_id;
+      toast("Creative direction set: " + label);
+    }).catch(function (err) {
+      toast(describeError(err));
+      buildDirectionDropdown(); // revert on failure
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Character row (Subject Mode + default character + upload)
+  // ------------------------------------------------------------------
+  function renderCharacterDropdown() {
+    var select = $("cosmos-craft-character");
+    if (!select) return;
+    var options = ['<option value=""' + (S.defaultCharacterId ? "" : " selected") + ">No default character (Faceless)</option>"];
+    S.characters.forEach(function (character) {
+      if (character.archived) return;
+      options.push('<option value="' + esc(character.id) + '"' +
+        (character.id === S.defaultCharacterId ? " selected" : "") + ">" +
+        esc(character.name) + (character.id === S.defaultCharacterId ? " — default" : "") + "</option>");
+    });
+    options.push('<option value="__manage">Manage characters…</option>');
+    select.innerHTML = options.join("");
+    var facelessButton = $("cosmos-craft-mode-faceless");
+    var characterButton = $("cosmos-craft-mode-character");
+    if (facelessButton) facelessButton.classList.toggle("is-active", S.subjectMode === "faceless");
+    if (characterButton) characterButton.classList.toggle("is-active", S.subjectMode === "character");
+  }
+
+  function uploadCharacterSheet(file) {
+    toast("Uploading character sheet…");
+    uploadFileToMedia(file).then(function (uploaded) {
+      var name = String(file.name || "Character").replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " ").trim() || "Character";
+      return api("/characters", {
+        method: "POST",
+        body: { name: name.slice(0, 80), references: [{ media_id: uploaded.id, view: "sheet", label: "Character sheet" }] },
+      }).then(function (saved) {
+        var setDefault = S.defaultCharacterId ? Promise.resolve(null) :
+          api("/characters/" + saved.id + "/default", { method: "POST", body: {} });
+        return setDefault.then(function () {
+          toast(S.defaultCharacterId ? "Character added: " + saved.name : "Character added and set as default: " + saved.name);
+          if (!S.defaultCharacterId) S.defaultCharacterId = saved.id;
+          loadCharacters();
+        });
+      });
+    }).catch(function (err) { toast(describeError(err)); });
+  }
+
   function refresh() {
     if (!$("cosmos-craft-panel")) return; // no ads division panel in the DOM right now
     loadQueue();
     loadRecs();
+    loadSelection();
+    loadAllFormats();
+    loadCategories();
+    loadCharacters();
   }
 
   // ------------------------------------------------------------------
@@ -692,16 +842,32 @@
     });
   }
 
-  function openStyleAddModal() {
-    openModal("New Ads Style", [
-      '<label class="cosmos-craft-label">Name<input id="cosmos-craft-newstyle-name" class="cosmos-craft-input"></label>',
-      '<label class="cosmos-craft-label">Summary<input id="cosmos-craft-newstyle-summary" class="cosmos-craft-input"></label>',
-      '<label class="cosmos-craft-label">Video instructions (required)<textarea id="cosmos-craft-newstyle-video" class="cosmos-craft-input" rows="4"></textarea></label>',
-      '<label class="cosmos-craft-label">Image instructions<textarea id="cosmos-craft-newstyle-image" class="cosmos-craft-input" rows="3"></textarea></label>',
+  function openStyleAddModal(prefillFormatId) {
+    var prefill = prefillFormatId ? S.formats.filter(function (f) { return f.id === prefillFormatId; })[0] : null;
+    var category = prefill ? (S.categories || []).filter(function (c) { return c.id === prefill.category_id; })[0] : null;
+    var formatFields = prefill ? [
+      '<p class="cosmos-craft-note">Building a custom Ads Style on format <strong>' + esc(prefill.name) + "</strong>" +
+      (category ? " (" + esc(category.name) + ")" : "") + ".</p>",
+    ] : [];
+    openModal("New Ads Style — custom combination", (formatFields.length ? formatFields : []).concat([
+      '<label class="cosmos-craft-label">Name<input id="cosmos-craft-newstyle-name" class="cosmos-craft-input" value="' +
+      esc(prefill ? prefill.name + " — custom" : "") + '"></label>',
+      '<label class="cosmos-craft-label">Summary<input id="cosmos-craft-newstyle-summary" class="cosmos-craft-input" value="' +
+      esc(prefill ? prefill.description || "" : "") + '"></label>',
+      '<label class="cosmos-craft-label">Video instructions (required)<textarea id="cosmos-craft-newstyle-video" class="cosmos-craft-input" rows="4">' +
+      esc(prefill ? ((prefill.example_instructions || "") + " " + (prefill.camera || "")).trim() : "") + "</textarea></label>",
+      '<label class="cosmos-craft-label">Image instructions<textarea id="cosmos-craft-newstyle-image" class="cosmos-craft-input" rows="3">' +
+      esc(prefill ? (prefill.visual_traits || "").trim() : "") + "</textarea></label>",
+      '<label class="cosmos-craft-label">Format (optional)<select id="cosmos-craft-newstyle-format" class="cosmos-craft-input">' +
+      '<option value="">None — production elements only</option>' +
+      S.formats.map(function (fmt) {
+        return '<option value="' + esc(fmt.id) + '"' + (prefill && fmt.id === prefill.id ? " selected" : "") + ">" +
+          esc(fmt.name) + "</option>";
+      }).join("") + "</select></label>",
       '<label class="cosmos-craft-label">Subject modes<div class="cosmos-craft-platforms">' +
       '<label class="cosmos-craft-check"><input type="checkbox" value="faceless" checked> Faceless</label>' +
       '<label class="cosmos-craft-check"><input type="checkbox" value="character" checked> Character Sheet</label></div></label>',
-    ], function () {
+    ]), function () {
       var name = ($("cosmos-craft-newstyle-name") || {}).value || "";
       var video = ($("cosmos-craft-newstyle-video") || {}).value || "";
       if (!name.trim() || !video.trim()) throw new Error("Name and video instructions are required.");
@@ -716,10 +882,77 @@
           summary: ($("cosmos-craft-newstyle-summary") || {}).value || "",
           video_instructions: video,
           image_instructions: ($("cosmos-craft-newstyle-image") || {}).value || "",
+          format_id: ($("cosmos-craft-newstyle-format") || {}).value || "",
           subject_modes: modes.length ? modes : ["faceless"],
         },
-      }).then(function () { toast("Custom style created."); loadStyles(); });
+      }).then(function (saved) {
+        toast("Custom Ads Style saved — selected as the creative direction.");
+        S.selection = { mode: "style", style_id: saved.id, format_id: null };
+        loadStyles().then(buildDirectionDropdown);
+      });
     });
+  }
+
+  function openFormatsModal() {
+    openModal("Ads Format Library — " + S.formats.length + " formats in 14 categories", [
+      '<input id="cosmos-craft-formatlib-search" class="cosmos-craft-input" placeholder="Search the library…">',
+      '<div id="cosmos-craft-formatlib" class="cosmos-craft-grid cosmos-craft-modalgrid"></div>',
+    ], null, [
+      '<button type="button" class="cosmos-btn is-primary" id="cosmos-craft-formatlib-add">Add custom format</button>',
+    ]);
+    renderFormatLibrary("");
+    var search = $("cosmos-craft-formatlib-search");
+    if (search) search.addEventListener("input", function () {
+      renderFormatLibrary(search.value || "");
+    });
+    var add = $("cosmos-craft-formatlib-add");
+    if (add) add.addEventListener("click", function () {
+      openModal("Add a custom format", [
+        '<label class="cosmos-craft-label">Name<input id="cosmos-craft-newformat-name" class="cosmos-craft-input"></label>',
+        '<label class="cosmos-craft-label">Category<select id="cosmos-craft-newformat-category" class="cosmos-craft-input">' +
+        (S.categories || []).map(function (category) {
+          return '<option value="' + esc(category.id) + '">' + esc(category.name) + "</option>";
+        }).join("") + "</select></label>",
+        '<label class="cosmos-craft-label">Description<textarea id="cosmos-craft-newformat-desc" class="cosmos-craft-input" rows="2"></textarea></label>',
+      ], function () {
+        var name = ($("cosmos-craft-newformat-name") || {}).value || "";
+        if (!name.trim()) throw new Error("A format name is required.");
+        return api("/formats", {
+          method: "POST",
+          body: {
+            name: name,
+            category_id: ($("cosmos-craft-newformat-category") || {}).value || "product-showcase",
+            description: ($("cosmos-craft-newformat-desc") || {}).value || "",
+          },
+        }).then(function (saved) {
+          S.formatsLoaded = false;
+          loadAllFormats();
+          toast("Format added: " + saved.name);
+        });
+      });
+    });
+  }
+
+  function renderFormatLibrary(needle) {
+    var host = $("cosmos-craft-formatlib");
+    if (!host) return;
+    needle = String(needle || "").trim().toLowerCase();
+    var items = S.formats.filter(function (fmt) {
+      if (!needle) return true;
+      return ((fmt.name || "") + " " + (fmt.description || "") + " " + (fmt.tags || []).join(" ")).toLowerCase().indexOf(needle) !== -1;
+    });
+    host.innerHTML = items.slice(0, 60).map(function (fmt) {
+      var category = (S.categories || []).filter(function (c) { return c.id === fmt.category_id; })[0] || {};
+      return '<div class="cosmos-craft-card">' +
+        '<div class="cosmos-craft-cardname">' + esc(fmt.name) + "</div>" +
+        '<p class="cosmos-craft-summary">' + esc(fmt.description || "") + "</p>" +
+        '<div class="cosmos-craft-recmeta"><span>' + esc(category.name || fmt.category_id) + "</span>" +
+        "<span>" + esc(fmt.duration_hint || "") + "</span><span>" + esc((fmt.subject_modes || []).join("/")) + "</span></div>" +
+        "</div>";
+    }).join("") || '<p class="cosmos-craft-hint">No formats match.</p>';
+    if (items.length > 60) {
+      host.innerHTML += '<p class="cosmos-craft-hint">' + (items.length - 60) + " more — refine the search.</p>";
+    }
   }
 
   // -- characters ---------------------------------------------------------
@@ -728,6 +961,7 @@
       S.characters = data.characters || [];
       S.subjectMode = data.subject_mode || "faceless";
       S.defaultCharacterId = data.default_character_id || "";
+      renderCharacterDropdown();
       var host = $("cosmos-craft-characters");
       if (host) renderCharactersInto(host);
       var note = $("cosmos-craft-char-mode-note");
@@ -1003,7 +1237,10 @@
       var attribute;
       if ((attribute = target.getAttribute("data-adsflow-open"))) {
         if (attribute === "styles") openStylesModal();
-        else if (attribute === "characters") openCharactersModal();
+        else if (attribute === "formats") {
+          if (!S.formatsLoaded) loadAllFormats();
+          openFormatsModal();
+        } else if (attribute === "characters") openCharactersModal();
         else if (attribute === "storage") openStorageModal();
       } else if ((attribute = target.getAttribute("data-adsflow-craft"))) craftOne(attribute);
       else if ((attribute = target.getAttribute("data-adsflow-manual"))) openManualModal(attribute);
@@ -1096,6 +1333,44 @@
       if (event.target.closest("#cosmos-craft-add-links")) addLinks();
       else if (event.target.closest("#cosmos-craft-craft-all")) craftAll();
       else if (event.target.closest("#cosmos-craft-refresh-recs")) loadRecs();
+      else if (event.target.closest("#cosmos-craft-upload-char")) {
+        var input = $("cosmos-craft-char-file");
+        if (input) input.click();
+      }
+    });
+
+    // Change events are delegated too: the division panel DOM is rebuilt on
+    // every agent switch, so direct listeners would be lost.
+    document.addEventListener("change", function (event) {
+      var target = event.target;
+      if (!target || !target.id) return;
+      if (target.id === "cosmos-craft-direction") {
+        onDirectionChange(target.value);
+      } else if (target.id === "cosmos-craft-format-search") {
+        S.formatSearch = target.value || "";
+        buildDirectionDropdown();
+      } else if (target.id === "cosmos-craft-character") {
+        var value = target.value || "";
+        if (value === "__manage") {
+          openCharactersModal();
+          renderCharacterDropdown(); // revert select to the saved default
+        } else if (value) {
+          api("/characters/" + value + "/default", { method: "POST", body: {} })
+            .then(function () {
+              S.defaultCharacterId = value;
+              toast("Default character selected. Existing recommendations keep their frozen character.");
+              renderCharacterDropdown();
+            })
+            .catch(function (err) { toast(describeError(err)); renderCharacterDropdown(); });
+        } else {
+          api("/characters/default/clear", { method: "POST", body: {} }).catch(function () { /* best effort */ });
+          S.defaultCharacterId = "";
+          renderCharacterDropdown();
+        }
+      } else if (target.id === "cosmos-craft-char-file" && target.files && target.files[0]) {
+        uploadCharacterSheet(target.files[0]);
+        target.value = ""; // allow re-uploading the same file later
+      }
     });
   }
 

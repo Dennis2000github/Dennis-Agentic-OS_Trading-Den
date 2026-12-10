@@ -113,11 +113,22 @@ class VideoFormatsTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(self.dir.cleanup)
 
-    def test_eleven_categories(self):
+    def test_fourteen_categories_with_full_library(self):
         categories = video_formats.list_categories()
-        self.assertEqual(len(categories), 11)
+        self.assertEqual(len(categories), 14)
         for category in categories:
             self.assertGreaterEqual(category["format_count"], 1)
+        # The Ads Format Library: all 220 listed formats are registered.
+        self.assertGreaterEqual(len(video_formats.list_formats()), 220)
+
+    def test_new_categories_present(self):
+        ids = {c["id"] for c in video_formats.list_categories()}
+        for expected in ("commerce-shopping", "character-presenter", "comparison-decision"):
+            self.assertIn(expected, ids)
+        by_id = {f["id"]: f for f in video_formats.list_formats()}
+        self.assertIn("shopee-product-listing-showcase", by_id)
+        self.assertIn("character-product-review", by_id)
+        self.assertEqual(by_id["character-product-review"]["subject_modes"], ["character"])
 
     def test_hierarchical_subformats(self):
         fmt = video_formats.get_format("mirror-selfie-showcase")
