@@ -173,16 +173,21 @@ def add_links(payload):
 
     The ORIGINAL affiliate URL (with its tracking parameters) is preserved
     verbatim on the record; only the dedupe key is canonicalized.
+    ``origin`` marks how the link arrived — "link" (owner paste) or
+    "autonomous" (the COSMOS discovery loop) — and travels onto the
+    Recommendation so the UI can tag it.
     """
     from . import studio_affiliate
     links = _parse_links((payload or {}).get("links"))
     if not links:
         raise ProductError("Paste at least one product or affiliate link.", "no_links")
+    origin = "autonomous" if str((payload or {}).get("origin") or "") == "autonomous" else "link"
     added, duplicates, invalid = [], [], []
     with _lock:
         store = _read_store()
         products = store.get("products") or []
-        existing_keys = {p.get("dedupe_key") for p in products}
+        by_key = {p.get("dedupe_key"): p for p in products}
+        existing_keys = set(by_key)
         now = _iso_now()
         for url in links:
             platform = studio_affiliate.detect_platform(url)
@@ -195,7 +200,15 @@ def add_links(payload):
                 invalid.append({"url": url, "reason": "Only Shopee, Lazada and TikTok Shop links are supported."})
                 continue
             if key in existing_keys:
-                duplicates.append({"url": url, "reason": "Already submitted (same product)."})
+                # Not a dead end: the paste maps to the existing product so the
+                # UI lists it with its Craft button (fetch images / build the
+                # Recommendation on the owner's click).
+                existing = by_key.get(key) or {}
+                duplicates.append({
+                    "url": url,
+                    "reason": "Already submitted (same product).",
+                    "product": _public(existing),
+                })
                 continue
             record = {
                 "id": "prod_" + uuid.uuid4().hex[:16],
@@ -204,6 +217,7 @@ def add_links(payload):
                 "platform": platform,
                 "canonical_url": canonical,
                 "source": "link",
+                "origin": origin,
                 "status": "pending",
                 "progress": [{"iso": now, "state": "pending", "note": "Link submitted."}],
                 "error": None,
@@ -224,6 +238,7 @@ def add_links(payload):
             }
             products.insert(0, record)
             existing_keys.add(key)
+            by_key[key] = record  # a later link in this same batch dedupes to it
             added.append(_public(record))
         if len(products) > MAX_PRODUCTS:
             removable = [p for p in products[len(products) - MAX_PRODUCTS:]
@@ -294,6 +309,29 @@ def remove_product(product_id):
                 % product.get("status"), "product_busy", 409,
             )
         store["products"] = [p for p in store["products"] if p.get("id") != product["id"]]
+        store["updated_iso"] = _iso_now()
+        _write_store(store)
+    return True
+
+
+def reset_to_pending(product_id):
+    """Put a crafted product back to pending (its Recommendation was deleted).
+
+    The record keeps its identity and dedupe key; the owner can re-craft it
+    from its card (Craft button) or simply re-paste the link — either way the
+    pipeline runs again from the top. Original assets are preserved.
+    """
+    with _lock:
+        store = _read_store()
+        product = _get_locked(store, product_id)
+        if not product:
+            return False
+        if product.get("status") not in _terminal and product.get("status") != "pending":
+            return False  # mid-craft — leave it alone
+        product["recommendation_id"] = None
+        product["error"] = None
+        product["attention_reason"] = None
+        _progress(product, "pending", "Recommendation deleted — ready to craft again.")
         store["updated_iso"] = _iso_now()
         _write_store(store)
     return True
@@ -638,11 +676,13 @@ def _download_originals(record):
     non-evictable ``input`` records. Originals are preserved separately from
     AI-crafted images and never deleted by craft failures."""
     from . import studio_media
+    from . import studio_affiliate
     payload = record.get("product") or {}
     urls = []
     for url in payload.get("images") or []:
         url = str(url or "").strip()
-        if url.startswith("http"):
+        # Videos never enter the image set — craft crafts IMAGES from photos.
+        if url.startswith("http") and not studio_affiliate._VIDEO_URL_RE.search(url):
             urls.append(url)
     manual_ids = (record.get("manual_data") or {}).get("media_ids") or []
     existing = {img.get("source_url") for img in record.get("images") or []}
@@ -941,9 +981,25 @@ def _craft_worker(product_id):
             "character": resolved_character if resolved_character["mode"] == "character" else None,
             "character_block": character_block,
         })
+        # The Autonomous loop's SEO leg: candidates found by the category
+        # search get a High-CTR / SEO title applied automatically (AI first,
+        # honest offline fallback — capped, and it can never fail the craft).
+        if record.get("origin") == "autonomous":
+            try:
+                from . import ads_seo
+                seo = ads_seo.suggest(recommendation)
+                if seo.get("suggested_title"):
+                    recommendation = ads_recommendations.set_title(
+                        recommendation["id"], seo["suggested_title"])
+            except Exception:  # noqa: BLE001 — SEO is an enhancement, never a gate
+                pass
         with _lock:
             record["recommendation_id"] = recommendation["id"]
-            _progress(record, "completed", "Recommendation ready (original product images).")
+            # NOT terminal yet: the product stays in a running state while the
+            # optional enhancement below runs, so the owner's UI keeps polling
+            # and the crafted images appear the moment they attach (marking
+            # "completed" here was the "crafted images show up late" bug).
+            _progress(record, "crafting_images", "Recommendation ready — enhancing with AI-crafted images.")
             _commit(record)
 
         # 8. AI-crafted images — OPTIONAL enhancement, appended when they succeed.

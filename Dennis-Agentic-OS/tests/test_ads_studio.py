@@ -24,8 +24,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend import (  # noqa: E402
     ads_characters,
+    ads_drive_links,
     ads_products,
     ads_recommendations,
+    ads_references,
+    ads_seo,
     ads_studio_api,
     ads_styles,
     video_formats,
@@ -245,6 +248,9 @@ class ProductPipelineTests(unittest.TestCase):
         self.patchers = [
             _tmp_patch(ads_products, "PRODUCTS_FILE", self.dir.name, "products.json"),
             _tmp_patch(ads_recommendations, "RECOMMENDATIONS_FILE", self.dir.name, "recs.json"),
+            # The craft pipeline reads the GLOBAL character store for Subject
+            # Mode — isolate it so the owner's live store can't flip results.
+            _tmp_patch(ads_characters, "CHARACTERS_FILE", self.dir.name, "characters.json"),
         ]
         for patcher in self.patchers:
             patcher.start()
@@ -275,6 +281,11 @@ class ProductPipelineTests(unittest.TestCase):
         record = result["added"][0]
         self.assertTrue(record["raw_url"].startswith("https://shopee.ph/product/77"))
         self.assertIn("af_siteid", record["raw_url"])
+        # A duplicate is not a dead end: it carries the existing product so
+        # the UI can list it with its Craft button (owner request).
+        dupe = result["duplicates"][0]
+        self.assertTrue(dupe.get("product"), "duplicate must carry the existing product")
+        self.assertEqual(dupe["product"]["id"], record["id"])
 
     def test_craft_success_creates_recommendation_without_video(self):
         payload = {
@@ -413,6 +424,38 @@ class ProductPipelineTests(unittest.TestCase):
         self.assertNotIn("<", cleaned)
         self.assertNotIn(">", cleaned)
 
+    def test_video_never_enters_the_image_set(self):
+        """Shopee listing videos (files, manifests, posters/frames) are never
+        product images — craft crafts IMAGES from photos only."""
+        from backend import studio_affiliate
+        posters = ["https://img.example.com/video-poster.jpg"]
+        images = [
+            "https://img.example.com/photo1.jpg",
+            "https://img.example.com/photo2.jpg?x=1",
+            "https://img.example.com/clip.mp4",
+            "https://img.example.com/live.m3u8?token=a",
+            "https://img.example.com/video-poster.jpg",
+        ]
+        cleaned = studio_affiliate.dedupe_images(images, exclude=posters)
+        self.assertEqual(cleaned, [
+            "https://img.example.com/photo1.jpg",
+            "https://img.example.com/photo2.jpg?x=1",
+        ])
+        # Belt and braces: the image downloader drops video URLs too (the
+        # resolver output it receives has posters already excluded).
+        resolver_images = cleaned + ["https://img.example.com/clip.mp4"]
+        record = {"id": "prod_v", "platform": "shopee",
+                  "product": {"title": "P", "images": resolver_images},
+                  "manual_data": None, "images": []}
+        with mock.patch.object(ads_products.studio_media, "add_from_url",
+                               return_value={"id": "med1"}) as downloader:
+            ads_products._download_originals(record)
+        requested = [c.args[0] for c in downloader.call_args_list]
+        self.assertEqual(requested, [
+            "https://img.example.com/photo1.jpg",
+            "https://img.example.com/photo2.jpg?x=1",
+        ])
+
 
 class RecommendationTests(unittest.TestCase):
     def setUp(self):
@@ -460,6 +503,46 @@ class RecommendationTests(unittest.TestCase):
         self.assertEqual(updated["style"]["style_id"], "unboxing")
         self.assertEqual(updated["style"]["selected_by"], "owner")
         self.assertTrue(updated["style"]["frozen_iso"])
+        # Changing the style IS the Style decision — the modes are exclusive.
+        self.assertEqual(updated["creative_mode"], "style")
+
+    def test_creative_mode_toggle_is_exclusive(self):
+        # Craft always freezes a style — new recommendations start in Style.
+        self.assertEqual(self.rec["creative_mode"], "style")
+        with self.assertRaises(ads_recommendations.RecommendationError):
+            ads_recommendations.set_creative_mode(self.rec["id"], "bogus")
+        # Selecting a reference video IS the Format decision.
+        with mock.patch.object(ads_references, "get_reference",
+                               return_value={"id": "ref_1", "format_id": "fmt_1",
+                                             "name": "Ref", "status": "ready"}), \
+             mock.patch.object(video_formats, "get_format",
+                               return_value={"id": "fmt_1", "name": "F",
+                                             "subject_modes": ["faceless"]}):
+            ads_recommendations.set_reference(self.rec["id"], {"reference_id": "ref_1"})
+        stored = ads_recommendations.get_recommendation(self.rec["id"])
+        self.assertEqual(stored["creative_mode"], "format")
+        self.assertTrue(stored["reference_selection"])
+        # Switching back to Style clears the reference — one source of truth.
+        ads_recommendations.set_creative_mode(self.rec["id"], "style")
+        stored = ads_recommendations.get_recommendation(self.rec["id"])
+        self.assertEqual(stored["creative_mode"], "style")
+        self.assertIsNone(stored["reference_selection"])
+
+    def test_production_payload_respects_creative_mode(self):
+        with mock.patch.object(ads_references, "get_reference",
+                               return_value={"id": "ref_1", "format_id": "fmt_1",
+                                             "name": "Ref", "status": "ready"}), \
+             mock.patch.object(video_formats, "get_format",
+                               return_value={"id": "fmt_1", "name": "F",
+                                             "subject_modes": ["faceless"]}):
+            ads_recommendations.set_reference(self.rec["id"], {"reference_id": "ref_1"})
+            in_format = ads_recommendations.build_production_payload(self.rec["id"])
+            self.assertEqual(in_format["review_context"]["creative_mode"], "format")
+            self.assertTrue(in_format["review_context"]["reference"])
+            ads_recommendations.set_creative_mode(self.rec["id"], "style")
+        in_style = ads_recommendations.build_production_payload(self.rec["id"])
+        self.assertEqual(in_style["review_context"]["creative_mode"], "style")
+        self.assertIsNone(in_style["review_context"]["reference"])
 
     def test_preferred_image_validation(self):
         updated = ads_recommendations.select_preferred_image(self.rec["id"], "med_2")
@@ -545,6 +628,272 @@ class AdsApiTests(unittest.TestCase):
     def test_unknown_route_404(self):
         status, payload = ads_studio_api.handle("GET", "/api/studio/ads/unknown", {}, None)
         self.assertEqual(status, 404)
+
+
+class CraftTimingTests(ProductPipelineTests):
+    """The crafted-images timing contract: the product only becomes terminal
+    AFTER the AI enhancement attaches, so the UI's polling sees the real
+    finish line and the crafted images appear without a manual refresh."""
+
+    def test_product_not_terminal_until_images_attach(self):
+        import threading
+        import time as _time
+        payload = {"title": "Slow craft dress", "description": "lightweight",
+                   "price": {"raw": "₱199"}, "images": ["https://img.example.com/slow.jpg"],
+                   "resolved_via": "static"}
+        fake_media = {"id": "med_slow", "width": 600, "height": 600}
+        release = threading.Event()
+        calls = []
+
+        def slow_image_job(*args, **kwargs):
+            calls.append(len(calls))
+            release.wait(timeout=10)
+            return {"outputs": [{"media_id": "med_slow_craft_%d" % (len(calls))}], "engine": "Gemini"}, None
+
+        with mock.patch.object(ads_products.studio_affiliate, "resolve", return_value=payload), \
+                mock.patch.object(ads_products.studio_media, "add_from_url", return_value=fake_media), \
+                mock.patch.object(ads_products, "_run_image_job", side_effect=slow_image_job):
+            added = ads_products.add_links({"links": "https://shopee.ph/product/slow"})
+            product_id = added["added"][0]["id"]
+            ads_products.craft_product(product_id)
+            # Wait for the recommendation to publish (running state, NOT terminal)
+            deadline = _time.time() + 8
+            mid = None
+            while _time.time() < deadline:
+                mid = ads_products.get_product(product_id)
+                if mid.get("recommendation_id"):
+                    break
+                _time.sleep(0.05)
+            self.assertTrue(mid and mid.get("recommendation_id"),
+                            "recommendation must publish while enhancement is still running")
+            self.assertNotIn(mid["status"], ("completed", "failed", "requires_attention"),
+                             "product must stay in a running state so the UI keeps polling")
+            self.assertEqual(mid["status"], "crafting_images")
+            release.set()
+            finished = self._wait(product_id)
+        self.assertEqual(finished["status"], "completed")
+        rec = ads_recommendations.get_recommendation(finished["recommendation_id"])
+        self.assertEqual([img["media_id"] for img in rec["crafted_images"]],
+                         ["med_slow_craft_1", "med_slow_craft_2"])
+
+
+class DriveLinksTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        for module, attr in ((ads_drive_links, "SNAPSHOT_FILE"),):
+            patcher = mock.patch.object(module, attr, os.path.join(self.dir.name, "links.json"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(self.dir.cleanup)
+        ads_drive_links._cache["at"] = 0.0
+        ads_drive_links._cache["payload"] = None
+
+    def test_parse_entries_labels_and_platforms(self):
+        lines = [
+            "Wireless Earbuds Pro, https://shopee.ph/e/abc?af_siteid=1",
+            "https://shopee.ph/e/abc?af_siteid=1",  # duplicate URL — skipped
+            "https://www.lazada.ph/products/x.html",
+            "Phone holder | https://vt.tiktok.com/ZAbc/",
+        ]
+        entries = ads_drive_links.parse_entries(lines, "Links sheet")
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0]["label"], "Wireless Earbuds Pro")
+        self.assertEqual(entries[0]["platform"], "shopee")
+        self.assertEqual(entries[1]["platform"], "lazada")
+        self.assertEqual(entries[1]["label"], "Links sheet")  # no label -> file name
+        self.assertEqual(entries[2]["platform"], "tiktok")
+        self.assertIn("Phone holder", entries[2]["label"])
+
+    def test_lines_from_shapes(self):
+        self.assertEqual(ads_drive_links._lines_from("a\nb"), ["a", "b"])
+        rows = [["name", "url"], ["Dress", "https://shopee.ph/d"]]
+        self.assertEqual(len(ads_drive_links._lines_from({"rows": rows})), 2)
+        self.assertEqual(ads_drive_links._lines_from({"content": "x\ny"}), ["x", "y"])
+
+    def test_drive_unreachable_is_honest(self):
+        def no_connection(name):
+            return None
+        with mock.patch("backend.integrations.composio_adapter.resolve_connection",
+                        side_effect=no_connection):
+            payload = ads_drive_links.list_links(force=True)
+        self.assertFalse(payload["available"])
+        self.assertTrue(payload["reason"])
+        self.assertFalse(payload["cached"])
+
+    def test_snapshot_fallback_is_labeled_cached(self):
+        ads_drive_links._write_snapshot({
+            "folder": "Affiliate Links", "items": [{"label": "Cached", "url": "https://shopee.ph/c",
+                                                    "platform": "shopee", "source_file": "s"}],
+            "files": 1, "fetched_iso": "2026-12-18T00:00:00Z",
+        })
+        with mock.patch.object(ads_drive_links, "_adapter",
+                               side_effect=ads_drive_links.DriveLinksError("down", "drive_not_connected", 409)):
+            payload = ads_drive_links.list_links(force=True)
+        self.assertTrue(payload["available"])
+        self.assertTrue(payload["cached"])
+        self.assertEqual(payload["items"][0]["url"], "https://shopee.ph/c")
+        self.assertIn("last successful snapshot", payload["reason"])
+
+
+class SeoTitleTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.patchers = [
+            _tmp_patch(ads_products, "PRODUCTS_FILE", self.dir.name, "products.json"),
+            _tmp_patch(ads_recommendations, "RECOMMENDATIONS_FILE", self.dir.name, "recs.json"),
+        ]
+        for patcher in self.patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(self.dir.cleanup)
+        record = {
+            "id": "prod_seo", "platform": "shopee", "raw_url": "https://shopee.ph/x",
+            "canonical_url": "https://shopee.ph/x",
+            "product": {"title": "Women Casual Summer Floral Print Midi Dress HOT SALE FREE SHIPPING",
+                        "description": "lightweight breathable fabric for daily wear",
+                        "price": {"raw": "₱299"}, "resolved_via": "static"},
+            "images": [{"media_id": "med_1", "kind": "original"}],
+            "crafted_images": [],
+            "style": {"style_id": "mirror-shot"},
+        }
+        self.rec = ads_recommendations.create_from_product(record, {
+            "style": {"style_id": "mirror-shot", "style_name": "Mirror Shot", "style_version": 1,
+                      "reason": "dress", "alternates": [], "subject_mode_note": "", "selected_by": "ai",
+                      "format_id": "mirror-selfie-showcase", "duration_hint": "12-25s",
+                      "aspect_ratio": "9:16", "platforms": ["tiktok"], "audio_direction": "",
+                      "image_instructions": "", "video_instructions": "",
+                      "hook": "hook", "cta": "cta", "story_structure": "s"},
+            "analysis": {"inferred": {"what_it_is": "dress", "category": "apparel",
+                                      "audience": "women", "features": []},
+                         "verified": {"title": record["product"]["title"],
+                                      "price": {"raw": "₱299"}},
+                         "angles": ["fit-first"], "data_gaps": []},
+            "subject_mode": "faceless", "character": None, "character_block": {},
+        })
+
+    def test_heuristic_strips_boilerplate_and_caps(self):
+        facts = ads_seo._facts(ads_recommendations.get_recommendation(self.rec["id"]))
+        title = ads_seo._heuristic_title(facts)
+        self.assertLessEqual(len(title), 70)
+        lowered = title.lower()
+        self.assertNotIn("hot sale", lowered)
+        self.assertNotIn("free shipping", lowered)
+        self.assertIn("dress", lowered)
+
+    def test_ai_suggestion_is_stored_with_source(self):
+        with mock.patch("backend.studio_llm.complete",
+                        return_value={"content": "Floral Midi Dress — Lightweight Summer Outfit",
+                                      "model": "test/model"}):
+            seo = ads_seo.suggest(ads_recommendations.get_recommendation(self.rec["id"]))
+        self.assertEqual(seo["source"], "ai")
+        self.assertEqual(seo["model"], "test/model")
+        stored = ads_recommendations.get_recommendation(self.rec["id"])
+        self.assertEqual(stored["seo"]["suggested_title"], seo["suggested_title"])
+        # the title itself is untouched until the owner applies it
+        self.assertNotEqual(stored["title"], seo["suggested_title"])
+
+    def test_ai_failure_falls_back_honestly(self):
+        with mock.patch("backend.studio_llm.complete",
+                        side_effect=RuntimeError("no key configured")):
+            seo = ads_seo.suggest(ads_recommendations.get_recommendation(self.rec["id"]))
+        self.assertEqual(seo["source"], "fallback")
+        self.assertIn("AI unavailable", seo["note"])
+        self.assertTrue(seo["suggested_title"])
+
+    def test_apply_title_records_history(self):
+        original = ads_recommendations.get_recommendation(self.rec["id"])["title"]
+        ads_seo.suggest(ads_recommendations.get_recommendation(self.rec["id"]))
+        updated = ads_recommendations.set_title(
+            self.rec["id"], "Floral Midi Dress — <script>x</script> Summer Outfit")
+        self.assertNotIn("<", updated["title"])  # external text is data, never markup
+        self.assertIn("Summer Outfit", updated["title"])
+        self.assertEqual(len(updated["title_history"]), 1)
+        self.assertEqual(updated["title_history"][0]["title"], original)
+        with self.assertRaises(ads_seo.SeoError):
+            ads_recommendations.set_title(self.rec["id"], "   ")
+
+    def test_seo_routes(self):
+        with mock.patch("backend.studio_llm.complete",
+                        return_value={"content": "Floral Midi Dress — Everyday Outfit", "model": "m"}):
+            status, payload = ads_studio_api.handle(
+                "POST", "/api/studio/ads/recommendations/%s/seo-title" % self.rec["id"], {}, {})
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["source"], "ai")
+        status, payload = ads_studio_api.handle(
+            "POST", "/api/studio/ads/recommendations/%s/title" % self.rec["id"], {},
+            {"title": payload["suggested_title"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["title"], "Floral Midi Dress — Everyday Outfit")
+
+    def test_drive_links_route(self):
+        status, payload = ads_studio_api.handle(
+            "GET", "/api/studio/ads/drive/affiliate-links", {}, None)
+        self.assertEqual(status, 200)
+        # No Drive connection in the test environment: honest answer, empty items.
+        self.assertIn("available", payload)
+        self.assertIsInstance(payload["items"], list)
+
+    def test_folder_ref_parsing_and_save(self):
+        link = "https://drive.google.com/drive/folders/1E9dYAR3oAH6brtyHJihoRoGR9XSXG89B?usp=drive_link"
+        self.assertEqual(ads_drive_links.parse_folder_ref(link), "1E9dYAR3oAH6brtyHJihoRoGR9XSXG89B")
+        self.assertEqual(ads_drive_links.parse_folder_ref("1E9dYAR3oAH6brtyHJihoRoGR9XSXG89B"),
+                         "1E9dYAR3oAH6brtyHJihoRoGR9XSXG89B")
+        self.assertEqual(ads_drive_links.parse_folder_ref("not a folder"), "")
+        saved = ads_drive_links.set_folder_ref(link)
+        self.assertEqual(saved, "1E9dYAR3oAH6brtyHJihoRoGR9XSXG89B")
+        self.assertEqual(ads_drive_links._read_folder_ref(), saved)
+        # The saved ref wins resolution even when no search action works.
+        with mock.patch.object(ads_drive_links, "_find_folder", return_value=None):
+            self.assertEqual(ads_drive_links._resolve_folder_id(None, []), saved)
+        # The owner's default id is the last resort — the search failure the
+        # owner reported ("could not find the drive folder") can't recur.
+        with mock.patch.object(ads_drive_links, "_read_folder_ref", return_value=""), \
+                mock.patch.dict(os.environ, {"ADS_DRIVE_AFFILIATE_FOLDER_ID": ""}), \
+                mock.patch.object(ads_drive_links, "_find_folder", return_value=None):
+            self.assertEqual(ads_drive_links._resolve_folder_id(None, []),
+                             ads_drive_links.DEFAULT_FOLDER_ID)
+
+
+class AutonomousLoopTests(ProductPipelineTests):
+    """The autonomous loop: a candidate link submitted with origin
+    "autonomous" carries the tag onto the Recommendation and receives the
+    SEO/High-CTR title automatically (AI first, honest fallback)."""
+
+    def _craft_with_origin(self, origin):
+        payload = {"title": "Loop gadget", "description": "useful",
+                   "price": {"raw": "₱149"}, "images": ["https://img.example.com/loop.jpg"],
+                   "resolved_via": "static"}
+        fake_media = {"id": "med_loop", "width": 500, "height": 500}
+        fake_job = {"id": "free_loop", "state": "complete", "engine_label": "Gemini",
+                    "outputs": [{"media_id": "med_loop_craft"}]}
+        with mock.patch.object(ads_products.studio_affiliate, "resolve", return_value=payload), \
+                mock.patch.object(ads_products.studio_media, "add_from_url", return_value=fake_media), \
+                mock.patch.object(ads_products.studio_free, "submit_job", return_value=fake_job), \
+                mock.patch.object(ads_products.studio_free, "job_status", return_value=fake_job), \
+                mock.patch("backend.studio_llm.complete",
+                           return_value={"content": "Loop Gadget — Everyday Carry Pick", "model": "m"}):
+            added = ads_products.add_links({"links": "https://shopee.ph/product/loop", "origin": origin})
+            product_id = added["added"][0]["id"]
+            self.assertEqual(added["added"][0]["origin"], origin)
+            ads_products.craft_product(product_id)
+            return self._wait(product_id)
+
+    def test_autonomous_origin_tags_recommendation_and_applies_seo_title(self):
+        finished = self._craft_with_origin("autonomous")
+        self.assertEqual(finished["status"], "completed")
+        rec = ads_recommendations.get_recommendation(finished["recommendation_id"])
+        self.assertEqual(rec["origin"], "autonomous")
+        self.assertEqual(rec["title"], "Loop Gadget — Everyday Carry Pick")
+        self.assertEqual(rec["seo"]["source"], "ai")
+
+    def test_manual_links_keep_their_title_and_origin(self):
+        finished = self._craft_with_origin("link")
+        self.assertEqual(finished["status"], "completed")
+        rec = ads_recommendations.get_recommendation(finished["recommendation_id"])
+        self.assertEqual(rec["origin"], "link")
+        # no AI call, no title rewrite for owner-pasted links
+        self.assertNotIn("seo", rec)
+        self.assertNotIn("title_history", rec)
 
 
 if __name__ == "__main__":

@@ -393,7 +393,8 @@ def _config_for_prompt(snapshot):
     }
 
 
-def _user_prompt(agent_id, division, capability_def, snapshot, task, source_notes, context, focus, expected_items):
+def _user_prompt(agent_id, division, capability_def, snapshot, task, source_notes, context, focus, expected_items,
+                 shopee_pool=None):
     contract = capability_def.get("item_contract") or {}
     min_items = expected_items if expected_items else capability_def.get("min_items", 1)
     payload = {
@@ -430,6 +431,11 @@ def _user_prompt(agent_id, division, capability_def, snapshot, task, source_note
         "- Do not include URLs you did not receive.",
         "- For performance work, every measurement needs basis=measured|estimate and a real source; otherwise omit it.",
     ]
+    # Ads discovery runs get the live Shopee pool (real listings fetched for
+    # this run) — the only source the model may take product URLs from.
+    if shopee_pool is not None:
+        sections += shopee_pool
+    return "\n".join(sections)
     feedback = (context or {}).get("owner_feedback") or []
     if feedback:
         sections += [
@@ -453,9 +459,70 @@ def _user_prompt(agent_id, division, capability_def, snapshot, task, source_note
 # ---------------------------------------------------------------------------
 # Execution
 # ---------------------------------------------------------------------------
+def _clean_category(category):
+    """Normalize the owner's category selection: a plain name string or
+    {id, name}. Returns None when empty."""
+    if isinstance(category, dict):
+        name = common.clean_text(category.get("name"), "Category", 200)
+        raw_id = category.get("id")
+        try:
+            category_id = int(raw_id) if raw_id is not None and str(raw_id).strip() else None
+        except (TypeError, ValueError):
+            category_id = None
+        return {"name": name, "id": category_id} if name else None
+    name = common.clean_text(category, "Category", 200)
+    return {"name": name, "id": None} if name else None
+
+
+def _autocraft_candidates(recommendation_ids, max_products=4):
+    """The Autonomous loop's last leg: craft the freshly discovered
+    candidates (real Shopee links only) into Recommendations tagged
+    ``origin: "autonomous"`` — the craft pipeline then applies the SEO
+    title automatically. Best-effort: failures never fail the execution."""
+    from . import ads_products
+    queued = []
+    for rec_id in recommendation_ids[:max_products]:
+        try:
+            rec = cosmos_store.get_recommendation(rec_id)
+        except Exception:
+            continue
+        if (rec or {}).get("division") != "ads":
+            continue
+        payload = rec.get("payload") or {}
+        url = ""
+        validation = rec.get("affiliate_validation") or {}
+        if isinstance(validation, dict) and validation.get("url"):
+            url = validation["url"]
+        url = url or payload.get("product_url") or payload.get("url") or ""
+        url = str(url or "").strip()
+        if "shopee" not in url.lower():
+            continue  # no verified link — the board's rule, kept here
+        try:
+            result = ads_products.add_links({"links": url, "origin": "autonomous"})
+        except Exception:
+            continue
+        for product in [entry.get("product") for entry in result.get("duplicates", []) if entry.get("product")] + result.get("added", []):
+            if not product:
+                continue
+            status = product.get("status")
+            if status in ("pending", "failed", "requires_attention"):
+                try:
+                    ads_products.craft_product(product["id"])
+                    queued.append(product["id"])
+                except Exception:
+                    continue
+    return queued
+
+
 def run(agent_id, division, task, source_notes="", template_id=None, channel_id=None,
-        expected_items=None, focus=None):
-    """Execute one capability and persist its execution + recommendations."""
+        expected_items=None, focus=None, category=None):
+    """Execute one capability and persist its execution + recommendations.
+
+    ``category`` (Ads division): the owner's product-category selection from
+    the Autonomous dropdown. It leads the Shopee pool search and the task,
+    and the resulting candidates are AUTO-CRAFTED into Recommendations
+    tagged ``origin: "autonomous"`` (the search → craft → SEO-title loop).
+    """
     agent = cosmos_registry.get_agent(agent_id)
     capability_def = cosmos_registry.capability(agent_id, division)
     division = str(division).strip().lower()
@@ -483,8 +550,25 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
         "shared_integrations": cosmos_registry.shared_integrations(agent_id, division),
     }
     system = cosmos_registry.system_prompt(agent_id, division)
+    # Ground Ads discovery in REAL Shopee products: the pool (Affiliate API
+    # when connected, otherwise local-Chrome search interception) is the only
+    # source the model may take product URLs from. Failures degrade honestly.
+    shopee_pool_section = None
+    category = _clean_category(category)
+    if division == "ads" and capability_def.get("kind") == "recommendations":
+        from . import cosmos_shopee_pool
+        pool_items, pool_notes = cosmos_shopee_pool.pool_for_run(snapshot, category=category)
+        shopee_pool_section = cosmos_shopee_pool.pool_prompt_section(pool_items, pool_notes)
+        if category:
+            category_note = ("OWNER-SELECTED CATEGORY: %s — every product MUST come from this "
+                             "category." % category["name"])
+            shopee_pool_section = [category_note] + list(shopee_pool_section or [])
+            if not task or task == "Execute your %s responsibility using the active configuration." % capability_def["label"]:
+                task = ("Autonomous product discovery — find high-converting Shopee affiliate "
+                        "products in the \"%s\" category and recommend the best affiliate "
+                        "opportunities." % category["name"])
     user = _user_prompt(agent_id, division, capability_def, snapshot, task, source_notes,
-                        context, focus, expected_items)
+                        context, focus, expected_items, shopee_pool=shopee_pool_section)
     prompt_sha = common.hash_text(system + "\n\n" + user)
     execution = cosmos_store.start_execution(
         agent_id, division, capability_def["id"], task, model, provider, snapshot, prompt_sha,
@@ -501,6 +585,12 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
             model_id=model or None,
             temperature=0.35,
             max_tokens=8000,
+            # Discovery prompts are long, but the CLI window is capped at
+            # 300s: a healthy run answers in well under a minute (measured
+            # ~32s for the full 18k-char prompt); anything longer is the
+            # free model throttling, and the owner should not wait 10
+            # minutes for a timeout. The error names the model and the fix.
+            timeout=300,
         )
     except Exception as exc:
         code = getattr(exc, "code", "llm_request_failed")
@@ -625,6 +715,12 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
         qualified_items = [item for item in qualified_items if item.get("qualified")]
 
     insufficient = kind == "recommendations" and len(qualified_items) < min_items
+    auto_crafted = []
+    if division == "ads" and recommendation_ids and category:
+        try:
+            auto_crafted = _autocraft_candidates(recommendation_ids)
+        except Exception:  # noqa: BLE001 — the loop is best-effort by contract
+            auto_crafted = []
     summary = str(parsed.get("summary") or "")[:3000].strip()
     if not summary:
         summary = "Produced %d item(s); %d qualified." % (len(items), len(qualified_items))
@@ -648,6 +744,12 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
         "provider": provider,
         "duration_ms": int((time.time() - started) * 1000),
     }
+    if auto_crafted:
+        result["auto_craft"] = {
+            "queued": len(auto_crafted),
+            "note": ("Autonomous loop: %d candidate(s) queued for craft — each becomes a "
+                     "Recommendation tagged \"Autonomous\" with an SEO title." % len(auto_crafted)),
+        }
     _bound_result(result)
     finished = cosmos_store.finish_execution(
         execution["id"], "succeeded", result=result,

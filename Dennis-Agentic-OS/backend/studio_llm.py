@@ -220,7 +220,15 @@ def _complete_cli(cleaned, found, model_id, timeout):
             timeout=max(30, min(600, int(timeout))),
         )
     except subprocess.TimeoutExpired:
-        raise LLMError("llm_timeout", "The agent did not answer in time.", 504)
+        raise LLMError(
+            "llm_timeout",
+            "The agent (%s%s) did not answer in %ss — the model may be rate-limited "
+            "or temporarily unavailable (free models throttle under burst load). "
+            "Pick a different Agent/Model for this division and run again, or retry in a few minutes."
+            % (found.get("id") or "agent", ("/" + model_id) if model_id else "",
+               max(30, min(600, int(timeout)))),
+            504,
+        )
     except OSError as exc:
         raise LLMError("llm_request_failed", "Could not run the agent: %s" % exc, 502)
     text = (result.stdout or "").strip()

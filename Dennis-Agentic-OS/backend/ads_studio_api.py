@@ -7,13 +7,15 @@ pattern as ``cosmos_api`` and ``integrations.api``).
 
 Surfaces: overview, ads styles, video formats, characters + subject mode,
 product submissions + craft queue, recommendations (with the explicit
-production handoff), and Drive organization status.
+production handoff), format reference videos (reverse-engineering memory),
+and Drive organization status.
 """
 
 from __future__ import annotations
 
-from . import (ads_characters, ads_drive, ads_image_engines, ads_products,
-               ads_recommendations, ads_styles, video_formats)
+from . import (ads_characters, ads_drive, ads_drive_links, ads_image_engines,
+               ads_products, ads_recommendations, ads_references, ads_seo,
+               ads_styles, video_formats)
 
 
 class AdsApiError(Exception):
@@ -60,7 +62,8 @@ def handle(method, path, query, body):
     try:
         return _route(method, parts, query or {}, body)
     except (ads_styles.StyleError, video_formats.FormatError, ads_characters.CharacterError,
-            ads_products.ProductError, ads_recommendations.RecommendationError, AdsApiError) as exc:
+            ads_products.ProductError, ads_recommendations.RecommendationError,
+            ads_references.ReferenceError, AdsApiError) as exc:
         payload, status = _fail(exc)
         return status, payload
     except Exception as exc:  # noqa: BLE001 — dispatcher must always answer
@@ -75,6 +78,10 @@ def _route(method, parts, query, body):
     # -- overview -----------------------------------------------------------
     if head == "overview" and method == "GET":
         return _overview()
+
+    # -- format reference videos (reverse-engineering memory) ----------------
+    if head == "references":
+        return _route_references(method, parts[1:], query, body)
 
     # -- styles ---------------------------------------------------------------
     if head == "styles":
@@ -122,6 +129,12 @@ def _route(method, parts, query, body):
     if head == "drive":
         if method == "GET" and not parts[1:]:
             return 200, ads_drive.status()
+        if method == "GET" and parts[1:2] == ["affiliate-links"]:
+            return 200, ads_drive_links.list_links(
+                force=_query_first(query, "refresh") in ("1", "true"))
+        if method == "POST" and parts[1:2] == ["affiliate-folder"]:
+            folder_id = ads_drive_links.set_folder_ref(_body(body, "url"))
+            return 200, {"folder_id": folder_id, "saved": True}
         if method == "POST" and parts[1:2] == ["sync"]:
             return 200, ads_drive.sync_pending()
         raise AdsApiError("Unknown Drive route.", "not_found", 404)
@@ -396,6 +409,31 @@ def _patch_product(product_id, patch):
 # ---------------------------------------------------------------------------
 # Recommendations
 # ---------------------------------------------------------------------------
+def _route_references(method, parts, query, body):
+    if not parts:
+        if method == "GET":
+            refs = ads_references.list_references()
+            return 200, {"references": refs, "count": len(refs)}
+        if method == "POST":
+            return 201, ads_references.create_reference(body if isinstance(body, dict) else {})
+        raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
+    ref_id = parts[0]
+    if len(parts) == 1:
+        if method == "GET":
+            return 200, ads_references.get_reference(ref_id)
+        if method == "DELETE":
+            return 200, {"deleted": ref_id, "ok": ads_references.delete_reference(ref_id)}
+        raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
+    if parts[1] == "feedback" and method == "POST":
+        return 200, ads_references.record_feedback(
+            ref_id,
+            _body(body, "verdict"),
+            _body(body, "note"),
+            _body(body, "recommendation_id"),
+        )
+    raise AdsApiError("Unknown reference route.", "not_found", 404)
+
+
 def _route_recommendations(method, parts, query, body):
     if not parts:
         if method == "GET":
@@ -419,11 +457,21 @@ def _route_recommendations(method, parts, query, body):
     sub = parts[1]
     if sub == "style" and method == "POST":
         return 200, ads_recommendations.change_style(rec_id, _body(body, "style_id"))
+    if sub == "creative-mode" and method == "POST":
+        return 200, ads_recommendations.set_creative_mode(rec_id, _body(body, "mode"))
     if sub == "subject-mode" and method == "POST":
         return 200, ads_recommendations.change_subject_mode(
             rec_id, _body(body, "mode"), _body(body, "character_id"))
     if sub == "preferred-image" and method == "POST":
         return 200, ads_recommendations.select_preferred_image(rec_id, _body(body, "media_id"))
+    if sub == "seo-title" and method == "POST":
+        # SEO intelligence: recreate a short, informative, search-friendly
+        # title from the product data (AI first, honest offline fallback).
+        return 200, ads_seo.suggest(ads_recommendations.get_recommendation(rec_id))
+    if sub == "title" and method == "POST":
+        return 200, ads_recommendations.set_title(rec_id, _body(body, "title"))
+    if sub == "reference" and method == "POST":
+        return 200, ads_recommendations.set_reference(rec_id, body if isinstance(body, dict) else {})
     if sub == "regenerate-images" and method == "POST":
         return 202, ads_recommendations.regenerate_images(rec_id, _body(body, "variations"))
     if sub == "duplicate" and method == "POST":

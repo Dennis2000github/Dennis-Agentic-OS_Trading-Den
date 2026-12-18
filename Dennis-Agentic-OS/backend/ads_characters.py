@@ -166,7 +166,9 @@ def get_character(character_id, include_archived=True):
 
 
 def add_character(payload):
-    """Create a character. ``references`` are [{media_id, view, label}]."""
+    """Create a character. ``references`` are [{media_id, view, label}] and
+    are attached AFTER the record is persisted (a reference needs an existing
+    character). Per-reference failures never abort the creation."""
     if not isinstance(payload, dict):
         raise CharacterError("A character payload is required.", "invalid_payload")
     name = str(payload.get("name") or "").strip()[:80]
@@ -184,11 +186,6 @@ def add_character(payload):
         "created_iso": now,
         "updated_iso": now,
     }
-    references = payload.get("references")
-    if isinstance(references, list):
-        for ref in references[:12]:
-            add_reference(character["id"], (ref or {}).get("media_id"),
-                          (ref or {}).get("view") or "sheet", (ref or {}).get("label") or "")
     with _lock:
         store = _read_store()
         characters = store.get("characters") or []
@@ -200,6 +197,14 @@ def add_character(payload):
         store["version"] = SCHEMA_VERSION
         store["updated_iso"] = _iso_now()
         _write_store(store)
+    references = payload.get("references")
+    if isinstance(references, list):
+        for ref in references[:12]:
+            try:
+                add_reference(character["id"], (ref or {}).get("media_id"),
+                              (ref or {}).get("view") or "sheet", (ref or {}).get("label") or "")
+            except CharacterError:
+                continue  # a bad reference never fails the character creation
     return _public(get_character(character["id"]))
 
 

@@ -15,6 +15,17 @@ Integrity rules (goal Phase 10):
 * Regenerating crafted images never touches original images.
 * Production jobs accumulate under ``production_jobs`` with their GENESIS
   project id; the recommendation survives production intact.
+* An optional ``reference_selection`` ties the recommendation to one Format
+  Library reference video. Its reverse-engineered recipe (Vault skill) is
+  folded into the production payload; when a character or the reference
+  cannot be used, production falls back to Faceless with the format's
+  original seeded prompt and an explicit note on the render.
+* ``creative_mode`` is the exclusive source of truth for how the video is
+  generated: "format" mirrors a reference video's motion (reverse-
+  engineered recipe) with the new character/outfit; "style" lets the video
+  AI generate freely from the Ads Style skill prompt presets. The two are
+  mutually exclusive — switching modes clears the other selection and
+  production folds in exactly one of the two.
 """
 
 from __future__ import annotations
@@ -137,6 +148,9 @@ def create_from_product(record, context):
         "id": "rec_" + uuid.uuid4().hex[:16],
         "product_id": record["id"],
         "status": "ready",
+        # "link" = owner paste; "autonomous" = the COSMOS discovery loop
+        # (category search → craft → SEO title). The UI tags it on the card.
+        "origin": "autonomous" if record.get("origin") == "autonomous" else "link",
         "title": verified.get("title") or product.get("title") or "Product recommendation",
         "product": {
             "title": verified.get("title"),
@@ -170,6 +184,7 @@ def create_from_product(record, context):
             "frozen_iso": now,
         },
         "subject_mode": subject_mode,
+        "creative_mode": "style",
         "character": {
             "character_id": (character or {}).get("id"),
             "character_name": (character or {}).get("name"),
@@ -278,6 +293,40 @@ def edit_brief(rec_id, patch):
     return _update(rec_id, _mutate)
 
 
+def set_seo_suggestion(rec_id, seo):
+    """Store the SEO intelligence suggestion (title + source) on the record.
+    Suggestion only — the owner applies it explicitly via set_title."""
+    if not isinstance(seo, dict) or not seo.get("suggested_title"):
+        raise RecommendationError("An SEO suggestion with a title is required.", "invalid_seo")
+    payload = {
+        "suggested_title": str(seo["suggested_title"])[:140],
+        "source": str(seo.get("source") or "fallback")[:20],
+        "model": str(seo.get("model") or "")[:120],
+        "note": str(seo.get("note") or "")[:300],
+        "generated_iso": seo.get("generated_iso") or _iso_now(),
+    }
+
+    def _mutate(rec):
+        rec["seo"] = payload
+    return _update(rec_id, _mutate)
+
+
+def set_title(rec_id, title):
+    """Apply a new title (the SEO intelligence flow's Apply, or a manual
+    edit). The previous title stays in history via title_history."""
+    from . import ads_seo
+    clean = ads_seo.clean_title_input(title)
+
+    def _mutate(rec):
+        if rec.get("title") and rec["title"] != clean:
+            history = rec.setdefault("title_history", [])
+            history.append({"title": rec["title"], "changed_iso": _iso_now()})
+            rec["title_history"] = history[-10:]
+        rec["title"] = clean
+        rec["title_edited_iso"] = _iso_now()
+    return _update(rec_id, _mutate)
+
+
 def change_style(rec_id, style_id):
     """Owner-selected style change: freezes a NEW style snapshot (explicit
     update — existing frozen snapshots are never silently rewritten).
@@ -295,6 +344,10 @@ def change_style(rec_id, style_id):
             "selected_by": "owner",
             "frozen_iso": _iso_now(),
         }
+        # Changing the style IS the Style decision — the modes are exclusive,
+        # so the recommendation moves to Style mode and drops the reference.
+        rec["creative_mode"] = "style"
+        rec["reference_selection"] = None
         brief = rec["creative_brief"]
         brief["image_instructions"] = style.get("image_instructions") or brief.get("image_instructions", "")
         brief["video_instructions"] = style.get("video_instructions") or brief.get("video_instructions", "")
@@ -306,6 +359,27 @@ def change_style(rec_id, style_id):
         brief["audio_direction"] = style.get("audio_direction") or brief.get("audio_direction", "")
         if style.get("platforms"):
             brief["platforms"] = list(style["platforms"])
+    return _update(rec_id, _mutate)
+
+
+def set_creative_mode(rec_id, mode):
+    """Toggle how this video is generated — the two modes are exclusive:
+
+    * "format": motion control — production mirrors a reference video's
+      captured structure (reverse-engineered Vault recipe) with the new
+      character and outfit. The style stays as imagery context only.
+    * "style": prompt presets — the video AI generates freely from the
+      frozen Ads Style skill preset. Any stored reference selection is
+      cleared so exactly one source of truth remains.
+    """
+    if mode not in ("format", "style"):
+        raise RecommendationError("Creative mode must be 'format' or 'style'.", "invalid_creative_mode")
+
+    def _mutate(rec):
+        rec["creative_mode"] = mode
+        if mode == "style" and rec.get("reference_selection"):
+            rec["reference_selection"] = None
+        rec["updated_iso"] = _iso_now()
     return _update(rec_id, _mutate)
 
 
@@ -464,7 +538,153 @@ def remove(rec_id):
         store["recommendations"] = [r for r in store["recommendations"] if r.get("id") != rec["id"]]
         store["updated_iso"] = _iso_now()
         _write_store(store)
+    # The product stays in the pipeline — but it must stay VISIBLE and
+    # re-craftable: reset it to pending and clear the dangling pointer so the
+    # owner sees its card again (with a Craft button) instead of hitting a
+    # "duplicate skipped" dead end when re-pasting the same link.
+    product_id = rec.get("product_id")
+    if product_id:
+        try:
+            from . import ads_products
+            ads_products.reset_to_pending(product_id)
+        except Exception:
+            pass  # a missing product store must never block the deletion
     return True
+
+
+# ---------------------------------------------------------------------------
+# Format Library reference videos (reverse-engineering memory)
+# ---------------------------------------------------------------------------
+def set_reference(rec_id, payload):
+    """Attach one Format Library reference video to a recommendation.
+
+    The raw selection is stored; the effective subject mode + fallback notes
+    are recomputed at production time (the reference may still be preparing,
+    the character may change). Immediate feedback mirrors the production-time
+    computation so the UI can show what will happen.
+    """
+    from . import ads_references
+    from . import video_formats
+    payload = payload if isinstance(payload, dict) else {}
+    reference_id = str(payload.get("reference_id") or "").strip()
+    if not reference_id:
+        raise RecommendationError("A reference video is required.", "reference_required", 400)
+    ref = ads_references.get_reference(reference_id)  # 404 when unknown
+    rec = get_recommendation(rec_id)
+    fmt = video_formats.get_format(ref.get("format_id") or "") or {}
+    modes = fmt.get("subject_modes") or ["faceless"]
+    rec_mode = rec.get("subject_mode") or "faceless"
+    effective_mode = rec_mode
+    notes = []
+    if rec_mode == "character":
+        if "character" not in modes:
+            effective_mode = "faceless"
+            notes.append("Format '%s' does not support Character mode — fell back to "
+                         "Faceless with the format's original seeded prompt." % (fmt.get("name") or fmt.get("id")))
+        elif not (rec.get("character") or {}).get("reference_media_ids"):
+            effective_mode = "faceless"
+            notes.append("No character sheet available for this recommendation — fell back "
+                         "to Faceless with the format's original seeded prompt.")
+    if ref.get("status") != "ready":
+        notes.append("Reference video is %s — production will use the format's original "
+                     "seeded prompt." % (ref.get("status") or "unknown"))
+    selection = {
+        "reference_id": ref.get("id"),
+        "format_id": ref.get("format_id"),
+        "reference_name": ref.get("name"),
+        "reference_status": ref.get("status"),
+        "selected_iso": _iso_now(),
+        "effective_subject_mode": effective_mode,
+        "fallback_notes": notes,
+    }
+
+    def _mutate(record):
+        record["reference_selection"] = selection
+        # Selecting a reference video IS the Format decision — the modes are
+        # exclusive, so the recommendation moves to Format mode.
+        record["creative_mode"] = "format"
+        record["updated_iso"] = _iso_now()
+    updated = _update(rec_id, _mutate)
+    return {"reference_selection": updated.get("reference_selection")}
+
+
+def _reference_context(rec):
+    """Resolve the selected reference into production context.
+
+    Returns ``(direction_addition, review_reference)``. Applies the fallback
+    contract: character/reference limitations degrade to Faceless with the
+    format's original seeded prompt, with an explicit note.
+    """
+    from . import ads_references
+    from . import video_formats
+    selection = rec.get("reference_selection") or {}
+    reference_id = selection.get("reference_id")
+    if not reference_id:
+        return "", None
+    fmt = video_formats.get_format(selection.get("format_id") or "") or {}
+    try:
+        ref = ads_references.get_reference(reference_id)
+    except Exception:
+        ref = None
+    notes = list(selection.get("fallback_notes") or [])
+    rec_mode = rec.get("subject_mode") or "faceless"
+    effective_mode = rec_mode
+    if rec_mode == "character":
+        if "character" not in (fmt.get("subject_modes") or ["faceless"]):
+            effective_mode = "faceless"
+            notes.append("Format '%s' does not support Character mode — fell back to "
+                         "Faceless with the format's original seeded prompt."
+                         % (fmt.get("name") or fmt.get("id")))
+        elif not (rec.get("character") or {}).get("reference_media_ids"):
+            effective_mode = "faceless"
+            notes.append("No character sheet available for this recommendation — fell back "
+                         "to Faceless with the format's original seeded prompt.")
+    review = {
+        "reference_id": reference_id,
+        "format_id": selection.get("format_id"),
+        "reference_name": (ref or {}).get("name") or selection.get("reference_name"),
+        "skill_slug": (ref or {}).get("skill_slug"),
+        "skill_version": (ref or {}).get("skill_version", 1),
+        "status": (ref or {}).get("status") or selection.get("reference_status"),
+        "duration": (ref or {}).get("duration"),
+        "scene_count": (ref or {}).get("scene_count"),
+        "effective_subject_mode": effective_mode,
+    }
+    direction_parts = []
+    if ref and ref.get("status") == "ready":
+        review["usable"] = True
+        direction_parts.append(
+            "Reference video recipe (v%s): mirror the captured structure of '%s' — "
+            "%s" % (ref.get("skill_version", 1), ref.get("name") or ref.get("id"), _beats_sentence(ref)))
+    else:
+        review["usable"] = False
+        review["seeded_prompt"] = True
+        notes.append("Reference video could not be used (%s) — using the format's "
+                     "original seeded prompt." % ((ref or {}).get("status") or "unavailable"))
+    for note in notes:
+        direction_parts.append("Note: %s" % note)
+    review["fallback_notes"] = notes
+    return " ".join(direction_parts).strip(), review
+
+
+def _creative_mode(rec):
+    """Effective creative mode. Records created before the toggle default to
+    Format when a reference video is attached, Style otherwise."""
+    mode = rec.get("creative_mode")
+    if mode in ("format", "style"):
+        return mode
+    return "format" if rec.get("reference_selection") else "style"
+
+
+def _beats_sentence(ref):
+    analysis = ref.get("analysis") or {}
+    scenes = analysis.get("scenes") or []
+    duration = ref.get("duration")
+    if not scenes:
+        return "%ss runtime; scene beats not captured — follow the format's seeded prompt." % (
+            ("%0.1f" % float(duration)) if duration else "unknown")
+    beats = " → ".join("%.1fs" % float(s.get("start") or 0) for s in scenes[:12])
+    return "%d scene beat(s) over %ss: %s." % (len(scenes), duration or "?", beats)
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +697,20 @@ def build_production_payload(rec_id):
     runs until ``start_production`` is called after explicit confirmation.
     """
     rec = get_recommendation(rec_id)
+    # Creative mode decides the single source of truth for the video:
+    # "format" mirrors the reference recipe, "style" generates freely from
+    # the Ads Style preset — a stored reference is ignored outside Format.
+    reference_direction, review_reference = ("", None)
+    if _creative_mode(rec) == "format":
+        reference_direction, review_reference = _reference_context(rec)
+    # Fallback contract: a reference/format limitation that blocks the
+    # character degrades this production to Faceless (payload only — the
+    # stored recommendation is never silently mutated).
+    if review_reference and review_reference.get("effective_subject_mode") == "faceless" \
+            and (rec.get("subject_mode") or "faceless") != "faceless":
+        rec = dict(rec)
+        rec["subject_mode"] = "faceless"
+        rec["character"] = {}
     brief = rec.get("creative_brief") or {}
     product = rec.get("product") or {}
     style = rec.get("style") or {}
@@ -496,6 +730,8 @@ def build_production_payload(rec_id):
         ),
         "CTA: %s" % brief.get("cta", ""),
     ]).strip()
+    if reference_direction:
+        creative_direction = (creative_direction + " " + reference_direction).strip()[:3900]
     scenes = []
     if brief.get("hook"):
         scenes.append({"title": "Hook", "description": brief["hook"], "kind": "image"})
@@ -530,7 +766,9 @@ def build_production_payload(rec_id):
         "review_context": {
             "style": style,
             "subject_mode": rec.get("subject_mode"),
+            "creative_mode": _creative_mode(rec),
             "character": character,
+            "reference": review_reference,
             "preferred_image_id": preferred,
             "crafted_media_ids": crafted_media,
             "original_media_ids": product_media,
@@ -568,6 +806,16 @@ def start_production(rec_id, confirmed=False, overrides=None):
     if isinstance(overrides.get("product_media_ids"), list) and overrides["product_media_ids"]:
         payload["product_media_ids"] = [str(m)[:40] for m in overrides["product_media_ids"][:12]]
     project = genesis.create_project(payload)
+    # The reference video is now "added and used": the reverse-engineering
+    # skill is stored/refreshed in the Vault so the next production reuses it
+    # without analyzing the video again.
+    review_reference = (payload.get("review_context") or {}).get("reference") or {}
+    if review_reference.get("reference_id") and review_reference.get("usable"):
+        try:
+            from . import ads_references
+            ads_references.mark_used(review_reference["reference_id"], rec_id)
+        except Exception:
+            pass  # usage bookkeeping is best-effort; production stands
     job_entry = {
         "project_id": project["id"],
         "started_iso": _iso_now(),

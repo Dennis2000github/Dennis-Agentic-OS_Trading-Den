@@ -1539,15 +1539,115 @@
 #cosmos-view .cosmos-pill-queued { color: #fcd9a8; background: rgba(82, 45, 9, 0.24); border-color: rgba(245, 158, 11, 0.2); }
 
 #cosmos-view .cosmos-craft-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+/* Minimal YouTube-style cards: 3 per row (2 / 1 as the panel narrows). */
+#cosmos-view .cosmos-craft-grid.is-products { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 1024px) { #cosmos-view .cosmos-craft-grid.is-products { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { #cosmos-view .cosmos-craft-grid.is-products { grid-template-columns: 1fr; } }
+/* Shared card anatomy (crafted products, agent candidates, YouTube topics):
+   the image IS the card top — full-bleed, no inner frame — title directly
+   below, then link and actions inside the padded body. */
+#cosmos-view .cosmos-vidcard { gap: 0; padding: 0; overflow: hidden; }
+/* Compact body (owner: "compact the text so the image frame becomes
+   larger"): tighter padding/gap, one-line title — the media ratio below
+   grows to 4/3 so the image dominates the card. */
+#cosmos-view .cosmos-vidcard-body { display: flex; flex-direction: column; gap: 5px; padding: 7px 8px; }
+#cosmos-view .cosmos-vidcard-media {
+  position: relative; width: 100%; aspect-ratio: 4 / 3;
+  overflow: hidden; background: #070c17; flex: none;
+}
+#cosmos-view .cosmos-vidcard-media img {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2;
+}
+#cosmos-view .cosmos-vidcard-fallback {
+  position: absolute; inset: 0; z-index: 1; display: flex; align-items: center; justify-content: center;
+  font: 700 22px/1 "JetBrains Mono", monospace; color: #7dd3fc;
+  background:
+    radial-gradient(90px 60px at 30% 20%, rgba(56, 189, 248, .16), transparent 70%),
+    linear-gradient(160deg, #0b1428, #070d1a);
+}
+#cosmos-view .cosmos-vidcard-title {
+  font-size: 11px; font-weight: 700; line-height: 1.35; color: var(--cosmos-fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 0;
+}
+#cosmos-view .cosmos-vidcard-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 9.5px; color: var(--cosmos-muted); }
+#cosmos-view .cosmos-craft-cardlink {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: var(--cosmos-info);
+  text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
+}
+#cosmos-view .cosmos-craft-cardlink:hover { text-decoration: underline; }
+#cosmos-view .cosmos-info-formats { margin-top: 10px; }
+
+/* Format | Style toggle (Details modal) — the exclusive creative modes. */
+#cosmos-view .cosmos-craft-modetoggle {
+  display: flex; gap: 4px; padding: 3px; border-radius: 11px;
+  border: 1px solid var(--cosmos-border); background: rgba(7, 11, 22, .8);
+}
+#cosmos-view .cosmos-craft-modebtn {
+  flex: 1 1 0; appearance: none; border: 0; border-radius: 8px; cursor: pointer;
+  padding: 7px 10px; font-size: 11px; font-weight: 700; text-align: center;
+  color: var(--cosmos-muted); background: transparent; transition: background .15s ease, color .15s ease;
+}
+#cosmos-view .cosmos-craft-modebtn:hover { color: var(--cosmos-fg); background: rgba(30, 41, 59, .5); }
+#cosmos-view .cosmos-craft-modebtn.is-active {
+  color: #eaf6ff; background: linear-gradient(135deg, rgba(56, 189, 248, .28), rgba(56, 189, 248, .14));
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, .45);
+}
+#cosmos-view .cosmos-craft-modepane {
+  border: 1px solid var(--cosmos-border); border-radius: 10px;
+  background: rgba(13, 20, 36, .6); padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 7px; align-items: flex-start;
+}
+#cosmos-view .cosmos-craft-modepane .cosmos-btn { margin-top: 2px; }
+
+/* Visual Character Library picker (Change Subject Mode). */
+#cosmos-view .cosmos-chargrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+#cosmos-view .cosmos-charcard {
+  display: flex; flex-direction: column; gap: 5px; padding: 7px; cursor: pointer;
+  border: 1px solid var(--cosmos-border); border-radius: 10px; background: var(--cosmos-panel-2, #0d1424);
+  text-align: left; color: var(--cosmos-fg); font: inherit;
+}
+#cosmos-view .cosmos-charcard:hover { border-color: #2f4266; }
+#cosmos-view .cosmos-charcard.is-picked { border-color: var(--cosmos-ads); box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.5); }
+#cosmos-view .cosmos-charcard-img {
+  position: relative; width: 100%; aspect-ratio: 1 / 1; border-radius: 8px; overflow: hidden;
+  background: #070c17; display: flex; align-items: center; justify-content: center;
+}
+#cosmos-view .cosmos-charcard-img img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+#cosmos-view .cosmos-charcard-fallback { font: 700 18px/1 "JetBrains Mono", monospace; color: #7dd3fc; }
+#cosmos-view .cosmos-charcard-name { font-size: 10.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Upload tile inside the Character Library picker (Change Subject Mode) */
+#cosmos-view .cosmos-charcard.is-upload {
+  align-items: center; justify-content: center; text-align: center;
+  border-style: dashed; color: var(--cosmos-muted); background: rgba(13, 20, 36, .4);
+  min-height: 0;
+}
+#cosmos-view .cosmos-charcard.is-upload:hover { color: var(--cosmos-fg); border-color: rgba(56, 189, 248, .5); }
+#cosmos-view .cosmos-charcard.is-upload .cosmos-charcard-img { background: rgba(7, 12, 23, .6); }
 #cosmos-view .cosmos-craft-cardimg {
   width: 100%; aspect-ratio: 4 / 5; object-fit: cover; border-radius: 10px; background: var(--cosmos-panel-2);
 }
 #cosmos-view .cosmos-craft-cardmedia { position: relative; }
-#cosmos-view .cosmos-craft-badges { position: absolute; top: 6px; left: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
 #cosmos-view .cosmos-craft-cardname { font-size: 12.5px; color: var(--cosmos-fg); margin-top: 4px; }
 #cosmos-view .cosmos-craft-summary { margin: 0; font-size: 10.5px; color: var(--cosmos-muted); line-height: 1.45; }
 #cosmos-view .cosmos-craft-recmeta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 10.5px; color: var(--cosmos-muted); }
-#cosmos-view .cosmos-craft-cardactions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; }
+/* Compact one-row action set: Details · Produce · delete icon. */
+#cosmos-view .cosmos-craft-cardactions { display: flex; flex-wrap: nowrap; gap: 4px; margin-top: auto; }
+#cosmos-view .cosmos-craft-cardactions .cosmos-btn { flex: 1 1 auto; min-width: 0; white-space: nowrap; text-align: center; padding: 5px 8px; }
+#cosmos-view .cosmos-craft-cardactions .cosmos-btn.is-icon { flex: 0 0 auto; }
+
+/* "Autonomous" origin tag — the craft loop's recommendations carry it */
+#cosmos-view .cosmos-craft-tag-autonomous {
+  position: absolute; right: 8px; top: 8px; z-index: 3;
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 8px; border-radius: 999px;
+  background: rgba(3, 8, 18, .78); border: 1px solid rgba(167, 139, 250, .5);
+  color: #c4b5fd; font: 700 9px/1.3 "JetBrains Mono", monospace;
+  letter-spacing: .08em; text-transform: uppercase;
+  pointer-events: none;
+}
+#cosmos-view .cosmos-btn.is-compact { padding: 5px 9px; font-size: 10.5px; border-radius: 8px; }
+#cosmos-view .cosmos-btn.is-icon { padding: 5px 7px; border-radius: 8px; }
+#cosmos-view .cosmos-btn.is-icon svg { width: 13px; height: 13px; }
 #cosmos-view .cosmos-craft-card { min-height: 0; }
 #cosmos-view .cosmos-craft-stylecard, #cosmos-view .cosmos-craft-charcard { height: 100%; }
 
@@ -1594,3 +1694,172 @@
 #cosmos-view .cosmos-craft-subhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 #cosmos-view .cosmos-craft-subhead h4 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--cosmos-muted); }
 #cosmos-view .cosmos-craft-modalgrid { max-height: 52vh; overflow-y: auto; padding-right: 4px; }
+
+/* Affiliate-link input with Add & Craft INSIDE it (right side). */
+#cosmos-view .cosmos-craft-inputwrap { position: relative; }
+#cosmos-view .cosmos-craft-inputwrap .cosmos-craft-input { padding-right: 118px; min-height: 64px; }
+#cosmos-view .cosmos-craft-inputbtn { position: absolute; right: 6px; bottom: 6px; }
+/* Pasted links: each link waits here with its own Craft button — adding
+   never fetches anything (owner request). */
+#cosmos-view .cosmos-craft-linklist { display: flex; flex-direction: column; gap: 6px; }
+#cosmos-view .cosmos-craft-linklist-head {
+  font: 600 10px/1.4 "JetBrains Mono", monospace; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--cosmos-muted);
+}
+#cosmos-view .cosmos-craft-linkrow {
+  display: flex; align-items: center; gap: 8px; padding: 7px 9px;
+  border: 1px solid var(--cosmos-border); border-radius: 9px; background: rgba(13, 20, 36, .55);
+}
+#cosmos-view .cosmos-craft-linklabel {
+  flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--cosmos-fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#cosmos-view .cosmos-craft-linkrow .cosmos-btn { flex: 0 0 auto; }
+
+#cosmos-view .cosmos-craft-catrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#cosmos-view .cosmos-craft-catlabel { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--cosmos-muted); margin: 0; }
+#cosmos-view .cosmos-craft-catlabel .cosmos-craft-input { width: auto; min-width: 180px; }
+#cosmos-view .cosmos-hidden-note { font-style: normal; color: var(--cosmos-muted); }
+
+/* ---- Product Craft modal chrome (the craft module owns its own modal) ---- */
+#cosmos-craft-modal.cosmos-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 22px;
+  background: rgba(2, 5, 12, .74);
+  backdrop-filter: blur(4px);
+}
+#cosmos-craft-modal.hidden { display: none !important; }
+#cosmos-craft-modal .cosmos-modal-card {
+  width: min(760px, 100%);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #243351;
+  border-radius: 16px;
+  background: linear-gradient(180deg, #0b1220, #070c16);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, .55);
+  overflow: hidden;
+}
+#cosmos-craft-modal .cosmos-modal-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid #1c2740;
+}
+#cosmos-craft-modal .cosmos-modal-head h3 { margin: 0; font-size: 13px; font-weight: 700; }
+#cosmos-craft-modal .cosmos-modal-close {
+  appearance: none; border: 0; background: transparent; color: #94a3b8;
+  font-size: 20px; line-height: 1; cursor: pointer; padding: 2px 6px;
+}
+#cosmos-craft-modal .cosmos-modal-close:hover { color: #e2e8f0; }
+#cosmos-craft-modal .cosmos-modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+#cosmos-craft-modal .cosmos-modal-actions {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
+  padding: 12px 16px;
+  border-top: 1px solid #1c2740;
+}
+
+/* ---- Format Library popover (full size) ---- */
+.cosmos-craft-formatpop {
+  position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column;
+  background: var(--cosmos-bg, #060b16);
+}
+.cosmos-craft-formatpop.hidden { display: none; }
+.cosmos-craft-formatpop-head {
+  display: flex; align-items: center; gap: 14px; padding: 14px 18px;
+  border-bottom: 1px solid var(--cosmos-border); background: var(--cosmos-panel);
+  flex: none;
+}
+.cosmos-craft-formatpop-head h3 { margin: 0; font-size: 15px; color: var(--cosmos-fg); }
+.cosmos-craft-formatpop-sub { margin: 2px 0 0; font-size: 11px; color: var(--cosmos-muted); max-width: 720px; }
+.cosmos-craft-formatpop-head .cosmos-craft-input { width: 280px; margin-left: auto; }
+.cosmos-craft-formatpop-body { flex: 1; overflow-y: auto; padding: 16px 18px 40px; display: flex; flex-direction: column; gap: 12px; }
+.cosmos-craft-formatrow {
+  display: flex; flex-direction: column; gap: 10px;
+  border: 1px solid var(--cosmos-border); background: var(--cosmos-panel); border-radius: 12px; padding: 14px;
+}
+.cosmos-craft-formatname { font-size: 13px; color: var(--cosmos-fg); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cosmos-craft-formatinfo { display: flex; flex-direction: column; gap: 8px; }
+.cosmos-craft-refadd { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.cosmos-craft-refadd .cosmos-craft-refurl { width: 230px; }
+.cosmos-craft-formatrefs { display: flex; flex-wrap: wrap; gap: 10px; align-content: flex-start; border-top: 1px dashed var(--cosmos-border); padding-top: 10px; }
+.cosmos-craft-refcard {
+  width: 152px; border: 1px solid var(--cosmos-border); background: var(--cosmos-panel-2, #0d1424);
+  border-radius: 10px; padding: 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.cosmos-craft-refcard.is-selected { border-color: var(--cosmos-ads); box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.5); }
+.cosmos-craft-refvideo { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; border-radius: 8px; background: rgba(8, 12, 24, 0.6); }
+.cosmos-craft-refname { font-size: 11px; color: var(--cosmos-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cosmos-craft-refmeta { display: flex; flex-wrap: wrap; gap: 5px; font-size: 9.5px; color: var(--cosmos-muted); }
+.cosmos-craft-refactions { display: flex; flex-direction: column; gap: 5px; margin-top: auto; }
+@media (max-width: 900px) {
+  .cosmos-craft-formatpop-head { flex-wrap: wrap; }
+  .cosmos-craft-formatpop-head .cosmos-craft-input { width: 100%; margin-left: 0; }
+}
+
+/* ---- Product Craft: Drive dropdown inside the affiliate-link input ---- */
+#cosmos-view .cosmos-craft-drivebtn {
+  position: absolute; right: 6px; top: 6px;
+  padding: 4px 5px; border-radius: 8px; color: var(--cosmos-muted);
+}
+#cosmos-view .cosmos-craft-drivebtn:hover { color: var(--cosmos-fg); border-color: #2f4266; }
+#cosmos-view .cosmos-craft-drivepop {
+  position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 45;
+  border: 1px solid #243351; border-radius: 12px; background: #0b1120;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .55);
+  overflow: hidden;
+}
+#cosmos-view .cosmos-craft-drivepop.hidden { display: none !important; }
+#cosmos-view .cosmos-craft-drivepop-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px; border-bottom: 1px solid var(--cosmos-border);
+  font: 600 10px/1.4 "JetBrains Mono", monospace; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--cosmos-info); background: rgba(13, 20, 36, .8);
+}
+#cosmos-view .cosmos-craft-drivepop-head span { display: inline-flex; align-items: center; gap: 6px; }
+#cosmos-view .cosmos-craft-drivepop-list { max-height: 240px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+#cosmos-view .cosmos-craft-drivepop-list .cosmos-craft-hint { padding: 4px 6px; }
+#cosmos-view .cosmos-craft-drivepop-list .cosmos-craft-hint.is-error { color: var(--cosmos-danger); }
+#cosmos-view .cosmos-craft-driveconnect {
+  display: inline-flex; align-items: center; gap: 6px; margin: 4px 6px 2px;
+  padding: 6px 10px; border-radius: 8px; font-size: 10.5px; font-weight: 700;
+  color: #7dd3fc; background: rgba(56, 189, 248, .1); border: 1px solid rgba(56, 189, 248, .4);
+  text-decoration: none;
+}
+#cosmos-view .cosmos-craft-driveconnect:hover { background: rgba(56, 189, 248, .18); }
+#cosmos-view .cosmos-craft-driverow {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left;
+  border: 1px solid transparent; border-radius: 8px; background: transparent;
+  padding: 6px 8px; cursor: pointer; color: var(--cosmos-fg);
+}
+#cosmos-view .cosmos-craft-driverow:hover { background: rgba(56, 189, 248, .08); border-color: rgba(56, 189, 248, .35); }
+#cosmos-view .cosmos-craft-driverow-label { font-size: 11px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#cosmos-view .cosmos-craft-driverow-url { font: 400 9.5px/1.3 "JetBrains Mono", monospace; color: var(--cosmos-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* "Crafting images…" pill while the optional AI enhancement runs */
+#cosmos-view .cosmos-craft-craftpill {
+  position: absolute; left: 8px; bottom: 8px; z-index: 3;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 8px; border-radius: 999px;
+  background: rgba(3, 8, 18, .78); border: 1px solid rgba(56, 189, 248, .4);
+  color: #7dd3fc; font: 600 9.5px/1.3 "JetBrains Mono", monospace;
+  pointer-events: none;
+}
+
+/* Failed pasted links stay until re-crafted — with a delete for the stubborn ones */
+#cosmos-view .cosmos-craft-linkrow.is-stuck { border-color: rgba(248, 113, 113, .35); }
+
+/* Production review: Title input + SEO suggest inline */
+#cosmos-view .cosmos-craft-titlebar { display: flex; gap: 6px; align-items: center; }
+#cosmos-view .cosmos-craft-titlebar .cosmos-craft-input { flex: 1 1 auto; }
+#cosmos-view .cosmos-craft-titlebar .cosmos-btn { flex: 0 0 auto; }

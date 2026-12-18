@@ -18,6 +18,8 @@ from backend import ads_backlog  # noqa: E402
 from backend import cosmos_common as common  # noqa: E402
 from backend import cosmos_config  # noqa: E402
 from backend import cosmos_engine as engine  # noqa: E402
+from backend import cosmos_registry  # noqa: E402
+from backend import cosmos_shopee_pool  # noqa: E402
 from backend import cosmos_store as store  # noqa: E402
 
 
@@ -130,6 +132,15 @@ class EngineTests(unittest.TestCase):
                 return_value={"agent_id": "test-agent", "model": "test-model"},
             ),
             mock.patch.object(engine.cosmos_config, "effective", side_effect=self._effective),
+            # The Shopee pool must never run inside engine tests: no Chrome,
+            # no network (this module's contract). Individual tests override
+            # it when they assert on the pool's prompt section.
+            mock.patch.object(cosmos_shopee_pool, "pool_for_run",
+                              return_value=([], ["Patched out for engine unit tests."])),
+            # shared_integrations probes the LIVE Composio API (7 HTTP calls
+            # ≈5s per run) — equally forbidden in unit tests.
+            mock.patch.object(cosmos_registry, "shared_integrations",
+                              return_value={"available": False}),
         ]
         for patch in self.patches:
             patch.start()

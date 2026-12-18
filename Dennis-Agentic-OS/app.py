@@ -6,8 +6,8 @@ model registry, agent discovery, live in-OS installation, and framework routing.
 """
 
 import http.server
-
 import http.client
+import errno
 import html
 import gzip
 import io
@@ -6093,7 +6093,16 @@ def run(port=PORT):
     # Global rule: every listener binds to localhost only. Previously this
     # bound "" (all interfaces) unless DENNIS_DESKTOP=1; patched 2026-11-20.
     bind_host = "127.0.0.1"
-    with DennisHTTPServer((bind_host, port), DennisOSHandler) as httpd:
+    try:
+        httpd = DennisHTTPServer((bind_host, port), DennisOSHandler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            raise SystemExit(
+                f"Port {port} is already in use — the Den is very likely already running "
+                f"(http://localhost:{port}/). Stop that instance first, or start this one "
+                f"on another port: python3 app.py {port + 1}")
+        raise
+    with httpd:
         print(f"==========================================================")
         print(f"  DENNIS Agentic OS Server with In-OS Installer running at:")
         print(f"  http://localhost:{port}/")

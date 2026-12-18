@@ -196,14 +196,22 @@ def full_res_image(url):
     return cleaned
 
 
-def dedupe_images(urls):
+#: Video files (and stream manifests) are never product images.
+_VIDEO_URL_RE = re.compile(r"\.(mp4|m3u8|mpd|webm|mov|ts)(\?|$)", re.IGNORECASE)
+
+
+def dedupe_images(urls, exclude=None):
+    """Dedupe candidate images and DROP anything video-derived: video files,
+    stream manifests and the posters/thumbnails of listing videos. Craft uses
+    real product photos only."""
+    blocked = {str(u or "").strip().lower() for u in (exclude or []) if u}
     seen, out = set(), []
     for url in urls or []:
         full = full_res_image(url)
         if not full or not re.match(r"^https?://", full, re.IGNORECASE):
             continue
         key = full.lower()
-        if key in seen:
+        if key in seen or key in blocked or _VIDEO_URL_RE.search(full):
             continue
         seen.add(key)
         out.append(full)
@@ -307,7 +315,7 @@ def clean_title(title, platform):
 
 
 def normalize_product(source_url, final_url, title, description, images, price_text,
-                      meta_url, resolved_via, platform=None):
+                      meta_url, resolved_via, platform=None, video_posters=None):
     """Shape the resolver output. Pure: no network, no store access."""
     platform = platform or detect_platform(final_url or source_url)
     if not platform:
@@ -326,7 +334,7 @@ def normalize_product(source_url, final_url, title, description, images, price_t
         "canonical_url": canonical,
         "title": title or "Untitled product",
         "description": (description or "").strip()[:4000],
-        "images": dedupe_images(images),
+        "images": dedupe_images(images, exclude=video_posters),
         "price": price,
         "item_id": item_id,
         "shop_id": shop_id,
@@ -379,6 +387,11 @@ def _static_fetch(url):
 
 
 def _playwright_module():
+    # This Mac runs macOS 13; recent Playwright builds only ship mac14+
+    # browser maps, so pin the host-platform override before the driver
+    # starts (setdefault — an explicit owner setting always wins). Chromium
+    # for mac14 runs fine on 13.7 (verified: launch + real page load).
+    os.environ.setdefault("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE", "mac14")
     try:
         from playwright.sync_api import sync_playwright
         return sync_playwright
@@ -420,9 +433,16 @@ _BROWSER_EXTRACT_JS = r"""
   const description = meta('og:description') || meta('description') || '';
   const ogImage = meta('og:image') || meta('twitter:image') || '';
   const hostImages = [];
+  const videoPosters = [];
+  document.querySelectorAll('video[poster]').forEach((video) => {
+    const poster = video.getAttribute('poster') || '';
+    if (poster) videoPosters.push(poster);
+  });
   document.querySelectorAll('img').forEach((img) => {
     const src = img.currentSrc || img.src || '';
     if (!src) return;
+    // Listing videos: never take frames/posters from a video player block.
+    if (img.closest('video, [class*="video" i], [data-testid*="video" i], [class*="player" i]')) return;
     if (/susercontent\.com\/file\/|lazcdn\.com|akamaized\.net|byteimg\.com|tiktokcdn/.test(src)) {
       hostImages.push(src);
     }
@@ -444,6 +464,7 @@ _BROWSER_EXTRACT_JS = r"""
     og_image: ogImage,
     og_url: meta('og:url'),
     images: [ogImage].concat(hostImages).filter(Boolean),
+    video_posters: videoPosters,
     price_text: priceText.trim(),
     url: location.href
   };
@@ -548,10 +569,12 @@ def resolve(url, use_browser=True):
         title = data.get("title") or title
         description = data.get("description") or description
         images = list(data.get("images") or []) + list(images)
+        video_posters = list(data.get("video_posters") or [])
         price_text = data.get("price_text") or ""
         meta_url = data.get("og_url") or ""
         resolved_via = "browser"
     else:
+        video_posters = []
         meta_url = parser.meta.get("og:url") or ""
         resolved_via = "static"
 
@@ -565,6 +588,7 @@ def resolve(url, use_browser=True):
         meta_url=meta_url,
         resolved_via=resolved_via,
         platform=platform,
+        video_posters=video_posters,
     )
     if not product["images"]:
         raise AffiliateError(

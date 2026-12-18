@@ -38,7 +38,12 @@
     llmModelsLoading: {},
     llmExpanded: {},
     llmOpenMenu: null,
-    llmBusy: false
+    llmBusy: false,
+    // Product-category filter for the agent-recommended candidate cards.
+    candidateCategory: "",
+    // Shopee's real category list for the Autonomous dropdown (lazy-loaded).
+    shopeeCategories: null,
+    shopeeCategoriesLoading: false
   };
 
   // Preset feedback templates: selecting one records why the card missed and
@@ -350,47 +355,181 @@
     return payload.product_url || payload.url || null;
   }
 
+  // Product-category filter (the dropdown in the Product Craft panel):
+  // toggles the agent-recommended candidate cards in place, no re-render.
+  function applyCategoryFilter() {
+    var wanted = S.candidateCategory || "";
+    var cards = document.querySelectorAll("#cosmos-view .cosmos-candcard");
+    var visible = 0;
+    Array.prototype.forEach.call(cards, function (card) {
+      var show = !wanted || card.getAttribute("data-category") === wanted;
+      card.classList.toggle("hidden", !show);
+      if (show) visible += 1;
+    });
+    var count = document.querySelector('[data-division="ads"] .cosmos-results .cosmos-count');
+    if (count) count.textContent = String(visible);
+  }
+
+  // Shopee's real category list feeds the Autonomous dropdown (the
+  // "Shopee product category tool"): fetched once from
+  // /api/cosmos/ads/shopee-categories, cached in S, merged with the
+  // categories already seen on the live board.
+  function loadShopeeCategories(force) {
+    if (S.shopeeCategoriesLoading) return;
+    if (!force && S.shopeeCategories) { renderCategoryOptions(); return; }
+    S.shopeeCategoriesLoading = true;
+    api("/api/cosmos/ads/shopee-categories" + (force ? "?refresh=1" : "")).then(function (data) {
+      S.shopeeCategories = data || { categories: [], source: "unavailable" };
+    }).catch(function () {
+      S.shopeeCategories = { categories: [], source: "unavailable", notes: ["The Shopee category list could not be loaded."] };
+    }).then(function () {
+      S.shopeeCategoriesLoading = false;
+      renderCategoryOptions();
+    });
+  }
+
+  function renderCategoryOptions() {
+    var select = $("cosmos-craft-candcat");
+    if (!select) return;
+    var rows = (S.shopeeCategories && S.shopeeCategories.categories) || [];
+    var options = ['<option value="">All categories</option>'];
+    rows.forEach(function (row) {
+      var name = String(row.name || "").trim();
+      if (!name) return;
+      options.push('<option value="' + attr(name) + '" data-cat-id="' + attr(row.id == null ? "" : row.id) + '"' +
+        (name === S.candidateCategory ? " selected" : "") + ">" + esc(name) + "</option>");
+    });
+    var source = S.shopeeCategories && S.shopeeCategories.source;
+    if (rows.length && source && source !== "shopee_live") {
+      // honest provenance on the dropdown itself
+      select.title = "Categories from your Ads templates (Shopee's live list was unreachable)";
+    } else if (rows.length) {
+      select.title = "Shopee PH categories — pick one and press Search";
+    }
+    select.innerHTML = options.join("");
+  }
+
+  function populateCategoryFilter(agent) {
+    var select = $("cosmos-craft-candcat");
+    if (!select) return;
+    // Board categories still seed the filter while the Shopee list loads
+    // (and remain as fallback options when the live list is unavailable).
+    var categories = [];
+    C.boardCards(S.state, agent.id, "ads").filter(hasShopeeLink).forEach(function (item) {
+      var cat = String((item.payload || {}).category || "").trim();
+      if (cat && categories.indexOf(cat) === -1) categories.push(cat);
+    });
+    categories.sort(function (a, b) { return a.localeCompare(b); });
+    if (S.candidateCategory && categories.indexOf(S.candidateCategory) === -1 &&
+        !(S.shopeeCategories || { categories: [] }).categories.some(function (row) {
+          return row.name === S.candidateCategory;
+        })) {
+      S.candidateCategory = "";
+    }
+    if (!S.shopeeCategories) {
+      select.innerHTML = '<option value="">All categories</option>' + categories.map(function (cat) {
+        return '<option value="' + attr(cat) + '"' + (cat === S.candidateCategory ? " selected" : "") + ">" + esc(cat) + "</option>";
+      }).join("");
+      loadShopeeCategories(false); // Shopee's real list replaces these when it lands
+    } else {
+      renderCategoryOptions();
+    }
+  }
+
+  // Start Video Production on a candidate card: the candidate is not crafted
+  // yet, so the shared craft module adds its affiliate link, crafts it, and
+  // opens the production review when the Recommendation is ready.
+  function produceCandidate(id) {
+    var item = C.boardCards(S.state, S.state.activeAgent, "ads")
+      .filter(function (card) { return card.id === id; })[0];
+    if (!item) return;
+    if (!window.CosmosAdsCraft) { toast("The Product Craft module is not loaded."); return; }
+    CosmosAdsCraft.produceFromCandidate(item);
+  }
+
   function thumbFallback(division, payload) {
     var initial = ((payload && (payload.category || payload.pillar)) || "").trim().charAt(0);
     return '<span class="cosmos-thumb-fallback is-' + division + '">' +
       esc(initial || (division === "ads" ? "P" : "T")) + "</span>";
   }
 
+  // The Ads board lists ONLY candidates with a real Shopee affiliate link —
+  // hypothetical candidates (no verified link) are never listed.
+  function candidateAffiliateUrl(item) {
+    if (window.CosmosAdsCraft) return CosmosAdsCraft.candidateAffiliateUrl(item);
+    var payload = item.payload || {};
+    if (item.affiliate_validation && item.affiliate_validation.url) return item.affiliate_validation.url;
+    return payload.product_url || payload.url || null;
+  }
+
+  function hasShopeeLink(item) {
+    var url = candidateAffiliateUrl(item);
+    return !!url && String(url).toLowerCase().indexOf("shopee") !== -1;
+  }
+
+  // Agent-recommended product candidate — minimal YouTube-style card: the
+  // image IS the card top (full-bleed), title directly below, then the
+  // affiliate link and the compact action row. No pills, score or price —
+  // all of that lives in the Details modal.
+  function adsCandidateCard(item) {
+    var payload = item.payload || {};
+    var url = candidateAffiliateUrl(item);
+    var initial = ((payload.category) || "").trim().charAt(0) || "P";
+    return '<article class="cosmos-card is-thumb cosmos-vidcard cosmos-candcard" data-status="' + attr(item.status) +
+      '" data-cosmos-id="' + attr(item.id) + '" data-category="' + attr(String(payload.category || "").trim()) + '">' +
+      '<div class="cosmos-vidcard-media">' +
+      '<span class="cosmos-vidcard-fallback">' + esc(initial) + "</span>" +
+      (payload.image_url
+        ? '<img src="' + attr(payload.image_url) + '" alt="" loading="lazy" onerror="this.remove()">'
+        : "") +
+      "</div>" +
+      '<div class="cosmos-vidcard-body">' +
+      '<div class="cosmos-vidcard-title" title="' + attr(item.title) + '">' + esc(item.title) + "</div>" +
+      (url
+        ? '<a class="cosmos-craft-cardlink" href="' + attr(url) + '" target="_blank" rel="noopener noreferrer" title="Open and verify">' +
+          '<i data-lucide="external-link" class="w-3 h-3"></i> Affiliate link</a>'
+        : '<span class="cosmos-card-link is-none">No affiliate link</span>') +
+      '<div class="cosmos-craft-cardactions">' +
+      '<button type="button" class="cosmos-btn is-compact" data-cosmos-action="info" data-cosmos-id="' + attr(item.id) + '">Details</button>' +
+      '<button type="button" class="cosmos-btn is-primary is-compact" data-cosmos-action="produce" data-cosmos-id="' + attr(item.id) + '">Produce</button>' +
+      '<button type="button" class="cosmos-btn is-icon cosmos-craft-danger" data-cosmos-action="reject" data-cosmos-id="' + attr(item.id) + '" aria-label="Delete" title="Delete"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>' +
+      "</div>" +
+      "</div></article>";
+  }
+
   function recommendationCard(item, division) {
+    if (division === "ads") return adsCandidateCard(item); // compact product card
+    // YouTube topic card — the SAME minimal anatomy as the Ads cards so the
+    // two division boards are symmetrical: media on top, title below.
     var actions = C.recommendationActions(item.status);
     var payload = item.payload || {};
     var score = Number(item.relevance_score);
     var verifyUrl = cardVerifyUrl(item, payload);
-    // The fallback letter sits underneath the image; if the image fails to
-    // load it removes itself and the fallback shows through.
-    var thumb = '<div class="cosmos-card-thumb">' + thumbFallback(division, payload) +
-      (payload.image_url
-        ? '<img src="' + attr(payload.image_url) + '" alt="" loading="lazy" onerror="this.remove()">'
-        : "") +
-      "</div>";
+    var initial = ((payload.pillar) || "").trim().charAt(0) || "T";
     var quickInfo = item.summary || payload.why_selected || payload.description || payload.reason || "";
     var html = [
-      '<article class="cosmos-card is-thumb" data-status="' + attr(item.status) + '" data-cosmos-id="' + attr(item.id) + '">',
-      '  <div class="cosmos-card-hover"><b>' + esc(item.title) + "</b>" +
-        (quickInfo ? "<p>" + esc(String(quickInfo).slice(0, 220)) + "</p>" : "") + "</div>",
-      '  <div class="cosmos-card-row">',
-      thumb,
-      '    <div class="cosmos-card-body">',
-      '      <div class="cosmos-card-line"><h4 title="' + attr(item.title) + '">' + esc(item.title) + "</h4>" +
-        '<span class="cosmos-score" title="Relevance score">' + (isFinite(score) ? esc(score) : "—") + "/100</span></div>",
+      '<article class="cosmos-card is-thumb cosmos-vidcard" data-status="' + attr(item.status) + '" data-cosmos-id="' + attr(item.id) + '">',
+      '  <div class="cosmos-vidcard-media">' + thumbFallback(division, payload) +
+        (payload.image_url
+          ? '<img src="' + attr(payload.image_url) + '" alt="" loading="lazy" onerror="this.remove()">'
+          : "") + "</div>",
+      '  <div class="cosmos-vidcard-body">',
+      '  <div class="cosmos-vidcard-title" title="' + attr(item.title) + '">' + esc(item.title) + "</div>",
+      '  <div class="cosmos-vidcard-meta"><span class="cosmos-score" title="Relevance score">' +
+        (isFinite(score) ? esc(score) : "—") + "/100</span>" +
+        (payload.pillar ? "<span>" + esc(payload.pillar) + "</span>" : "") +
+        (payload.suggested_format ? "<span>" + esc(payload.suggested_format) + "</span>" : "") + "</div>",
       verifyUrl
-        ? '<a class="cosmos-card-link" href="' + attr(verifyUrl) + '" target="_blank" rel="noopener noreferrer" title="Open and verify">' +
+        ? '<a class="cosmos-craft-cardlink" href="' + attr(verifyUrl) + '" target="_blank" rel="noopener noreferrer" title="Open and verify">' +
           '<i data-lucide="external-link" class="w-3 h-3"></i> ' + esc(item.affiliate_validation && item.affiliate_validation.url ? "Affiliate link" : "Verify on " + (payload.merchant || "merchant")) + "</a>"
-        : (division === "ads" ? '<span class="cosmos-card-link is-none">No link yet — validate affiliate</span>' : ""),
-      '    </div>',
-      "  </div>",
+        : "",
       '  <footer class="cosmos-card-actions">',
       actions.draft ? '<button type="button" class="cosmos-btn is-primary" data-cosmos-action="draft" data-cosmos-id="' + attr(item.id) + '">Draft</button>' : "",
-      '<button type="button" class="cosmos-btn" data-cosmos-action="info" data-cosmos-id="' + attr(item.id) + '">Info</button>',
+      '<button type="button" class="cosmos-btn" data-cosmos-action="info" data-cosmos-id="' + attr(item.id) + '">Details</button>',
       actions.refine ? '<button type="button" class="cosmos-btn" data-cosmos-action="refine" data-cosmos-id="' + attr(item.id) + '">Refine</button>' : "",
-      division === "ads" && actions.validateAffiliate ? '<button type="button" class="cosmos-btn" data-cosmos-action="affiliate" data-cosmos-id="' + attr(item.id) + '">Affiliate</button>' : "",
-      actions.reject ? '<button type="button" class="cosmos-btn is-danger is-ghost" data-cosmos-action="reject" data-cosmos-id="' + attr(item.id) + '">Reject</button>' : "",
+      actions.reject ? '<button type="button" class="cosmos-btn is-danger is-ghost" data-cosmos-action="reject" data-cosmos-id="' + attr(item.id) + '">Delete</button>' : "",
       "  </footer>",
+      "  </div>",
       "</article>"
     ];
     return html.filter(Boolean).join("\n");
@@ -869,6 +1008,18 @@
       '    <button type="button" class="cosmos-mode' + (!isAutonomous ? " is-active" : "") + '" data-cosmos-mode="override" data-cosmos-division="' + division + '"' + (local.busy ? " disabled" : "") + ">Override</button>",
       "  </div>",
       isAutonomous ? statusLine : "",
+      // Product-category filter sits BELOW the Autonomous status line (owner
+      // request): it filters the Recommendations board directly beneath. In
+      // Override mode the dropdown hides — the task prompt takes that spot.
+      isAutonomous && division === "ads" ? [
+        '  <div class="cosmos-craft-catrow">',
+        '    <label class="cosmos-craft-catlabel">Product category' +
+        '<select id="cosmos-craft-candcat" class="cosmos-craft-input" title="Shopee categories — pick one and search; the autonomous loop crafts the finds into Recommendations tagged Autonomous">' +
+        '<option value="">All categories</option></select></label>',
+        '    <button type="button" class="cosmos-btn is-primary' + (local.busy ? " is-busy" : "") + '" data-cosmos-cat-search="' + division + '"' + disabled + ' title="Run the autonomous search for the selected Shopee category, then auto-craft the finds">' +
+        (local.busy ? "Searching…" : "Search") + "</button>",
+        "  </div>",
+      ].join("\n") : "",
       !isAutonomous ? [
         '  <div class="cosmos-override" data-cosmos-override="' + division + '">',
         '    <label class="cosmos-field"><span>Task</span><textarea data-cosmos-field="task" rows="3" maxlength="8000" placeholder="' + attr(capability.task_placeholder || "What should this agent do?") + '"' + disabled + ">" + esc(local.task) + "</textarea></label>",
@@ -877,7 +1028,7 @@
         "    </details>",
         local.error ? '<p class="cosmos-error">' + esc(local.error) + "</p>" : "",
         '    <div class="cosmos-composer-actions">',
-        '      <button type="button" class="cosmos-btn is-primary" data-cosmos-run="' + division + '"' + disabled + ">" +
+        '      <button type="button" class="cosmos-btn is-primary' + (local.busy ? " is-busy" : "") + '" data-cosmos-run="' + division + '"' + disabled + ">" +
           (local.busy ? "Running…" : esc(capability.action_label || "Discover")) + "</button>",
         '      <span class="cosmos-muted">Manual run only — the scheduler leaves this division alone.</span>',
         "    </div>",
@@ -992,6 +1143,10 @@
       : '<span class="cosmos-division-mark">' + (division === "ads" ? "A" : "Y") + "</span>";
     var actionChip = division === "youtube" ? youtubeActionChip(agent, live) : "";
     var cards = C.boardCards(S.state, agent.id, division);
+    // Ads board: hypothetical candidates (no Shopee affiliate link) are
+    // never listed — only verifiable product candidates are shown.
+    var visibleCards = division === "ads" ? cards.filter(hasShopeeLink) : cards;
+    var hiddenCount = cards.length - visibleCards.length;
     var executions = local.executions || [];
     return [
       '<section class="cosmos-division" data-division="' + division + '">',
@@ -999,7 +1154,8 @@
       '    <div class="cosmos-division-title">' + mark,
       '      <div class="cosmos-division-heading"><h2>' + esc(title) + "</h2>" + actionChip +
         divisionInfoButton(agent, division, infoTitle) + "</div></div>",
-      '    <div class="cosmos-division-stats"><span><b>' + cards.length + "</b>/" + BOARD_SIZE + " cards</span></div>",
+      '    <div class="cosmos-division-stats"><span><b>' + visibleCards.length + "</b>/" + BOARD_SIZE + " cards" +
+        (hiddenCount ? ' <em class="cosmos-hidden-note">' + hiddenCount + " hidden</em>" : "") + "</span></div>",
       "  </header>",
       llmRowBlock(division),
       // ADS division: Product Craft REPLACES the active-configuration panel —
@@ -1010,9 +1166,14 @@
       autonomyBlock(division, agent),
       '<section class="cosmos-results">',
       '  <div class="cosmos-section-head"><div><h3>Recommendations</h3><p>' +
-        esc(division === "ads" ? "Product candidates sourced for you." : "Topic candidates sourced for you.") + "</p></div>",
-      '    <span class="cosmos-count">' + cards.length + "</span></div>",
-      cards.length ? cards.map(function (item) { return recommendationCard(item, division); }).join("\n")
+        esc(division === "ads"
+          ? "Product candidates sourced for you." + (hiddenCount ? " " + hiddenCount + " without a Shopee affiliate link are not listed." : "")
+          : "Topic candidates sourced for you.") + "</p></div>",
+      '    <span class="cosmos-count">' + visibleCards.length + "</span></div>",
+      visibleCards.length
+        ? '<div class="cosmos-craft-grid is-products">' + visibleCards.map(function (item) {
+            return recommendationCard(item, division);
+          }).join("\n") + "</div>"
         : emptyBlock("No cards yet", C.autonomyMode(S.state, agent.id, division) === "autonomous"
           ? "The agent fills this board automatically (every 6 hours) or you can switch to Override and run it now."
           : "Switch to Autonomous, or supply a task and press " + (((agent.capabilities || {})[division] || {}).action_label || "Discover") + "."),
@@ -1131,6 +1292,10 @@
     host.innerHTML = '<div class="cosmos-divisions">' +
       divisionPanel("ads", agent) + divisionPanel("youtube", agent) + "</div>";
     icons();
+    // Populate the agent-candidate category filter from the live board and
+    // re-apply the saved selection to the fresh cards.
+    populateCategoryFilter(agent);
+    applyCategoryFilter();
     // The Ads division Product Craft block loads its own shared data.
     if (window.CosmosAdsCraft) window.CosmosAdsCraft.refresh();
   }
@@ -1387,6 +1552,13 @@
       body = '<a class="cosmos-card-link" href="' + attr(verifyUrl) + '" target="_blank" rel="noopener noreferrer">' +
         '<i data-lucide="external-link" class="w-3 h-3"></i> Open and verify</a>' + body;
     }
+    if (isAds && hasShopeeLink(card)) {
+      // Formats live inside Details: pick the video format + reference video
+      // that production will mirror for this candidate.
+      body += '<div class="cosmos-craft-cardactions cosmos-info-formats">' +
+        '<button type="button" class="cosmos-btn" data-cosmos-adsformats="' + attr(card.id) + '">' +
+        "Formats — choose format &amp; reference video</button></div>";
+    }
     openModal(isAds ? "Product info" : "Topic info", body, "Close", null, null, { hideSubmit: true });
   }
 
@@ -1615,6 +1787,24 @@
   // -----------------------------------------------------------------------
   // Actions
   // -----------------------------------------------------------------------
+  // Live elapsed timer on the Running button — an override run should never
+  // feel indefinite: the owner sees the seconds count up and knows the 5
+  // minute window (the CLI run fails fast with an actionable error).
+  function startRunTimer() {
+    if (S.runTimer) clearInterval(S.runTimer);
+    var startedAt = Date.now();
+    S.runTimer = setInterval(function () {
+      var host = $("cosmos-view");
+      if (!host) { clearInterval(S.runTimer); S.runTimer = null; return; }
+      var busyButtons = host.querySelectorAll("[data-cosmos-run].is-busy");
+      if (!busyButtons.length) { clearInterval(S.runTimer); S.runTimer = null; return; }
+      var seconds = Math.floor((Date.now() - startedAt) / 1000);
+      var label = "Running " + Math.floor(seconds / 60) + ":" +
+        String(seconds % 60).padStart(2, "0") + "…";
+      busyButtons.forEach(function (button) { button.textContent = label; });
+    }, 1000);
+  }
+
   function execute(division) {
     var agentId = S.state.activeAgent;
     var local = C.divisionState(S.state, agentId, division);
@@ -1622,6 +1812,7 @@
     local.error = null;
     C.setBusy(S.state, agentId, division, true);
     render();
+    startRunTimer();
     var body = { division: division, task: local.task, source_notes: local.notes };
     if (division === "youtube" && S.state.config.activeYoutubeChannelId) {
       body.channel_id = S.state.config.activeYoutubeChannelId;
@@ -1646,6 +1837,63 @@
     });
   }
 
+  // The Autonomous loop, owner-triggered: the selected Shopee category
+  // leads the search, the finds are auto-crafted with SEO titles and land
+  // in the Recommendation list tagged "Autonomous". The selection is also
+  // persisted into the active Ads template so the scheduled runs follow it.
+  function searchCategory(division) {
+    var agentId = S.state.activeAgent;
+    var local = C.divisionState(S.state, agentId, division);
+    if (local.busy) return;
+    var select = $("cosmos-craft-candcat");
+    var category = select ? String(select.value || "").trim() : "";
+    if (!category) {
+      toast("Pick a Shopee category first — or leave it on All categories and use Discover.");
+      return;
+    }
+    var option = select.selectedOptions && select.selectedOptions[0];
+    var catId = option ? (option.getAttribute("data-cat-id") || "") : "";
+    local.error = null;
+    C.setBusy(S.state, agentId, division, true);
+    render();
+    startRunTimer();
+    var templateId = S.state.config.activeAdsTemplateId;
+    var persist = templateId
+      ? api("/api/cosmos/config/ads/templates/" + encodeURIComponent(templateId), {
+          method: "PATCH", body: { product_category: category }
+        }).catch(function () { /* template update is best-effort — the run still carries the category */ })
+      : Promise.resolve();
+    persist.then(function () {
+      var body = {
+        division: division,
+        task: "Autonomous product discovery — find high-converting Shopee affiliate products in the \"" +
+          category + "\" category and recommend the best affiliate opportunities.",
+        category: catId ? { id: Number(catId), name: category } : category
+      };
+      return api("/api/cosmos/agents/" + encodeURIComponent(agentId) + "/execute", { method: "POST", body: body });
+    }).then(function (data) {
+      var execution = data.execution || {};
+      var result = execution.result || {};
+      var count = (execution.recommendation_ids || []).length;
+      var craft = result.auto_craft || {};
+      S.state.notice = {
+        tone: result.insufficient_results ? "warn" : "ok",
+        title: result.insufficient_results ? "Completed with fewer qualified results" : "Autonomous search complete",
+        body: (result.summary || "Execution finished.") +
+          (count ? " " + count + " card(s) added." : " No cards were added.") +
+          (craft.queued ? " " + craft.queued + " candidate(s) auto-crafting into Autonomous Recommendations." : "")
+      };
+      toast(craft.queued
+        ? "Found " + count + " candidate(s) — auto-crafting " + craft.queued + " into Autonomous Recommendations."
+        : (result.insufficient_results ? "Fewer qualified results than required." : "Autonomous search complete."));
+    }).catch(function (err) {
+      C.setDivisionError(S.state, agentId, division, err.message || String(err));
+    }).then(function () {
+      C.setBusy(S.state, agentId, division, false);
+      return reloadCurrentAgent();
+    });
+  }
+
   function setAutonomyMode(division, mode) {
     var agentId = S.state.activeAgent;
     var current = C.autonomyMode(S.state, agentId, division);
@@ -1655,6 +1903,9 @@
       mode: mode,
       updated_iso: new Date().toISOString()
     });
+    // The category filter control only exists in Autonomous mode — reset it
+    // on Override so the board is never silently filtered.
+    if (mode === "override" && division === "ads") S.candidateCategory = "";
     render();
     api("/api/cosmos/config/autonomy", {
       method: "POST",
@@ -1893,6 +2144,11 @@
         var configSelect = event.target.getAttribute("data-cosmos-config");
         if (configSelect) return setActiveTemplate(configSelect, event.target.value);
         if (event.target.hasAttribute("data-cosmos-channel")) return setActiveChannel(event.target.value);
+        // Product category filter (agent-recommended candidate cards).
+        if (event.target.id === "cosmos-craft-candcat") {
+          S.candidateCategory = event.target.value || "";
+          return applyCategoryFilter();
+        }
       });
 
       host.addEventListener("input", function (event) {
@@ -1952,6 +2208,8 @@
         }
         var run = button.getAttribute("data-cosmos-run");
         if (run) return execute(run);
+        var catSearch = button.getAttribute("data-cosmos-cat-search");
+        if (catSearch) return searchCategory(catSearch);
         var edit = button.getAttribute("data-cosmos-edit-template");
         if (edit) return openTemplateEditor(edit);
         // Autonomy mode toggle (Autonomous default / Override expands prompt).
@@ -1983,6 +2241,11 @@
           return addObservation(observe, input ? input.value.trim() : "");
         }
         if (button.hasAttribute("data-cosmos-add-competitor")) return openCompetitorModal();
+        var adsFormats = button.getAttribute("data-cosmos-adsformats");
+        if (adsFormats) {
+          if (window.CosmosAdsCraft) CosmosAdsCraft.openFormatPopover({ candidateId: adsFormats });
+          return;
+        }
         var action = button.getAttribute("data-cosmos-action");
         if (!action) return;
         var id = button.getAttribute("data-cosmos-id");
@@ -1991,6 +2254,7 @@
         if (action === "refine") return openRefineModal(id);
         if (action === "affiliate") return openAffiliateModal(id);
         if (action === "reject") return openRejectModal(id);
+        if (action === "produce") return produceCandidate(id);
       });
     }
 
@@ -1998,6 +2262,13 @@
     if (modal) {
       modal.addEventListener("click", function (event) {
         if (event.target === modal) closeModal();
+        // Formats entry point inside the Details modal (candidate cards):
+        // opens the Format Library popover for that candidate.
+        var formatsButton = event.target.closest("[data-cosmos-adsformats]");
+        if (formatsButton && window.CosmosAdsCraft) {
+          closeModal();
+          CosmosAdsCraft.openFormatPopover({ candidateId: formatsButton.getAttribute("data-cosmos-adsformats") });
+        }
       });
       var close = $("cosmos-modal-close");
       var cancel = $("cosmos-modal-cancel");

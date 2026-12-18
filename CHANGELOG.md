@@ -4,6 +4,229 @@ All dates Asia/Manila. Scope: **`Dennis-Agentic-OS/` only** (the sibling OpenJar
 was never modified; the OS's dependency on it was removed on 2026-11-21).
 Nothing was installed. Existing bridge, voice setup and dashboards were patched, not rebuilt.
 
+## 2026-12-18 (setup) — environment provisioned and every integration verified live
+
+- **Playwright + chromium installed for the app's venv** (the running app
+  resolves to `.venv`; `playwright 1.64` ships no mac13 browser map, so
+  `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=mac14` is set automatically inside
+  `studio_affiliate._playwright_module()` — chromium 156 headless shell
+  verified launching and loading real pages on macOS 13.7).
+- **The Shopee category endpoint was wrong — discovered the real one live:**
+  `/api/v4/pages/get_homepage_category_list` (the old `/api/v4/category_list/get`
+  404s). The Autonomous dropdown now serves **25 live Shopee PH categories
+  with real catids** (source=shopee_live, 24h cache).
+- **Drive: this Composio tier renamed every action** (`GOOGLEDRIVE_*`, e.g.
+  `GOOGLEDRIVE_FIND_FOLDER` with `name_exact`, `GOOGLEDRIVE_LIST_CHILDREN_V2`
+  with `folderId`, `GOOGLEDRIVE_EXPORT_GOOGLE_WORKSPACE_FILE` with
+  `fileId`+`mimeType`) — the variant chains now try the real slugs first and
+  keep the old `GOOGLE_DRIVE_*` ones for other tiers. The connection is
+  session-scoped: when the server session is unbound the dropdown returns
+  `drive_session_unbound` **plus the one-click binding link**
+  (`connect_url`, rendered as a "Bind Google Drive" button); the empty
+  files vs listing-failed cases now report differently.
+- **Bot wall escape hatch:** `DENNIS_SHOPEE_HEADFUL=1` runs the Shopee
+  Chrome session headed (one interactive pass clears the wall; the shared
+  profile keeps the clearance). Headless search is currently walled — the
+  reliable production path is Shopee Affiliate API credentials (still to be
+  configured by the owner; the `productCatId` category query plugs in
+  automatically once present).
+- App restarted on the new code (port 8080); live smoke: categories 200
+  (25 live), drive links 200 (honest session state), ads overview healthy.
+
+## 2026-12-18 (latest²) — Drive folder link resolved; compact cards; character upload in the picker; the Autonomous category loop
+
+Owner follow-ups (five items, built end-to-end):
+
+- **The Drive folder now resolves by link.** The owner's real folder
+  (`drive.google.com/.../folders/1E9dYAR3oAH6brtyHJihoRoGR9XSXG89B`) is the
+  built-in default: resolution order is saved folder ref →
+  `ADS_DRIVE_AFFILIATE_FOLDER_ID` env → by-name search → that id, so a
+  search-hostile or renamed folder can never strand the dropdown again.
+  `POST /api/studio/ads/drive/affiliate-folder` saves a new link (URL or
+  bare id — `parse_folder_ref` parses the URL form).
+- **Compact cards, larger image frame.** Card body tightened (padding
+  9→7px, gap 7→5, one-line ellipsized title, smaller link/buttons) and the
+  media ratio moved 16/10 → **4/3** — the image now dominates the card
+  (crafted recommendations, agent candidates and YouTube topics share the
+  anatomy, all three grow together).
+- **Character sheets upload inside the Subject Mode picker.** The Change
+  Subject Mode grid opens with an "Upload sheet" tile: file → media
+  library → new Character Library entry (named from the file) →
+  auto-selected for the recommendation. No more dead end when the library
+  is empty.
+- **The Autonomous product-category loop works end-to-end now.**
+  - The dropdown is fed by **Shopee's real category list**
+    (`GET /api/cosmos/ads/shopee-categories` — live category_list via the
+    same local-Chrome mechanism, the Ads-template categories as an honest
+    labeled fallback, 24h cache).
+  - A **Search** button next to it runs the autonomous discovery for that
+    category immediately (`POST /api/cosmos/agents/<id>/execute` with
+    `category`), persists the pick into the active Ads template
+    (`product_category`) so the 6-hour scheduler keeps searching it, and
+    the pool leads with the category (Affiliate API `productCatId` query
+    when the id + credentials exist, keyword search otherwise).
+  - The loop's last leg is automatic: fresh candidates with real Shopee
+    links are **auto-crafted** (capped at 4/run), each Recommendation gets
+    the **SEO/High-CTR title applied at craft time** and a visible
+    **"Autonomous"** tag on the card.
+- **Fixed a test-suite hang.** `tests.test_cosmos_engine` wedged in a
+  Playwright `kevent` wait: repeated Chrome driver spawns (missing
+  chromium binary) inside `run()` eventually stall the sync transport.
+  The pool now keeps a per-process Chrome probe — a missing/failed browser
+  fails fast on every later call — and engine tests patch the pool +
+  `shared_integrations` (which was making ~7 live Composio HTTP calls per
+  test against the file's own "no network" contract). Suite went from
+  hanging >420s to 1.5s.
+- Tests: `tests/test_ads_studio.py` 66 (folder-ref parsing/resolution,
+  autonomous origin → tag + auto-SEO, manual links untouched);
+  `tests/test_cosmos_shopee_pool.py` 21 (category payload parsing,
+  template fallback, category-led keywords, engine category cleaning);
+  engine tests isolated from network. All node suites green.
+
+## 2026-12-18 (latest) — Crafted images land on time; Drive link dropdown; SEO title intelligence
+
+Owner follow-ups (clarified before building):
+
+- **Fixed for real: crafted images appeared "after an indefinite time."** Two stacked causes:
+  the product was marked `completed` the moment the Recommendation published (originals only),
+  *before* the optional AI-image enhancement attached minutes later — and the UI's `pollTick`
+  compared stale snapshots (`activeCount()` was read synchronously around an async
+  `loadQueue()`, so the "finished → reload" branch never ran). Now the product stays in
+  `crafting_images` (a running state) until the crafted images attach, `pollTick` awaits the
+  queue fetch and also reloads when a product newly gains a `recommendation_id`, polling does a
+  final refresh before stopping, and the card shows a **"Crafting images…"** pill while the
+  enhancement runs. `Regenerate AI Images` now follows the record the same way (its sync POST
+  can outlive the client request timeout).
+- **Pasted links leave the list on success.** The "Pasted links" rows whose craft completed
+  disappear (the Recommendation lives in the grid below); failed/requires-attention rows stay
+  with **Retry craft** and a new **× Delete** button, so a failure that insists can be removed
+  by hand (owner: "prefer 3 but add a delete button").
+- **Drive dropdown inside the link input.** A chevron button sits inside the affiliate-link
+  box; it lists every affiliate link found in the Google Drive folder **"Affiliate Links"**
+  (a spreadsheet/doc whose rows/lines are links, optionally labeled with a product name).
+  Picking one **fills the input box** — Add stays the owner's call. Backend:
+  `backend/ads_drive_links.py` (tolerant Composio action/argument probing for search → list →
+  export/download, honest errors, and a clearly-labeled last-snapshot fallback cached at
+  `data/studio/ads_drive_links.json`); route `GET /api/studio/ads/drive/affiliate-links`.
+- **SEO title intelligence.** One short, informative, keyword-first title (≤70 chars) rebuilt
+  from the product data: **AI first** (the Workspace text selection via `studio_llm.complete`),
+  honest **offline keyword fallback** when AI is unavailable. Stored as a suggestion on the
+  recommendation (`rec["seo"]`, with source/model/note); applied only via an explicit
+  **Apply** (new `POST /recommendations/<id>/title`, previous titles kept in `title_history`).
+  Entry points: **SEO Title** in the Details modal and an **SEO** button beside the Title field
+  in the production review (fills the field; GENESIS still waits for the owner's confirm).
+  Backend: `backend/ads_seo.py`.
+- Tests: `tests/test_ads_studio.py` grew to 58 (craft-timing contract, Drive-link parsing +
+  honest Drive failure + cached fallback, SEO heuristic/AI/fallback/apply/routes);
+  `tests/cosmosAdsCraft.test.js` covers the in-input Drive dropdown. All green; the
+  pre-existing `tests/test_connections.py` import error (missing `backend.freellmapi`) is
+  unrelated and untouched.
+
+## 2026-12-18 (later) — Add is no longer Craft + per-link Craft buttons; LLM timeout made visible and actionable
+
+Owner follow-ups on the live flow:
+
+- **Pasting a link only ADDS it.** "Add & Craft" became **"Add"**: adding never fetches anything.
+  Every pasted link is listed under the input ("Pasted links") with its own **Craft** button —
+  pressing it fetches the product page, preserves the original images and builds the
+  Recommendation (the AI-image enhancement still runs as part of craft, never blocking it).
+- **Duplicates are no longer a dead end.** "0 added, 1 duplicate skipped" used to strand the
+  owner: the duplicate response carried no product. `add_links` now returns the existing product
+  on every duplicate (including one pasted twice in the same batch), so the row appears in the
+  Pasted-links list with its Craft button — pending → "Craft", failed/attention → "Retry craft",
+  completed → "Re-craft" (fetches again and builds a fresh Recommendation), mid-flight →
+  disabled "Crafting…". The candidate-card Produce flow uses the same payload instead of
+  re-querying.
+- **Fixed: finished crafts never refreshed the grid.** `pollTick` reloaded Recommendations only
+  when work STARTED (the comment said "just finished" but the condition tested the opposite) — a
+  completed craft now reloads the grid when the active count drops.
+- **LLM timeout — measured, then fixed.** The exact 17.8k-char discovery prompt through
+  `opencode/iceman-free` answered in **32s** from a shell while the app's runs died at the
+  600s cap ("The agent did not answer in time") — pointing at free-model throttling under the
+  scheduler's burst load (10 sequential CLI runs), with opencode silently retrying. Changes:
+  - The CLI window is capped at **300s** and the timeout error now names the agent/model and
+    the fix: "the model may be rate-limited or temporarily unavailable — pick a different
+    Agent/Model for this division and run again, or retry in a few minutes."
+  - The Running button shows a **live elapsed timer** ("Running 1:23…") so a run never feels
+    indefinite.
+- Tests: duplicate-carries-product assertion in `tests/test_ads_studio.py`; craft-panel test
+  updated (Add + pasted-links list). Full suites re-run green.
+
+## 2026-12-18 — COSMOS Ads: full-bleed cards, category under Autonomous, Shopee product-pool grounding
+
+Owner follow-ups (all four targets clarified before building):
+
+- **The image IS the card** (YouTube design). The old card wrapped the thumbnail in a bordered
+  9px-padded frame, making it look small. Now: full-bleed image at the card top (no inner frame,
+  card `overflow: hidden`), title directly below, then the affiliate link and the compact
+  Details · Produce · trash row inside `.cosmos-vidcard-body`. Removed everything the owner
+  listed: hover play glyph, duration badge, price, Faceless pill, Format/Style pill, rating, and
+  the In-production/style badges — the Details modal keeps all of it. Applied to the
+  Recommendation cards, the agent candidate cards, and (via the shared anatomy) the YouTube topic
+  cards. `.cosmos-vidcard-duration`, `.cosmos-vidcard-play` and the unused
+  `.cosmos-craft-badges` rules removed.
+- **Product Category moved below the Autonomous toggle** — it now renders inside
+  `autonomyBlock()` directly under the "Next autonomous run…" status line, right above the
+  Recommendations board it filters. In Override mode the dropdown hides (the task prompt takes
+  the spot) and the saved filter resets so the board is never silently filtered.
+- **Ads discovery is now grounded in REAL Shopee products** (new
+  `backend/cosmos_shopee_pool.py`). Root cause of the empty board: the discovery runs are
+  one-shot text LLMs with no browsing or Shopee access — every candidate came back an
+  "unvalidated hypothesis" with an empty `product_url`, and the Ads board hides candidates
+  without a Shopee link, so the board could never fill. The engine now fetches a live product
+  pool before the LLM call and injects it as the ONLY permitted source of product URLs:
+  1. **Shopee Affiliate Open API** (`shopee.catalog` search) when credentials are configured
+     (env or Integrations store) — real offers with prices, commissions, ratings, links.
+  2. **Headless-Chrome search interception** — the same local-Chrome mechanism as the
+     paste-a-link resolver; captures the SPA's own `search_items` response and/or rendered
+     product anchors. Best effort: Shopee's bot wall (verified live: direct API 403, search page
+     verify-redirect, in-page fetch rejected with error 90309999, DDG captcha) makes this
+     intermittent, so it retries with a reload and records honest failure notes.
+  3. When no source yields products, the prompt says the pool is UNAVAILABLE and forbids
+     inventing URLs (items stay honest hypotheses). Failures are never cached; successes cache
+     30 min per keyword set so override retries don't hammer Shopee.
+  Keywords come from the active Ads template (`product_interests`, falling back to
+  `product_category`).
+- **Note on the Affiliate API**: the moment Shopee Affiliate credentials are saved (Integrations
+  → Shopee, or `SHOPEE_APP_ID`/`SHOPEE_AFFILIATE_SECRET`), the pool automatically prefers the
+  API — real offers plus later affiliate-link generation become available. The owner chose
+  "public search for now"; the API path is already built and waits only for credentials.
+- Tests: new `tests/test_cosmos_shopee_pool.py` (16 checks: keywords, API normalization, SPA
+  payload/DOM parsing, dedupe+cap, API-over-Chrome preference, honest empty pool, prompt rules,
+  engine wiring); `tests/cosmosAdsCraft.test.js` updated (category dropdown left the craft
+  panel); full ads/cosmos suites re-run green.
+
+## 2026-12-17 — COSMOS Ads: YouTube-style cards + exclusive Format | Style toggle
+
+Owner-requested Product Craft polish, after clarifying all four targets:
+
+- **Cards read like YouTube video cards.** The crafted image stays the thumbnail but now carries
+  a duration badge (bottom-right, from the brief's duration hint) and a centered play glyph on
+  hover (`.cosmos-vidcard-duration`, `.cosmos-vidcard-play`). The Faceless/Character pills are
+  joined by a Format/Style pill reflecting the recommendation's creative mode.
+- **Card actions fit one row.** The wrapping Details / Start Video Production / Delete row is now
+  a compact single line — `Details` · `Produce` (primary) · trash icon
+  (`.cosmos-craft-cardactions` nowrap, `.cosmos-btn.is-compact`/`.is-icon`). The agent candidate
+  cards in `js/cosmosDashboard.js` share the row and were shortened the same way.
+- **Formats and Change Style became one toggle in the Details modal.** A segmented
+  `Format | Style` control (`.cosmos-craft-modetoggle`) sits at the top of the modal:
+  - **Format = motion control** — pick a reference video from the Format Library
+    ("Open Format Library" opens the existing popover over the modal); production
+    reverse-engineers its motion and recreates it with the new character and outfit.
+  - **Style = prompt presets** — the video AI generates freely from the frozen Ads Style skill
+    ("Change Ads Style" opens the existing style picker).
+  The two are **exclusive and persisted**: a new `creative_mode` field ("format"/"style") on the
+  recommendation is the single source of truth. Selecting a reference sets Format; changing the
+  style or toggling to Style clears the reference; production folds in exactly one of the two
+  (`build_production_payload` respects the mode; pre-toggle records with a stored reference
+  default to Format). New route: `POST /api/studio/ads/recommendations/:id/creative-mode`.
+  The production review modal states the active mode explicitly.
+- The Details modal footer lost the standalone Formats / Change Style buttons (both live in the
+  toggle panes now); the Creative intelligence section names the active mode.
+- Tests: `tests/test_ads_studio.py` gains `test_creative_mode_toggle_is_exclusive` and
+  `test_production_payload_respects_creative_mode`; `tests/cosmosAdsCraft.test.js`,
+  `tests/test_ads_references.py`, `tests/test_ads_backlog.py` re-run green.
+
 ## 2026-11-24 — COSMOS: header panel folded into division "?" info buttons
 
 Owner follow-ups on the 2026-11-23 redesign, after confirmation of both targets:

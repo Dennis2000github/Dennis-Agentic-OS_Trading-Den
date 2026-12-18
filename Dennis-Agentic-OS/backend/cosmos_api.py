@@ -308,6 +308,14 @@ def _get(parts, query):
     if not parts or parts[0] == "overview":
         return 200, overview()
 
+    if parts[0] == "ads" and len(parts) == 2 and parts[1] == "shopee-categories":
+        # The Autonomous product-category dropdown: Shopee's real category
+        # list (live via local Chrome, template categories as the honest
+        # fallback). The source is reported — nothing is fabricated.
+        from . import cosmos_shopee_pool
+        return 200, cosmos_shopee_pool.fetch_categories(
+            force=str(_query(query, "refresh") or "").lower() in ("1", "true"))
+
     if parts[0] == "integrations" and len(parts) == 1:
         # Shared COSMOS-level capabilities. Every intelligence asks the one
         # integration router; no module owns a provider or its credentials.
@@ -439,6 +447,7 @@ def _post(parts, body, query):
             source_notes=body.get("source_notes") or "",
             template_id=body.get("template_id") or None,
             channel_id=body.get("channel_id") or None,
+            category=body.get("category"),
         )
         return 200, {"execution": execution, "agent_id": parts[1], "division": division}
 
