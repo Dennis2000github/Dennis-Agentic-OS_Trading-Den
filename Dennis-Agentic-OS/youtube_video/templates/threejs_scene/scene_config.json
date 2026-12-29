@@ -1,0 +1,18 @@
+{
+  "title": "COSMOS YOUTUBE",
+  "subtitle": "GENESIS Three.js Production Pipeline",
+  "palette": {
+    "bgTop": "#0b1428",
+    "bgBottom": "#04060d",
+    "primary": "#38bdf8",
+    "accent": "#f59e0b",
+    "ink": "#060912"
+  },
+  "duration_s": 4.0,
+  "camera_keys": [
+    { "t": 0.0, "pos": [0.0, 2.2, 8.2], "look": [0.0, 1.1, 0.0], "fov": 42, "roll": 0.0, "move": "push_in" },
+    { "t": 0.5, "pos": [2.4, 2.6, 6.1], "look": [0.0, 1.2, 0.0], "fov": 38, "roll": -2.0, "move": "dolly_arc" },
+    { "t": 1.0, "pos": [-1.5, 1.8, 5.4], "look": [0.0, 1.2, 0.0], "fov": 35, "roll": 1.4, "move": "macro_drift" }
+  ],
+  "words": []
+}

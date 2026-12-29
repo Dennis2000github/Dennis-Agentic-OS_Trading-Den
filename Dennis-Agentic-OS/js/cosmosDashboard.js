@@ -43,7 +43,10 @@
     candidateCategory: "",
     // Shopee's real category list for the Autonomous dropdown (lazy-loaded).
     shopeeCategories: null,
-    shopeeCategoriesLoading: false
+    shopeeCategoriesLoading: false,
+    authToken: null,
+    authTokenPromise: null,
+    editorialSuggestion: null
   };
 
   // Preset feedback templates: selecting one records why the card missed and
@@ -101,6 +104,23 @@
 
   function attr(value) { return esc(value); }
 
+  function authToken() {
+    if (S.authToken) return Promise.resolve(S.authToken);
+    if (!S.authTokenPromise) {
+      S.authTokenPromise = fetch("/api/auth/session", { cache: "no-store" })
+        .then(function (response) { return response.json(); })
+        .then(function (data) {
+          S.authToken = (data && data.token) || "";
+          return S.authToken;
+        })
+        .catch(function () {
+          S.authToken = "";
+          return "";
+        });
+    }
+    return S.authTokenPromise;
+  }
+
   function icons() {
     if (window.lucide && window.lucide.createIcons) {
       try { window.lucide.createIcons(); } catch (err) { /* icons are optional */ }
@@ -118,16 +138,19 @@
       init.headers.set("Content-Type", "application/json");
       init.body = JSON.stringify(opts.body);
     }
-    return fetch(path, init).then(function (response) {
-      return response.json().catch(function () { return {}; }).then(function (data) {
-        if (!response.ok) {
-          var message = (data && (data.error || data.message)) || ("Request failed (" + response.status + ")");
-          var error = new Error(message);
-          error.status = response.status;
-          error.code = data && data.code;
-          throw error;
-        }
-        return data || {};
+    return authToken().then(function (token) {
+      if (token) init.headers.set("X-Dennis-Token", token);
+      return fetch(path, init).then(function (response) {
+        return response.json().catch(function () { return {}; }).then(function (data) {
+          if (!response.ok) {
+            var message = (data && (data.error || data.message)) || ("Request failed (" + response.status + ")");
+            var error = new Error(message);
+            error.status = response.status;
+            error.code = data && data.code;
+            throw error;
+          }
+          return data || {};
+        });
       });
     });
   }
@@ -165,6 +188,10 @@
   // -----------------------------------------------------------------------
   function loadAgent(agentId) {
     var id = C.normalizeAgent(agentId);
+    // GENESIS is a system-level production dashboard, not one of the five
+    // intelligence agents. Never let a delayed refresh or a stale event
+    // request /api/cosmos/agents/genesis/*.
+    if (C.isGenesis && C.isGenesis(id)) return Promise.resolve();
     var base = "/api/cosmos/agents/" + encodeURIComponent(id);
     return Promise.all([
       api(base),
@@ -237,7 +264,11 @@
     S.state.notice = null;
     render();
     if (id === C.GENESIS_ID) {
-      if (window.CosmosGenesis) window.CosmosGenesis.refresh();
+      // render() above already kicks the initial GENESIS load when nothing is
+      // cached; only refresh here when the dashboard was previously loaded.
+      if (window.CosmosGenesis && !window.CosmosGenesis.state().loading) {
+        window.CosmosGenesis.refresh();
+      }
       return;
     }
     loadAgent(id).catch(function (err) {
@@ -565,7 +596,8 @@
   }
 
   function emptyBlock(title, body) {
-    return '<div class="cosmos-empty"><b>' + esc(title) + "</b><p>" + esc(body) + "</p></div>";
+    return '<div class="cosmos-empty"><b>' + esc(title) + "</b>" +
+      (body ? "<p>" + esc(body) + "</p>" : "") + "</div>";
   }
 
   function platformChip(division) {
@@ -585,40 +617,6 @@
       '  <button type="button" class="cosmos-btn is-ghost" data-cosmos-platform-shopee>' + (connected ? "Manage" : "Connect") + "</button>",
       "</div>"
     ].join("\n");
-  }
-
-  function channelChip(agent) {
-    // YouTube division: editorial channel profile + live connected identity.
-    // Connection state comes from Direct Google OAuth; the seeded Studio
-    // profile is never presented as proof of a live connection.
-    var live = C.youtubeChannel(S.state);
-    var connected = live.status === "connected";
-    var detail = connected
-      ? (live.handle || live.provider_label || "connected")
-      : C.youtubeChannelStatusLabel(S.state);
-    var channels = S.state.config.channels || [];
-    var activeId = S.state.config.activeYoutubeChannelId;
-    var rows = [];
-    if (channels.length) {
-      rows.push(
-        '<label class="cosmos-field"><span>Editorial profile</span><select data-cosmos-channel>' +
-        channels.map(function (channel) {
-          var selected = channel.id === activeId ? " selected" : "";
-          return '<option value="' + attr(channel.id) + '"' + selected + ">" + esc(channel.name) + "</option>";
-        }).join("") + "</select></label>"
-      );
-    }
-    var title = connected
-      ? ("Active channel: " + live.name + (live.provider_label ? " via " + live.provider_label : ""))
-      : (live.error || "Use Switch Channel to pick a saved channel or connect a new one.");
-    return [
-      '<div class="cosmos-platform-chip' + (connected ? " is-on" : "") + '" title="' + attr(title) + '">',
-      '  <span class="cosmos-platform-dot"></span>',
-      '  <span class="cosmos-platform-copy"><b>' + esc(connected ? live.name : "Connected YouTube channel") + "</b><em>" +
-        esc(detail) + "</em></span>",
-      '  <button type="button" class="cosmos-btn is-ghost" data-cosmos-channel-switch>Switch Channel</button>',
-      "</div>"
-    ].concat(rows).join("\n");
   }
 
   function youtubeStateChip(live) {
@@ -667,32 +665,46 @@
     var state = S.state;
     var templates = C.templatesFor(state, division);
     var active = C.activeTemplateId(state, division);
-    var rows = [];
-    if (division === "ads") {
-      rows.push(
-        '<label class="cosmos-field"><span>Ads template</span><select data-cosmos-config="ads">' +
-        templates.map(function (template) {
-          var selected = template.id === active ? " selected" : "";
-          return '<option value="' + attr(template.id) + '"' + selected + ">" + esc(template.name) + "</option>";
-        }).join("") + "</select></label>"
-      );
-      rows.push('<button type="button" class="cosmos-btn is-ghost" data-cosmos-edit-template="ads">Edit template</button>');
-    } else {
-      rows.push(
-        '<label class="cosmos-field"><span>Video template</span><select data-cosmos-config="youtube">' +
-        templates.map(function (template) {
-          var selected = template.id === active ? " selected" : "";
-          return '<option value="' + attr(template.id) + '"' + selected + ">" + esc(template.name) + "</option>";
-        }).join("") + "</select></label>"
-      );
-      rows.push('<button type="button" class="cosmos-btn is-ghost" data-cosmos-edit-template="youtube">Edit template</button>');
-    }
     var template = C.templateById(state, division, active);
+    if (division === "youtube") {
+      // Clean editorial identity: profile + niche side by side, video style
+      // underneath, then the controls that switch or edit them.
+      var profile = C.activeEditorialProfile(state);
+      var style = template ? (template.video_style || "") : "";
+      return [
+        '<section class="cosmos-config">',
+        '  <div class="cosmos-config-grid">',
+        '    <label class="cosmos-field"><span>Editorial Profile</span><input value="' + attr(profile ? profile.name : "") + '" readonly></label>',
+        '    <label class="cosmos-field"><span>Channel Niche</span><input value="' + attr(profile ? (profile.content_niche || "Not set") : "") + '" readonly></label>',
+        '    <label class="cosmos-field"><span>Video Style</span><input value="' + attr(style || "Not set") + '" readonly></label>',
+        "  </div>",
+        '  <div class="cosmos-config-grid">',
+        '    <label class="cosmos-field"><span>Switch profile</span><select data-cosmos-channel>' +
+          (state.config.channels || []).map(function (channel) {
+            var selected = channel.id === state.config.activeYoutubeChannelId ? " selected" : "";
+            return '<option value="' + attr(channel.id) + '"' + selected + ">" + esc(channel.name) + "</option>";
+          }).join("") + "</select></label>",
+        '    <button type="button" class="cosmos-btn is-ghost" data-cosmos-profile-new>New profile</button>' +
+          (profile ? '<button type="button" class="cosmos-btn is-ghost" data-cosmos-profile-edit="' + attr(profile.id) + '">Edit profile</button>' : "") +
+          '<button type="button" class="cosmos-btn is-ghost" data-cosmos-edit-template="youtube">Edit template</button>',
+        "  </div>",
+        "</section>"
+      ].join("\n");
+    }
+    var rows = [];
+    rows.push(
+      '<label class="cosmos-field"><span>Ads template</span><select data-cosmos-config="ads">' +
+      templates.map(function (tpl) {
+        var selected = tpl.id === active ? " selected" : "";
+        return '<option value="' + attr(tpl.id) + '"' + selected + ">" + esc(tpl.name) + "</option>";
+      }).join("") + "</select></label>"
+    );
+    rows.push('<button type="button" class="cosmos-btn is-ghost" data-cosmos-edit-template="ads">Edit template</button>');
     return [
       '<section class="cosmos-config">',
       '  <div class="cosmos-config-head"><span>Active configuration</span><em>' + esc(template ? template.name : "No template") + "</em></div>",
       '  <div class="cosmos-config-grid">' + rows.join("") + "</div>",
-      '  <div class="cosmos-config-registration">' + (division === "ads" ? platformChip("ads") : channelChip(agent)) + "</div>",
+      '  <div class="cosmos-config-registration">' + platformChip("ads") + "</div>",
       "</section>"
     ].join("\n");
   }
@@ -933,6 +945,13 @@
 
   function configureDivisionLLM(division, body) {
     var agentId = S.state.activeAgent;
+    // The Agent/Model controls belong only to intelligence dashboards.
+    // GENESIS owns production routing and must never hit the intelligence LLM
+    // endpoint, even if a delayed DOM event arrives from a previous render.
+    if (C.isGenesis && C.isGenesis(agentId)) {
+      closeLLMMenus();
+      return Promise.resolve();
+    }
     S.llmBusy = true;
     return api("/api/cosmos/llm/" + encodeURIComponent(agentId) + "/" + division, { method: "POST", body: body })
       .then(function (payload) {
@@ -997,9 +1016,7 @@
     var statusLine = "";
     if (isAutonomous) {
       var next = info.next_run_iso ? C.formatWhen(info.next_run_iso) : "within 6h";
-      var last = info.last_run_iso ? C.formatWhen(info.last_run_iso) : "not yet";
-      statusLine = '<p class="cosmos-autonomy-status">Next autonomous run ' + esc(next) +
-        " · last " + esc(last) + " · keeps " + BOARD_SIZE + " cards</p>";
+      statusLine = '<p class="cosmos-autonomy-status">Next run ' + esc(next) + "</p>";
     }
     return [
       '<section class="cosmos-autonomy" data-cosmos-autonomy="' + division + '">',
@@ -1030,7 +1047,6 @@
         '    <div class="cosmos-composer-actions">',
         '      <button type="button" class="cosmos-btn is-primary' + (local.busy ? " is-busy" : "") + '" data-cosmos-run="' + division + '"' + disabled + ">" +
           (local.busy ? "Running…" : esc(capability.action_label || "Discover")) + "</button>",
-        '      <span class="cosmos-muted">Manual run only — the scheduler leaves this division alone.</span>',
         "    </div>",
         "  </div>"
       ].join("\n") : "",
@@ -1083,10 +1099,8 @@
     var competitors = (S.competitors && S.competitors.competitors) || [];
     return [
       '<section class="cosmos-backlog">',
-      '  <div class="cosmos-section-head"><div><h3>Research &amp; Evidence — YouTube</h3>',
-      '    <p>Analyst validations and competitor observations, migrated from YouTube Studio. Scores remain analyst estimates, never measured platform data.</p></div>',
+      '  <div class="cosmos-section-head"><div><h3>Research &amp; Evidence — YouTube</h3></div>',
       '    <span class="cosmos-count">' + esc(validations.length) + " validations</span></div>",
-      rules && rules.validation ? '<p class="cosmos-muted">Approval threshold: ' + esc(rules.validation.approval_threshold || 18) + "/" + esc(rules.validation.max_total || 25) + " — sourced criteria pass, flags trigger review.</p>" : "",
       validations.length ? '<div class="cosmos-backlog-list">' + validations.slice(0, 10).map(function (validation) {
         return [
           '<div class="cosmos-backlog-row">',
@@ -1101,12 +1115,11 @@
           "  </div>",
           "</div>"
         ].join("\n");
-      }).join("") + "</div>" : emptyBlock("No saved validations", "Validations created in research workflows are kept here with their sources."),
+      }).join("") + "</div>" : emptyBlock("No saved validations", ""),
       '  <button type="button" class="cosmos-btn is-ghost" data-cosmos-add-validation>Record a validation</button>',
       "</section>",
       '<section class="cosmos-backlog">',
-      '  <div class="cosmos-section-head"><div><h3>Competitor Intelligence</h3>',
-      '    <p>Observations are tagged observed or assumed — assumptions never become evidence.</p></div>',
+      '  <div class="cosmos-section-head"><div><h3>Competitor Intelligence</h3></div>',
       '    <span class="cosmos-count">' + esc(competitors.length) + " competitors</span></div>",
       competitors.length ? '<div class="cosmos-backlog-list">' + competitors.slice(0, 10).map(function (competitor) {
         return [
@@ -1123,7 +1136,7 @@
           "</div>",
           "</details>"
         ].join("");
-      }).join("") + "</div>" : emptyBlock("No competitors tracked", "Add a competitor to start recording observations."),
+      }).join("") + "</div>" : emptyBlock("No competitors tracked", ""),
       '  <button type="button" class="cosmos-btn is-ghost" data-cosmos-add-competitor>Add competitor</button>',
       "</section>"
     ].join("\n");
@@ -1165,18 +1178,13 @@
         : configBlock(division, agent),
       autonomyBlock(division, agent),
       '<section class="cosmos-results">',
-      '  <div class="cosmos-section-head"><div><h3>Recommendations</h3><p>' +
-        esc(division === "ads"
-          ? "Product candidates sourced for you." + (hiddenCount ? " " + hiddenCount + " without a Shopee affiliate link are not listed." : "")
-          : "Topic candidates sourced for you.") + "</p></div>",
+      '  <div class="cosmos-section-head"><div><h3>Recommendations</h3></div>',
       '    <span class="cosmos-count">' + visibleCards.length + "</span></div>",
       visibleCards.length
         ? '<div class="cosmos-craft-grid is-products">' + visibleCards.map(function (item) {
             return recommendationCard(item, division);
           }).join("\n") + "</div>"
-        : emptyBlock("No cards yet", C.autonomyMode(S.state, agent.id, division) === "autonomous"
-          ? "The agent fills this board automatically (every 6 hours) or you can switch to Override and run it now."
-          : "Switch to Autonomous, or supply a task and press " + (((agent.capabilities || {})[division] || {}).action_label || "Discover") + "."),
+        : emptyBlock("No cards yet", ""),
       "</section>",
       (division === "youtube" && agent.id === "quasar") ? quasarResearchBlock() : "",
       '<details class="cosmos-history-details">',
@@ -1184,7 +1192,7 @@
         '<span class="cosmos-count">' + executions.length + "</span></summary>",
       '  <div class="cosmos-history-body">' +
         (executions.length ? executions.map(executionRow).join("\n")
-          : emptyBlock("No runs yet", "Every run stores its model, configuration snapshot and honest result.")) + "</div>",
+          : emptyBlock("No runs yet", "")) + "</div>",
       "</details>",
       "</section>"
     ].join("\n");
@@ -1279,7 +1287,7 @@
       return;
     }
     if (S.state.loading && !S.state.initialized) {
-      host.innerHTML = '<div class="cosmos-loading"><span class="cosmos-spinner"></span><b>Loading the five agents…</b><p>Reading local configuration, executions and backlogs.</p></div>';
+      host.innerHTML = '<div class="cosmos-loading"><span class="cosmos-spinner"></span><b>Loading…</b></div>';
       icons();
       return;
     }
@@ -1630,6 +1638,108 @@
         toast("Channel registered and set active.");
         return refresh({ keepAgent: true });
       });
+    });
+  }
+
+  function nicheSuggestionHtml(suggestion) {
+    var data = suggestion || {};
+    var pillars = Array.isArray(data.content_pillars) ? data.content_pillars : [];
+    var cycle = data.content_cycle || {};
+    var phases = Array.isArray(cycle.phases) ? cycle.phases : [];
+    return [
+      '<div class="cosmos-niche-head"><b>Suggested niche</b><span class="cosmos-badge is-info">' + esc((data.domain || {}).label || "Editorial direction") + "</span></div>",
+      '<dl class="cosmos-niche-facts">',
+      '  <div><dt>Content niche</dt><dd>' + esc(data.content_niche || "") + "</dd></div>",
+      '  <div><dt>Target audience</dt><dd>' + esc(data.target_audience || "") + "</dd></div>",
+      '  <div><dt>Tagline</dt><dd>' + esc(data.tagline || "") + "</dd></div>",
+      "</dl>",
+      '<div class="cosmos-niche-section"><b>Content pillars</b><div class="cosmos-niche-pillars">' +
+        pillars.map(function (pillar) {
+          return '<span class="cosmos-niche-pillar">' + esc(pillar.label || pillar.id) + '<em>' + esc(pillar.allocation || 0) + '%</em></span>';
+        }).join("") +
+      "</div></div>",
+      '<div class="cosmos-niche-section"><b>12-week content cycle</b><p class="cosmos-niche-cycle-meta">' +
+        esc(cycle.cadence && cycle.cadence.schedule || "Repeatable weekly publishing cycle") + "</p>",
+      '<div class="cosmos-niche-phases">' + phases.map(function (phase) {
+        return '<article class="cosmos-niche-phase"><header><b>' + esc(phase.name || phase.id) + '</b><em>Weeks ' +
+          esc((phase.weeks || []).join("–")) + "</em></header><p>" + esc(phase.focus || "") + "</p></article>";
+      }).join("") + "</div></div>",
+      '<p class="cosmos-niche-meta">The profile name below is the channel identity, not the niche. Review the suggestion before applying it.</p>'
+    ].join("");
+  }
+
+  function openEditorialProfileModal(profileId) {
+    var isNew = !profileId;
+    var profile = (S.state.config.channels || []).filter(function (channel) {
+      return channel.id === profileId;
+    })[0] || null;
+    var suggestion = null;
+    var body = [
+      '<p class="cosmos-modal-note">Describe the channel you want to build. The niche suggestion is deterministic and editable; it does not alter your connected YouTube account.</p>',
+      '<div id="cosmos-modal-error" class="cosmos-error hidden"></div>',
+      '<div class="cosmos-niche-suggest">',
+      '  <div class="cosmos-niche-suggest-head"><b>Editorial profile / niche planner</b><span>Start with a plain-language prompt, then review the 12-week plan.</span></div>',
+      '  <textarea data-niche-prompt placeholder="I want to make videos about specialty coffee brewing for busy home baristas"></textarea>',
+      '  <div class="cosmos-niche-suggest-actions"><button type="button" class="cosmos-btn is-ghost" data-niche-suggest>Suggest niche</button><span class="cosmos-niche-status" data-niche-status></span></div>',
+      '  <div class="cosmos-niche-result hidden" data-niche-result></div>',
+      "</div>",
+      '<label class="cosmos-field"><span>Channel identity / profile name</span><input data-niche-profile-name value="' + attr(isNew ? "" : (profile && profile.name || "")) + '" placeholder="e.g. Home Coffee Lab"></label>',
+      '<label class="cosmos-check"><input type="checkbox" data-niche-create-profile' + (isNew ? " checked" : "") + '> Create a new editorial profile</label>'
+    ].join("\n");
+    openModal(isNew ? "New Editorial Profile" : "Edit Editorial Profile", body, "Apply niche", function () {
+      if (!suggestion) {
+        modalError("Suggest a niche first, then review it before applying.");
+        return;
+      }
+      var nameEl = document.querySelector("[data-niche-profile-name]");
+      var createEl = document.querySelector("[data-niche-create-profile]");
+      var name = nameEl ? nameEl.value.trim() : "";
+      var create = !!(createEl && createEl.checked);
+      if (create && !name) {
+        modalError("Name the channel identity before creating the profile.");
+        return;
+      }
+      return api("/api/cosmos/editorial/niche/apply", {
+        method: "POST",
+        body: {
+          channel_id: create ? null : profileId,
+          suggestion: suggestion,
+          profile_name: name,
+          create_profile: create,
+          activate: true
+        }
+      }).then(function (data) {
+        S.editorialSuggestion = null;
+        S.state.notice = { tone: "ok", title: "Editorial profile saved", body: (data && data.note) || "The active editorial profile now carries the reviewed niche." };
+        toast("Editorial profile saved.");
+        return refresh({ keepAgent: true });
+      });
+    });
+    var suggestButton = document.querySelector("[data-niche-suggest]");
+    if (suggestButton) suggestButton.addEventListener("click", function () {
+      var promptEl = document.querySelector("[data-niche-prompt]");
+      var statusEl = document.querySelector("[data-niche-status]");
+      var resultEl = document.querySelector("[data-niche-result]");
+      var prompt = promptEl ? promptEl.value.trim() : "";
+      if (!prompt) {
+        modalError("Describe the niche you want in a sentence or two.");
+        return;
+      }
+      suggestButton.disabled = true;
+      if (statusEl) statusEl.textContent = "Analyzing prompt…";
+      api("/api/cosmos/editorial/niche/suggest?prompt=" + encodeURIComponent(prompt) +
+        (profileId ? "&channel_id=" + encodeURIComponent(profileId) : ""))
+        .then(function (data) {
+          suggestion = data;
+          S.editorialSuggestion = data;
+          if (resultEl) {
+            resultEl.innerHTML = nicheSuggestionHtml(data);
+            resultEl.classList.remove("hidden");
+          }
+          if (statusEl) statusEl.textContent = "Suggestion ready to review.";
+        })
+        .catch(function (err) { modalError(err.message || String(err)); if (statusEl) statusEl.textContent = ""; })
+        .then(function () { suggestButton.disabled = false; });
     });
   }
 
@@ -2216,6 +2326,9 @@
         var modeButton = button.getAttribute("data-cosmos-mode");
         if (modeButton) return setAutonomyMode(button.getAttribute("data-cosmos-division"), modeButton);
         if (button.hasAttribute("data-cosmos-platform-shopee")) return openShopeeModal();
+        if (button.hasAttribute("data-cosmos-profile-new")) return openEditorialProfileModal(null);
+        var profileEdit = button.getAttribute("data-cosmos-profile-edit");
+        if (profileEdit) return openEditorialProfileModal(profileEdit);
         if (button.hasAttribute("data-cosmos-channel-switch")) return openSwitchChannelModal();
         if (button.hasAttribute("data-cosmos-channel-register")) return openChannelRegisterModal();
         if (button.hasAttribute("data-cosmos-youtube-link")) return openSwitchChannelModal();
@@ -2330,6 +2443,8 @@
     closeModal: closeModal
   };
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
+  // Initialization is lazy: app.js calls window.Cosmos.refresh() when the
+  // COSMOS view actually becomes active. Eagerly loading at script-eval time
+  // fetched overview + channels + the active agent even when the user landed
+  // on another view (and double-fetched at boot when COSMOS was active).
 })();

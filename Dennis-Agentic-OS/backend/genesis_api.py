@@ -15,7 +15,12 @@ from . import genesis
 from . import genesis_publish as publish_service
 from . import genesis_render as render_service
 from . import genesis_store as store
+from . import genesis_style_clone as style_clone
+from . import genesis_webgl_render as webgl_service
 from . import studio_workspaces
+from . import youtube_common as youtube_common
+from . import youtube_production
+from . import youtube_script_projects
 
 PREFIX = "/api/cosmos/genesis"
 
@@ -33,6 +38,10 @@ def _fail(exc):
     if isinstance(exc, publish_service.PublishError):
         return exc.status if 400 <= exc.status <= 599 else 400, {"error": exc.message, "code": exc.code}
     if isinstance(exc, studio_workspaces.WorkspaceError):
+        return exc.status if 400 <= exc.status <= 599 else 400, {"error": exc.message, "code": exc.code}
+    if isinstance(exc, youtube_common.YoutubeError):
+        return exc.status if 400 <= exc.status <= 599 else 400, {"error": exc.message, "code": exc.code}
+    if isinstance(exc, youtube_production.ProductionError):
         return exc.status if 400 <= exc.status <= 599 else 400, {"error": exc.message, "code": exc.code}
     return 500, {"error": common.clean_text(str(exc), "Error", 500) or "genesis_error", "code": "genesis_error"}
 
@@ -78,6 +87,25 @@ def _get(parts, query):
             query=_query(query, "q"),
         )
 
+    if parts[0] == "drafts":
+        try:
+            from . import script_auto
+
+            script_auto.recover_stale()  # heal entries left by an old process
+        except Exception:
+            pass
+        if len(parts) == 1:
+            return 200, genesis.drafts(
+                division=_query(query, "division"),
+                query=_query(query, "q"),
+            )
+        return 404, {"error": "Not found.", "code": "not_found"}
+
+    if parts[0] == "script-providers":
+        if len(parts) == 1:
+            return 200, {"providers": youtube_script_projects.providers()}
+        return 404, {"error": "Not found.", "code": "not_found"}
+
     if parts[0] == "projects":
         if len(parts) == 1:
             return 200, {
@@ -118,6 +146,23 @@ def _get(parts, query):
 
     if parts[0] == "render-engine":
         return 200, {"engine": render_service.availability()}
+
+    if parts[0] == "production-readiness":
+        return 200, webgl_service.readiness()
+
+    if parts[0] == "youtube-production":
+        sub = parts[1] if len(parts) > 1 else "status"
+        if sub == "status":
+            return 200, youtube_production.tool_status()
+        if sub == "skills":
+            return 200, youtube_production.list_production_skills()
+        if sub == "profiles":
+            return 200, youtube_production.list_profiles()
+        if sub == "readiness":
+            return 200, webgl_service.readiness()
+        if sub == "clone-style":
+            return 201, style_clone.clone_style(body)
+        return 404, {"error": "Not found.", "code": "not_found"}
 
     if parts[0] == "publications":
         if len(parts) == 1:
@@ -167,14 +212,17 @@ def _get(parts, query):
 
 def overview():
     counts = genesis.overview_counts()
-    projects = genesis.list_projects(limit=12)
-    renders = store.list_renders(limit=12)
-    publications = store.list_publications(limit=12)
+    projects = genesis.list_projects(limit=100)
+    renders = store.list_renders(limit=100)
+    publications = store.list_publications(limit=100)
+    draft_data = genesis.drafts()
     return {
         "counts": counts,
         "projects": projects,
         "renders": renders,
         "publications": publications,
+        "drafts": draft_data["drafts"],
+        "script_providers": youtube_script_projects.providers(),
         "engine": render_service.availability(),
         "destinations": publish_service.destinations().get("destinations"),
     }
@@ -184,6 +232,16 @@ def overview():
 # POST
 # ---------------------------------------------------------------------------
 def _post(parts, body, query):
+    if parts[0] == "drafts" and len(parts) == 3 and parts[2] == "script":
+        result = youtube_script_projects.generate_script_project(
+            parts[1],
+            body.get("provider"),
+            channel_id=body.get("channel_id") or _query(query, "channel_id"),
+            model=body.get("model"),
+            target_duration_min=body.get("target_duration_min"),
+        )
+        return 201, {"ok": True, **result}
+
     if parts[0] == "projects":
         if len(parts) == 1:
             return 201, {"project": genesis.create_project(body)}
@@ -205,6 +263,77 @@ def _post(parts, body, query):
 
     if parts[0] == "renders" and len(parts) == 3 and parts[2] == "cancel":
         return 200, {"render": render_service.cancel_render(parts[1])}
+
+    if parts[0] == "youtube-production" and len(parts) == 2:
+        action = parts[1]
+        if action == "camera-plan":
+            return 200, {"camera_keys": youtube_production.build_camera_plan(
+                moves=body.get("moves"), aspect_ratio=str(body.get("aspect_ratio") or "16:9"))}
+        if action == "voiceover":
+            return 200, youtube_production.generate_voiceover(
+                text=str(body.get("text") or ""),
+                voice=str(body.get("voice") or "en-US-AndrewMultilingualNeural"),
+                rate=str(body.get("rate") or "+0%"),
+                pitch=str(body.get("pitch") or "+0Hz"),
+                words_per_cue=int(body.get("words_per_cue") or 6),
+                out_dir=body.get("out_dir"),
+            )
+        if action == "reference-analyze":
+            return 200, youtube_production.analyze_reference(
+                source=str(body.get("source") or ""),
+                project_id=body.get("project_id"),
+                download=bool(body.get("download", False)),
+                max_seconds=int(body.get("max_seconds") or 120),
+                scene_threshold=float(body.get("scene_threshold") or 0.32),
+            )
+        if action == "webapp-test":
+            return 200, youtube_production.run_webapp_test(
+                web_dir=body.get("web_dir"),
+                width=int(body.get("width") or 1920),
+                height=int(body.get("height") or 1080),
+                fps=int(body.get("fps") or 30),
+                beats=str(body.get("beats") or "0,30,60"),
+                screenshots_dir=body.get("screenshots_dir"),
+                check_vite_dir=str(body.get("check_vite_dir") or ""),
+            )
+        if action == "render":
+            return 200, youtube_production.render_scene(
+                web_dir=body.get("web_dir"),
+                out_dir=body.get("out_dir"),
+                frames=str(body.get("frames") or "0-89"),
+                width=int(body.get("width") or 1920),
+                height=int(body.get("height") or 1080),
+                fps=int(body.get("fps") or 30),
+                quality=float(body.get("quality") or 0.90),
+                resume=bool(body.get("resume", True)),
+            )
+        if action == "assemble":
+            return 200, youtube_production.assemble_video(
+                frames_dir=str(body.get("frames_dir") or ""),
+                out_path=str(body.get("out_path") or ""),
+                width=int(body.get("width") or 1920),
+                height=int(body.get("height") or 1080),
+                fps=int(body.get("fps") or 30),
+                voiceover=str(body.get("voiceover") or ""),
+                sfx=str(body.get("sfx") or ""),
+                music=str(body.get("music") or ""),
+                srt=str(body.get("srt") or ""),
+                lufs=float(body.get("lufs") or -14.0),
+                cleanup_frames=bool(body.get("cleanup_frames", False)),
+            )
+        if action == "qa":
+            return 200, youtube_production.run_video_qa(
+                video_path=str(body.get("video_path") or ""),
+                out_dir=str(body.get("out_dir") or ""),
+                expected_width=int(body.get("expected_width") or 0),
+                expected_height=int(body.get("expected_height") or 0),
+                expected_fps=float(body.get("expected_fps") or 0.0),
+                srt=str(body.get("srt") or ""),
+                target_lufs=float(body.get("target_lufs") or -14.0),
+            )
+        if action == "pipeline":
+            return 201, youtube_production.run_pipeline(body)
+        return 404, {"error": "Not found.", "code": "not_found"}
 
     if parts[0] == "publications" and len(parts) == 3:
         if parts[2] == "retry":

@@ -77,9 +77,9 @@ ok("merges overview without losing agent-local composer state", () => {
     agents: [{ id: "andromeda", name: "ANDROMEDA" }, { id: "polaris", name: "POLARIS" }],
     config: {
       ads_templates: [{ id: "womens-apparel", name: "Women's Apparel" }],
-      youtube_templates: [{ id: "educational-video", name: "Educational Video" }],
+      youtube_templates: [{ id: "video-vox-editorial-explainer", name: "Vox — Editorial Mixed-Media & Data Explainer" }],
       active_ads_template_id: "womens-apparel",
-      active_youtube_template_id: "educational-video",
+      active_youtube_template_id: "video-vox-editorial-explainer",
       active_youtube_channel_id: "ytch_1"
     },
     channels: [{ id: "ytch_1", name: "Test Channel" }],
@@ -110,53 +110,44 @@ ok("projects live YouTube channel identity for every agent", () => {
     }
   });
   const agent = { id: "polaris", divisions: { youtube: { title: "YouTube Intelligence" } } };
-  assert.strictEqual(Cosmos.divisionDisplayTitle(state, "youtube", agent), "Dennis Channel");
+  // The division title mirrors the selected editorial profile, not the live
+  // identity. With no saved profile the header asks for a selection.
+  assert.strictEqual(Cosmos.divisionDisplayTitle(state, "youtube", agent), "Select a profile");
   assert.strictEqual(Cosmos.divisionDisplayTitle(state, "ads", agent), "Ads Intelligence");
   Cosmos.mergeYoutubeChannel(state, { status: "not_connected", error: "session not linked" });
-  assert.strictEqual(Cosmos.divisionDisplayTitle(state, "youtube", agent), "YouTube Intelligence");
+  assert.strictEqual(Cosmos.divisionDisplayTitle(state, "youtube", agent), "Select a profile");
   assert.strictEqual(Cosmos.youtubeChannelStatusLabel(state), "Not connected");
   assert.strictEqual(Cosmos.youtubeChannel(state).avatar_url, null);
 });
 
-ok("saved-channel rows keep the live status and reflect the switched channel", () => {
+ok("the YouTube division title mirrors the selected editorial profile", () => {
   const state = Cosmos.emptyState();
   Cosmos.mergeOverview(state, {
     agents: [{ id: "andromeda", name: "ANDROMEDA" }],
+    config: { active_youtube_channel_id: "ytch_2" },
+    channels: [
+      { id: "ytch_1", name: "First Channel", content_niche: "Tech" },
+      { id: "ytch_2", name: "MANOSA, DENNIS M.", content_niche: "Finance" }
+    ],
     youtube_channel: {
       status: "connected",
       id: "UCnnEJ6CejkxDS0hxZHGFcvQ",
-      name: "MANOSA, DENNIS M.",
+      name: "Live OAuth Name",
       handle: "@manosadennism.8883"
     }
   });
-  // A Switch Channel directory row has identity fields but no live `status`.
-  Cosmos.mergeYoutubeChannel(state, {
-    id: "composio:UCnnEJ6CejkxDS0hxZHGFcvQ",
-    channel_id: "UCnnEJ6CejkxDS0hxZHGFcvQ",
-    name: "MANOSA, DENNIS M.",
-    handle: "@manosadennism.8883",
-    avatar_url: null,
-    provider: "composio",
-    provider_label: "Composio connector",
-    connection_id: "ca_-ma0DxidfbfK",
-    active: true
-  });
-  assert.strictEqual(Cosmos.youtubeChannel(state).status, "connected",
-    "a saved channel must not reset the live status to unknown");
-  assert.strictEqual(Cosmos.youtubeChannelStatusLabel(state), "Connected");
   const agent = { id: "andromeda", divisions: { youtube: { title: "YouTube Intelligence" } } };
+  // The active profile (ytch_2) wins — not channels[0] and not the live name.
+  assert.strictEqual(Cosmos.activeEditorialProfile(state).id, "ytch_2");
   assert.strictEqual(Cosmos.divisionDisplayTitle(state, "youtube", agent), "MANOSA, DENNIS M.");
 
-  // Switching to another saved channel updates the identity, not the status.
-  Cosmos.mergeYoutubeChannel(state, {
-    id: "composio:UCLive",
-    channel_id: "UCLive",
-    name: "Dennis Channel",
-    handle: "@dennis",
-    active: true
-  });
-  assert.strictEqual(Cosmos.youtubeChannelStatusLabel(state), "Connected");
-  assert.strictEqual(Cosmos.divisionDisplayTitle(state, "youtube", agent), "Dennis Channel");
+  // Without an active id the first saved profile is shown.
+  state.config.activeYoutubeChannelId = null;
+  assert.strictEqual(Cosmos.divisionDisplayTitle(state, "youtube", agent), "First Channel");
+
+  // With no profiles at all the header asks for a selection.
+  state.config.channels = [];
+  assert.strictEqual(Cosmos.divisionDisplayTitle(state, "youtube", agent), "Select a profile");
 });
 
 ok("configuration helpers pick the right template list", () => {
@@ -165,14 +156,14 @@ ok("configuration helpers pick the right template list", () => {
     agents: [],
     config: {
       ads_templates: [{ id: "home-living", name: "Home & Living" }],
-      youtube_templates: [{ id: "faceless-youtube", name: "Faceless YouTube" }],
+      youtube_templates: [{ id: "video-fern-3d-noir-documentary", name: "Fern — 3D Noir Investigative Documentary" }],
       active_ads_template_id: "home-living",
-      active_youtube_template_id: "faceless-youtube"
+      active_youtube_template_id: "video-fern-3d-noir-documentary"
     }
   });
   assert.strictEqual(Cosmos.activeTemplateId(state, "ads"), "home-living");
-  assert.strictEqual(Cosmos.activeTemplateId(state, "youtube"), "faceless-youtube");
-  assert.strictEqual(Cosmos.templatesFor(state, "youtube")[0].id, "faceless-youtube");
+  assert.strictEqual(Cosmos.activeTemplateId(state, "youtube"), "video-fern-3d-noir-documentary");
+  assert.strictEqual(Cosmos.templatesFor(state, "youtube")[0].id, "video-fern-3d-noir-documentary");
   assert.strictEqual(Cosmos.templateById(state, "ads", "home-living").name, "Home & Living");
   assert.strictEqual(Cosmos.templateById(state, "ads", "missing"), null);
   Cosmos.applyConfig(state, { active_ads_template_id: "home-living" });

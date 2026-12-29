@@ -494,7 +494,23 @@
     host.innerHTML = template();
     bind(host);
     icons();
-    refresh();
+    // The panel lives inside the hidden Settings view. The provider/session
+    // probe is expensive (live Composio call), so wait until the owner
+    // actually opens the view instead of paying for it at boot.
+    if (host.offsetParent !== null) {
+      refresh();
+      return;
+    }
+    if (window.IntersectionObserver) {
+      var observer = new IntersectionObserver(function (entries) {
+        if (!entries.some(function (entry) { return entry.isIntersecting; })) return;
+        observer.disconnect();
+        refresh();
+      }, { threshold: 0.01 });
+      observer.observe(host);
+    } else {
+      refresh();
+    }
   }
 
   if (document.readyState === 'loading') {

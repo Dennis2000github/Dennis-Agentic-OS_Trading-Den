@@ -87,6 +87,11 @@ def _route(method, parts, query, body):
     if head == "styles":
         return _route_styles(method, parts[1:], query, body)
 
+    # -- Vault skills created from Format Library reference videos ------------
+    if head == "reference-skills":
+        skills = ads_references.list_skills()
+        return 200, {"skills": skills, "count": len(skills)}
+
     # -- formats ----------------------------------------------------------------
     if head == "formats":
         return _route_formats(method, parts[1:], query, body)
@@ -431,6 +436,8 @@ def _route_references(method, parts, query, body):
             _body(body, "note"),
             _body(body, "recommendation_id"),
         )
+    if parts[1] == "audio" and method == "POST":
+        return 200, ads_references.set_audio_mode(ref_id, _body(body, "audio_mode"))
     raise AdsApiError("Unknown reference route.", "not_found", 404)
 
 
@@ -486,6 +493,10 @@ def _route_recommendations(method, parts, query, body):
         except Exception:
             pass
         return 200, result
+    if sub == "production-progress" and method == "GET":
+        return 200, ads_recommendations.production_progress(rec_id)
+    if sub == "production-cancel" and method == "POST":
+        return 200, ads_recommendations.cancel_production(rec_id)
     if sub == "production":
         if method == "GET":
             # The production review screen payload (nothing runs).

@@ -59,6 +59,12 @@ PROVIDERS = {
         "field_labels": {"api_key": "Gemini API key"},
         "env": {"api_key": ("GEMINI_API_KEY", "GOOGLE_API_KEY")},
     },
+    "huggingface_video": {
+        "label": "Hugging Face (free video)",
+        "fields": ("token",),
+        "field_labels": {"token": "HF access token"},
+        "env": {"token": ("HF_TOKEN", "HUGGINGFACE_TOKEN")},
+    },
     "minimax": {
         "label": "MiniMax / Hailuo",
         "fields": ("api_key",),

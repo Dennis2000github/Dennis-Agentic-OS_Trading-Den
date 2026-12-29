@@ -37,7 +37,9 @@ class HermesGalaxy {
     }
     this.initAudioAndVoice();
     this.bindPushToTalk();
-    this.initTtsBridge();
+    // initTtsBridge() is loaded lazily (jarvisDashboard boot / JarvisOs
+    // settings refresh) so its tts/config + tts/status fetches don't run
+    // when the owner lands on a different OS view.
   }
 
   // -----------------------------------------------------------------------
@@ -821,8 +823,10 @@ class HermesGalaxy {
   // 4b. CENTRALIZED TTS BRIDGE (Kokoro default) & VOICE CONTROLS
   // -----------------------------------------------------------------------
   initTtsBridge() {
+    if (this._ttsBridgeReady) return;
     const tts = window.DennisTTS;
     if (!tts) return;
+    this._ttsBridgeReady = true;
 
     tts.getConfig().then((config) => {
       this.ttsConfig = config || {};

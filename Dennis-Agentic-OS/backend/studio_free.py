@@ -42,8 +42,17 @@ GEMINI_IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-2.5-flash-image-preview
 #: Veo video models (Google Flow's engine) — fast first.
 VIDEO_ENGINES = (
     {
+        "id": "local-kinetic",
+        "label": "Local kinetic render (Chrome + ffmpeg · always free)",
+        "mode_label": "script scene → motion-graphics clip, zero external dependency",
+        "durations": [2, 4, 5, 6, 8],
+        "resolutions": ["720p", "1080p"],
+        "aspect_ratios": ["16:9", "9:16"],
+        "accepts_image": False,
+    },
+    {
         "id": "veo-3.0-fast-generate-001",
-        "label": "Veo 3 Fast (Google AI)",
+        "label": "Veo 3 Fast (Google Flow · free)",
         "mode_label": "text/image → video with audio",
         "durations": [4, 6, 8],
         "resolutions": ["720p", "1080p"],
@@ -52,7 +61,7 @@ VIDEO_ENGINES = (
     },
     {
         "id": "veo-3.0-generate-001",
-        "label": "Veo 3 Quality (Google AI)",
+        "label": "Veo 3 Quality (Google Flow · free)",
         "mode_label": "text/image → video with audio",
         "durations": [8],
         "resolutions": ["720p", "1080p"],
@@ -61,12 +70,30 @@ VIDEO_ENGINES = (
     },
     {
         "id": "veo-2.0-generate-001",
-        "label": "Veo 2 (Google AI)",
+        "label": "Veo 2 (Google Flow · free)",
         "mode_label": "text/image → video",
         "durations": [5, 6, 8],
         "resolutions": ["720p"],
         "aspect_ratios": ["16:9", "9:16"],
         "accepts_image": True,
+    },
+    {
+        "id": "veo-3.1-fast-generate-preview",
+        "label": "Veo 3.1 Fast (Google Flow · preview)",
+        "mode_label": "text/image → video with audio",
+        "durations": [4, 6, 8],
+        "resolutions": ["720p", "1080p"],
+        "aspect_ratios": ["16:9", "9:16"],
+        "accepts_image": True,
+    },
+    {
+        "id": "hf-wan2.1-t2v",
+        "label": "Wan 2.1 1.3B (Hugging Face free)",
+        "mode_label": "text → video · ~5s clips (free HF token)",
+        "durations": [5],
+        "resolutions": ["480p"],
+        "aspect_ratios": ["16:9", "9:16"],
+        "accepts_image": False,
     },
 )
 
@@ -74,7 +101,7 @@ IMAGE_ENGINES = (
     {
         "id": "auto",
         "label": "Auto (recommended)",
-        "mode_label": "Google when a key exists, Pollinations otherwise",
+        "mode_label": "Gemini → Pollinations → Hugging Face, whichever works",
         "needs_key": False,
         "accepts_references": True,
     },
@@ -86,9 +113,16 @@ IMAGE_ENGINES = (
         "accepts_references": True,
     },
     {
+        "id": "hf-flux-schnell",
+        "label": "FLUX.1 schnell (Hugging Face free)",
+        "mode_label": "text → image (free HF token, monthly credits)",
+        "needs_key": True,
+        "accepts_references": False,
+    },
+    {
         "id": "pollinations-flux",
-        "label": "Pollinations Flux (free, no key)",
-        "mode_label": "text → image; edits need public reference URLs",
+        "label": "Pollinations Flux (credit-gated)",
+        "mode_label": "text → image; Pollen balance required",
         "needs_key": False,
         "accepts_references": False,
     },
@@ -152,6 +186,91 @@ def delete_google_key():
     return secrets.delete("google_veo")
 
 
+# ---------------------------------------------------------------------------
+# Hugging Face (free tier — a free token from huggingface.co/settings/tokens)
+# ---------------------------------------------------------------------------
+HF_T2V_MODEL = "Wan-AI/Wan2.1-T2V-1.3B"
+
+
+def hf_token():
+    values, _source = secrets.get("huggingface_video")
+    return (values or {}).get("token") or ""
+
+
+def hf_available():
+    return bool(hf_token())
+
+
+def save_hf_token(token):
+    token = str(token or "").strip()
+    if not token:
+        raise FreeError("missing_key", "Paste your Hugging Face access token first.")
+    return secrets.set_values("huggingface_video", {"token": token})
+
+
+def delete_hf_token():
+    return secrets.delete("huggingface_video")
+
+
+def hf_generate(prompt, aspect_ratio="16:9", seconds=5, timeout_seconds=600):
+    """Generate a short video with Wan 2.1 through HF's free serverless API.
+
+    Returns ``(data, content_type)``. The serverless endpoint blocks until
+    the clip is ready (or the model is still loading → HTTP 503 with
+    ``estimated_time`` — retried until the deadline).
+    """
+    import urllib.request
+
+    token = hf_token()
+    if not token:
+        raise FreeError(
+            "missing_key",
+            "Hugging Face video needs a free access token (Provider Setup — "
+            "huggingface.co/settings/tokens, 'Read' is enough).",
+        )
+    model = HF_T2V_MODEL
+    url = "https://router.huggingface.co/hf-inference/models/%s" % model
+    body = json.dumps({
+        "inputs": str(prompt or "")[:2000],
+        "parameters": {
+            "num_frames": 81,  # ~5s at 16fps — the model's native clip length
+        },
+    }).encode("utf-8")
+    deadline = time.time() + max(120, int(timeout_seconds))
+    attempt = 0
+    while True:
+        attempt += 1
+        request = urllib.request.Request(url, data=body, method="POST", headers={
+            "Authorization": "Bearer %s" % token,
+            "Content-Type": "application/json",
+            "Accept": "video/mp4, application/json",
+        })
+        try:
+            response = urllib.request.urlopen(request, timeout=120)
+            data = response.read()
+            content_type = (response.headers.get("Content-Type") or "video/mp4").split(";", 1)[0]
+            if content_type.startswith("video/"):
+                return data, content_type
+            raise FreeError("no_output", "Hugging Face returned no video.", 502)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            # 503 = model cold-loading → wait and retry until the deadline.
+            if exc.code in (503, 202) and time.time() < deadline:
+                time.sleep(min(30, 5 * attempt))
+                continue
+            raise FreeError("provider_error",
+                            "Hugging Face video failed (HTTP %s): %s" % (exc.code, detail), 502)
+        except (urllib.error.URLError, OSError) as exc:
+            if time.time() < deadline:
+                time.sleep(min(30, 5 * attempt))
+                continue
+            raise FreeError("network_error", "Could not reach Hugging Face: %s" % exc, 502)
+
+
 def test_google_key():
     key = google_api_key()
     if not key:
@@ -184,6 +303,7 @@ def test_google_key():
 def capabilities():
     return {
         "google": google_available(),
+        "huggingface": hf_available(),
         "image_engines": [dict(engine) for engine in IMAGE_ENGINES],
         "video_engines": [dict(engine) for engine in VIDEO_ENGINES],
         "limits": {"image_bytes": _MAX_IMAGE_BYTES, "video_bytes": _MAX_VIDEO_BYTES},
@@ -466,6 +586,23 @@ def job_status(job_id):
     return _job_public(job)
 
 
+def cancel_job(job_id, reason="Cancelled."):
+    """Best-effort cancel for a queued/running free job.
+
+    The provider request itself cannot be recalled mid-flight, so the worker
+    drops its outputs when it returns and the job reports failed with the
+    cancellation reason — it never pretends the media was wanted.
+    """
+    with _lock:
+        job = _JOBS.get(str(job_id))
+        if not job or job.get("state") in ("succeeded", "failed"):
+            return False
+        job["cancel_requested"] = True
+        job["error"] = {"code": "cancelled", "message": str(reason)[:200]}
+    _set_state(str(job_id), "failed", {"code": "cancelled", "message": str(reason)[:200]})
+    return True
+
+
 def _set_state(job_id, state, error=None):
     with _lock:
         job = _JOBS.get(job_id)
@@ -485,12 +622,74 @@ def _worker(job_id, plan):
         with _lock:
             job = _JOBS.get(job_id)
             if job:
+                if job.get("cancel_requested"):
+                    # Cancelled while generating: drop the outputs instead of
+                    # reporting success for media nobody will use.
+                    job["outputs"] = []
+                    job["state"] = "failed"
+                    if not isinstance(job.get("error"), dict):
+                        job["error"] = {"code": "cancelled", "message": "Cancelled."}
+                    return
                 job["outputs"] = outputs
                 job["state"] = "succeeded"
     except FreeError as exc:
         _set_state(job_id, "failed", {"code": exc.code, "message": exc.message})
     except Exception as exc:  # pragma: no cover — defensive worker guard
         _set_state(job_id, "failed", {"code": "engine_error", "message": str(exc)[:300]})
+
+
+def hf_image(prompt, timeout_seconds=300):
+    """Generate an image with FLUX.1 schnell on HF's free serverless API.
+
+    Returns ``(data, content_type)``. 503 cold-starts are retried until the
+    deadline. FLUX.1 schnell is 4-step by design — fast and credit-cheap.
+    """
+    import urllib.request
+
+    token = hf_token()
+    if not token:
+        raise FreeError(
+            "missing_key",
+            "Hugging Face image needs a free access token (Provider Setup — "
+            "huggingface.co/settings/tokens, 'Read' is enough).",
+        )
+    url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+    body = json.dumps({
+        "inputs": str(prompt or "")[:2000],
+        "parameters": {"num_inference_steps": 4},
+    }).encode("utf-8")
+    deadline = time.time() + max(120, int(timeout_seconds))
+    attempt = 0
+    while True:
+        attempt += 1
+        request = urllib.request.Request(url, data=body, method="POST", headers={
+            "Authorization": "Bearer %s" % token,
+            "Content-Type": "application/json",
+            "Accept": "image/jpeg, image/png, application/json",
+        })
+        try:
+            response = urllib.request.urlopen(request, timeout=120)
+            data = response.read()
+            content_type = (response.headers.get("Content-Type") or "image/jpeg").split(";", 1)[0]
+            if content_type.startswith("image/"):
+                return data, content_type
+            raise FreeError("no_output", "Hugging Face returned no image.", 502)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            if exc.code in (503, 202) and time.time() < deadline:
+                time.sleep(min(30, 5 * attempt))
+                continue
+            raise FreeError("provider_error",
+                            "Hugging Face image failed (HTTP %s): %s" % (exc.code, detail), 502)
+        except (urllib.error.URLError, OSError) as exc:
+            if time.time() < deadline:
+                time.sleep(min(30, 5 * attempt))
+                continue
+            raise FreeError("network_error", "Could not reach Hugging Face: %s" % exc, 502)
 
 
 def _run_image(plan, job_id):
@@ -500,6 +699,11 @@ def _run_image(plan, job_id):
 
     # "auto" honors its documented contract: Google Gemini when a key exists
     # (reference-conditioned edits work), Pollinations otherwise.
+    requested_engine = engine
+    if engine == "hf-flux-schnell":
+        data, content_type = hf_image(prompt)
+        output = _store(data, content_type, "image", "ads-image.jpg", job_id)
+        return [output]
     if engine == "auto" and google_available():
         engine = "google"
 
@@ -510,9 +714,22 @@ def _run_image(plan, job_id):
                 "Gemini Image needs a free Google AI key (Provider Setup) — "
                 "or switch the image engine to Pollinations.",
             )
-        data, content_type = gemini_image(prompt, refs)
-        output = _store(data, content_type, "image", "ads-image.png", job_id)
-        return [output]
+        try:
+            data, content_type = gemini_image(prompt, refs)
+            output = _store(data, content_type, "image", "ads-image.png", job_id)
+            return [output]
+        except FreeError as exc:
+            # The production loop must survive a dead image quota: when the
+            # owner left the engine on "auto", fall back to the keyless
+            # engine (prompt-only — the character/product references cannot
+            # be inlined without Gemini) instead of failing the whole render.
+            if requested_engine != "auto" or exc.code != "rate_limited":
+                raise
+            prompt = (prompt +
+                      " Plain product photo, honest studio look (generated "
+                      "without references — the Google image quota was "
+                      "exhausted).")[:2000]
+            refs = []
 
     # Pollinations family (keyless), or auto without a Google key.
     public_refs = [url for url in refs if _public_url(url)
@@ -527,43 +744,150 @@ def _run_image(plan, job_id):
     if public_refs:
         model = POLLINATIONS_EDIT_MODEL  # edits always use the edit-capable model
     url = pollinations_url(prompt, plan.get("aspect_ratio"), model, public_refs)
-    data, content_type = _fetch_bytes(url, _MAX_IMAGE_BYTES)
-    if not content_type.startswith("image/"):
-        raise FreeError("no_output", "Pollinations returned no image.", 502)
-    output = _store(data, content_type, "image", "ads-image.jpg", job_id)
-    return [output]
+    try:
+        data, content_type = _fetch_bytes(url, _MAX_IMAGE_BYTES)
+        if not content_type.startswith("image/"):
+            raise FreeError("no_output", "Pollinations returned no image.", 502)
+        output = _store(data, content_type, "image", "ads-image.jpg", job_id)
+        return [output]
+    except Exception as pollinations_exc:
+        # Pollinations is credit-gated now (HTTP 402) — the last resort on
+        # "auto" is Hugging Face (free token), then the honest error.
+        if requested_engine == "auto" and hf_available():
+            data, content_type = hf_image(prompt)
+            output = _store(data, content_type, "image", "ads-image.jpg", job_id)
+            return [output]
+        if isinstance(pollinations_exc, FreeError):
+            raise
+        raise FreeError("provider_error",
+                        "Pollinations failed: %s" % pollinations_exc, 502) from pollinations_exc
+
+
+def available_veo_models():
+    """Veo model ids that are actually live for the stored Google key.
+
+    Veo engine ids are versioned and Google retires them (`veo-3.0-fast-
+    generate-001` began returning "is not found for API version"), so the
+    video chain resolves against the live `/models` list instead of a
+    hardcoded id. Returns [] when the key is missing or lists no Veo.
+    """
+    try:
+        from . import cosmos_model_sources
+
+        gemini = cosmos_model_sources.gemini_api_status(probe=False)
+    except Exception:
+        return []
+    if not gemini.get("available"):
+        return []
+    return [m["id"] for m in gemini.get("models") or []
+            if str(m.get("id") or "").startswith("veo")]
 
 
 def _run_video(plan, job_id):
-    if not google_available():
-        raise FreeError(
-            "missing_key",
-            "Free video generation runs on Google Veo — add your free Google AI key "
-            "in Provider Setup (aistudio.google.com → Get API key).",
+    """Free-first video chain — mirrors the text framework router.
+
+    Resolution order: the scene's requested engine if it is actually live →
+    the newest live Veo (free Google key) → the **local kinetic renderer**
+    (headless Chrome + ffmpeg, always available, zero external dependency) →
+    Hugging Face Wan 2.1 (free token; currently dead upstream — hf-inference
+    dropped text-to-video and provider routes need a billing card). Retired
+    engines (the historical failure: `veo-3.0-fast-generate-001 is not found`)
+    fall through instead of failing the render. Every attempt is recorded;
+    the honest error lists them all.
+    """
+    requested = plan.get("engine") or ""
+    known = {engine["id"] for engine in VIDEO_ENGINES}
+    attempts = []
+
+    def _local_kinetic():
+        from . import kinetic_render
+
+        data, content_type = kinetic_render.render_kinetic_clip(
+            plan.get("prompt") or "",
+            aspect=plan.get("aspect_ratio") or "16:9",
+            seconds=int(plan.get("duration") or 5),
         )
-    engine_id = plan.get("engine") or VIDEO_ENGINES[0]["id"]
-    if not any(engine["id"] == engine_id for engine in VIDEO_ENGINES):
-        engine_id = VIDEO_ENGINES[0]["id"]
-    refs = [url for url in (plan.get("image_urls") or []) if url]
-    operation = veo_submit(engine_id, plan.get("prompt") or "",
-                           image=refs[0] if refs else None,
-                           aspect=plan.get("aspect_ratio") or "16:9",
-                           duration=plan.get("duration"))
-    deadline = time.time() + 15 * 60
-    while time.time() < deadline:
-        time.sleep(8)
-        done, video_uri, error = veo_poll(operation)
-        if error:
-            raise FreeError("provider_error", error, 502)
-        if done and video_uri:
-            data, content_type = veo_download(video_uri)
-            if len(data) > _MAX_VIDEO_BYTES:
-                raise FreeError("output_too_large", "The video exceeds 200 MB.", 502)
-            output = _store(data, content_type, "video", "ads-video.mp4", job_id)
-            return [output]
-        if done:
-            raise FreeError("no_output", "Veo finished without a video.", 502)
-    raise FreeError("timeout", "Veo took longer than 15 minutes.", 504)
+        if len(data) > _MAX_VIDEO_BYTES:
+            raise FreeError("output_too_large", "The video exceeds 200 MB.", 502)
+        output = _store(data, content_type, "video", "kinetic-clip.mp4", job_id)
+        output["engine"] = "local-kinetic"
+        return [output]
+
+    def _hf_video():
+        data, content_type = hf_generate(plan.get("prompt") or "",
+                                         aspect_ratio=plan.get("aspect_ratio") or "16:9",
+                                         seconds=int(plan.get("duration") or 5))
+        if len(data) > _MAX_VIDEO_BYTES:
+            raise FreeError("output_too_large", "The video exceeds 200 MB.", 502)
+        output = _store(data, content_type, "video", "ads-video.mp4", job_id)
+        output["engine"] = "hf-wan2.1-t2v"
+        return [output]
+
+    def _try_veo(engine_id):
+        if not google_available():
+            raise FreeError(
+                "missing_key",
+                "Veo needs a free Google AI key (Provider Setup).",
+            )
+        refs = [url for url in (plan.get("image_urls") or []) if url]
+        operation = veo_submit(engine_id, plan.get("prompt") or "",
+                               image=refs[0] if refs else None,
+                               aspect=plan.get("aspect_ratio") or "16:9",
+                               duration=plan.get("duration"))
+        deadline = time.time() + 15 * 60
+        while time.time() < deadline:
+            time.sleep(8)
+            done, video_uri, error = veo_poll(operation)
+            if error:
+                raise FreeError("provider_error", error, 502)
+            if done and video_uri:
+                data, content_type = veo_download(video_uri)
+                if len(data) > _MAX_VIDEO_BYTES:
+                    raise FreeError("output_too_large", "The video exceeds 200 MB.", 502)
+                output = _store(data, content_type, "video", "ads-video.mp4", job_id)
+                output["engine"] = engine_id
+                return [output]
+            if done:
+                raise FreeError("no_output", "Veo finished without a video.", 502)
+        raise FreeError("timeout", "Veo took longer than 15 minutes.", 504)
+
+    live_veo = available_veo_models()
+    chain = []
+    if requested and requested in known:
+        chain.append(requested)
+    chain.extend(m for m in sorted(live_veo, reverse=True) if m not in chain)
+    # The local kinetic renderer is the dependable free default: it uses only
+    # installed tools (headless Chrome + ffmpeg) and never fails on quotas.
+    chain.append("local-kinetic")
+    if hf_available():
+        chain.append("hf-wan2.1-t2v")
+
+    last_error = None
+    for engine_id in chain:
+        try:
+            if engine_id.startswith("hf-"):
+                return _hf_video()
+            if engine_id == "local-kinetic":
+                return _local_kinetic()
+            return _try_veo(engine_id)
+        except FreeError as exc:
+            attempts.append({"engine": engine_id, "ok": False,
+                             "error": "%s: %s" % (exc.code, exc.message)[:200]})
+            last_error = exc
+            continue
+        except Exception as exc:
+            attempts.append({"engine": engine_id, "ok": False,
+                             "error": str(exc)[:200]})
+            last_error = FreeError("provider_error", str(exc)[:300], 502)
+            continue
+    raise FreeError(
+        "provider_job_failed",
+        "Every video engine failed (%s). Last error: %s" % (
+            ", ".join(a["engine"] for a in attempts),
+            last_error.message if last_error else "unknown",
+        ),
+        502,
+    )
 
 
 def submit_job(plan):

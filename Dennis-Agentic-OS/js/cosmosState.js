@@ -369,11 +369,21 @@
     return "Checking";
   }
 
+  function activeEditorialProfile(state) {
+    // The editorial profile picked in the YouTube division dropdown — the
+    // saved channel record (name + niche), not the live OAuth identity.
+    var channels = (state.config && state.config.channels) || [];
+    var activeId = state.config && state.config.activeYoutubeChannelId;
+    var active = channels.filter(function (channel) { return channel.id === activeId; })[0];
+    return active || channels[0] || null;
+  }
+
   function divisionDisplayTitle(state, division, agent) {
     if (normalizeDivision(division) !== "youtube") return divisionTitle(division);
-    if (youtubeChannelConnected(state)) return youtubeChannel(state).name;
-    var meta = (agent && agent.divisions && agent.divisions.youtube) || {};
-    return meta.title || divisionTitle("youtube");
+    // The selected editorial profile IS the division title; without one the
+    // header asks for a selection instead of showing a generic name.
+    var profile = activeEditorialProfile(state);
+    return (profile && profile.name) || "Select a profile";
   }
 
   function countsByDivision(recommendations) {
@@ -492,6 +502,7 @@
     normalizeDivision: normalizeDivision,
     divisionTitle: divisionTitle,
     divisionDisplayTitle: divisionDisplayTitle,
+    activeEditorialProfile: activeEditorialProfile,
     emptyState: emptyState,
     emptyDivision: emptyDivision,
     emptyYoutubeChannel: emptyYoutubeChannel,

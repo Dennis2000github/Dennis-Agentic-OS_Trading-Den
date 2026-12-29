@@ -1,0 +1,10 @@
+[project]
+name = "cosmos-youtube-video"
+version = "1.0.0"
+description = "Isolated YouTube video production runtime for DENNIS Agent OS COSMOS / GENESIS"
+requires-python = ">=3.11"
+dependencies = [
+    "edge-tts>=7.0.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.0.0",
+]

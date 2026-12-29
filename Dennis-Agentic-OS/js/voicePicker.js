@@ -557,16 +557,37 @@
   // Studio headers are static in index.html, so one auto-mount is enough.
   // The dashboard picker is mounted explicitly by jarvisDashboard.js.
   function autoMount() {
-    var ads = $('studio-ads-voice');
-    if (ads && !ads.getAttribute('data-vp-mounted')) {
-      ads.setAttribute('data-vp-mounted', '1');
-      mount(ads, { scope: 'ads', placement: 'down' });
-    }
-    var yt = $('studio-youtube-voice');
-    if (yt && !yt.getAttribute('data-vp-mounted')) {
-      yt.setAttribute('data-vp-mounted', '1');
-      mount(yt, { scope: 'youtube', placement: 'down' });
-    }
+    [
+      { id: 'studio-ads-voice', opts: { scope: 'ads', placement: 'down' } },
+      { id: 'studio-youtube-voice', opts: { scope: 'youtube', placement: 'down' } }
+    ].forEach(function (target) {
+      var el = $(target.id);
+      if (!el || el.getAttribute('data-vp-mounted') || el.getAttribute('data-vp-pending')) return;
+      if (el.offsetParent !== null) {
+        el.setAttribute('data-vp-mounted', '1');
+        mount(el, target.opts);
+        return;
+      }
+      // The studio headers live in hidden COSMOS divisions. Wait until the
+      // picker is actually visible so the TTS catalog/config fetch does not
+      // run on every page boot.
+      el.setAttribute('data-vp-pending', '1');
+      if (window.IntersectionObserver) {
+        var observer = new IntersectionObserver(function (entries) {
+          if (!entries.some(function (entry) { return entry.isIntersecting; })) return;
+          observer.disconnect();
+          el.removeAttribute('data-vp-pending');
+          if (el.getAttribute('data-vp-mounted')) return;
+          el.setAttribute('data-vp-mounted', '1');
+          mount(el, target.opts);
+        }, { threshold: 0.01 });
+        observer.observe(el);
+      } else {
+        el.removeAttribute('data-vp-pending');
+        el.setAttribute('data-vp-mounted', '1');
+        mount(el, target.opts);
+      }
+    });
   }
 
   if (document.readyState === 'loading') {

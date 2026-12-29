@@ -103,6 +103,17 @@ class StoreTests(unittest.TestCase):
         )
         self.assertEqual(cosmos_llm.public_selections(), {})
 
+    def test_public_selections_ignores_system_dashboard_entries(self):
+        with mock.patch.object(cosmos_llm, "_read", return_value={
+            "genesis": {"ads": {"agent_id": "opencode", "model": "test-model"}},
+            "andromeda": {"ads": {"agent_id": "opencode", "model": "test-model"}},
+        }):
+            self.assertEqual(
+                cosmos_llm.public_selections(),
+                {"andromeda": {"ads": {"agent_id": "opencode", "model": "test-model"}}},
+            )
+            self.assertIsNone(cosmos_llm.get("genesis", "ads"))
+
     def test_configure_persists_one_division_only(self):
         selection = cosmos_llm.configure("andromeda", "ads", "opencode", "zai/glm-5.3-flash")
         self.assertEqual(selection, {"agent_id": "opencode", "model": "zai/glm-5.3-flash"})

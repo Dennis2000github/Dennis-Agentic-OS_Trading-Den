@@ -248,7 +248,7 @@ def _status(value):
 # ---------------------------------------------------------------------------
 # CRUD
 # ---------------------------------------------------------------------------
-def create_script(channel_id, payload):
+def create_script(channel_id, payload, *, allow_unapproved_topic=False):
     if not isinstance(payload, dict):
         raise ScriptError("invalid_script", "Script payload must be a JSON object.")
     channel = channels.get_channel(channel_id)
@@ -256,7 +256,10 @@ def create_script(channel_id, payload):
     topic_id = common.clean_text(payload.get("topic_id"), "Topic", 64) or None
     if topic_id:
         topic_record = topics.get_topic(channel["id"], topic_id)
-        if topic_record.get("status") not in ("approved", "scripted", "in_production"):
+        if (
+            topic_record.get("status") not in ("approved", "scripted", "in_production")
+            and not allow_unapproved_topic
+        ):
             raise ScriptError(
                 "topic_not_approved",
                 "Scripts are written from approved topics. This topic is '%s'." % topic_record.get("status"),
@@ -295,7 +298,16 @@ def create_script(channel_id, payload):
         "description": common.clean_text(payload.get("description"), "Description", 5000),
         "chapters": common.clean_text(payload.get("chapters"), "Chapters", 2000),
         "disclaimer": common.clean_text(payload.get("disclaimer"), "Disclaimer", 2000) or _default_disclaimer(),
-        "generation": None,
+        "thumbnail_strategy": (
+            common.public(payload.get("thumbnail_strategy"))
+            if isinstance(payload.get("thumbnail_strategy"), dict)
+            else None
+        ),
+        "generation": (
+            common.public(payload.get("generation"))
+            if isinstance(payload.get("generation"), dict)
+            else None
+        ),
         "status": "draft",
         "version": 1,
         "archived": False,
@@ -622,19 +634,14 @@ def build_generation_prompt(channel_id, payload):
     }
 
 
-def generate_script(channel_id, payload):
-    if not isinstance(payload, dict):
-        raise ScriptError("invalid_script", "Generation payload must be a JSON object.")
-    channel = channels.get_channel(channel_id)
-    plan = build_generation_prompt(channel["id"], payload)
-    result = studio_llm.complete(plan["messages"], temperature=0.6)
-    data = _extract_json(result["content"])
-    if not data:
-        raise ScriptError(
-            "generation_format",
-            "The model response was not valid JSON, so nothing was saved. "
-            "Preview: %s" % result["content"][:240],
-        )
+def generation_payload(channel, plan, data, payload=None):
+    """Build the ``create_script`` payload from a parsed model response.
+
+    Shared by the legacy ``generate_script`` path and the GENESIS script
+    project flow so both persist sections, citations and the fact-check
+    checklist with identical normalization.
+    """
+    payload = payload if isinstance(payload, dict) else {}
     sections_payload = []
     for section in data.get("sections") or []:
         if isinstance(section, dict):
@@ -663,13 +670,15 @@ def generate_script(channel_id, payload):
                     "verified": False,
                 }
             )
-    script = create_script(channel["id"], {
-        "topic_id": plan["topic_id"],
+    topic_id = plan["topic_id"]
+    topic_record = topics.get_topic(channel["id"], topic_id) if topic_id else None
+    result = {
+        "topic_id": topic_id,
         "title": data.get("title") or plan["subject"],
         "alt_titles": data.get("alt_titles"),
         "thumbnail_concept": data.get("thumbnail_concept"),
         "thumbnail_text": data.get("thumbnail_text"),
-        "pillar": payload.get("pillar") or (topics.get_topic(channel["id"], plan["topic_id"]).get("pillar") if plan["topic_id"] else None),
+        "pillar": payload.get("pillar") or (topic_record or {}).get("pillar"),
         "target_audience": channel.get("target_audience"),
         "target_duration_min": plan["duration"],
         "hook": data.get("hook"),
@@ -679,18 +688,31 @@ def generate_script(channel_id, payload):
         "description": data.get("description"),
         "chapters": data.get("chapters"),
         "disclaimer": data.get("disclaimer"),
-    })
-    script["generation"] = {
+    }
+    for key in ("project_id", "thumbnail_strategy", "generation"):
+        if payload.get(key) is not None:
+            result[key] = payload.get(key)
+    return result
+
+
+def generate_script(channel_id, payload):
+    if not isinstance(payload, dict):
+        raise ScriptError("invalid_script", "Generation payload must be a JSON object.")
+    channel = channels.get_channel(channel_id)
+    plan = build_generation_prompt(channel["id"], payload)
+    result = studio_llm.complete(plan["messages"], temperature=0.6)
+    data = _extract_json(result["content"])
+    if not data:
+        raise ScriptError(
+            "generation_format",
+            "The model response was not valid JSON, so nothing was saved. "
+            "Preview: %s" % result["content"][:240],
+        )
+    script_payload = generation_payload(channel, plan, data, payload)
+    script_payload["generation"] = {
         "model": result.get("model"),
         "usage": result.get("usage") or {},
         "generated_iso": common.iso(),
         "parsed": True,
     }
-    with common.acquire():
-        items = _load_scripts()
-        for index, item in enumerate(items):
-            if item["id"] == script["id"]:
-                items[index] = script
-                break
-        _save_scripts(items)
-    return script
+    return create_script(channel["id"], script_payload)

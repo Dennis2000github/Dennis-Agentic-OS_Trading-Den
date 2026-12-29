@@ -670,11 +670,51 @@ def _publication_metadata(project, override):
 
 
 def _destination_account():
-    """A non-secret snapshot of the destination account used for provenance."""
+    """A non-secret snapshot of the destination account used for provenance.
+
+    The ACTIVE EDITORIAL PROFILE is the publishing destination: its linked
+    YouTube account names the channel, and the OAuth token must belong to
+    that same account. This keeps "publish follows the profile" true instead
+    of silently uploading to whichever Google account authorized last.
+    """
     tokens = _tokens()
+    profile = None
+    profile_account = None
+    try:
+        from . import youtube_channels
+
+        profile = youtube_channels.active_channel()
+        profile_account = (profile or {}).get("youtube_account") or None
+    except Exception:
+        profile = None
+    token_channel_id = str(tokens.get("channel_id") or "").strip()
+    profile_channel_id = str((profile_account or {}).get("channel_id") or "").strip()
+    if profile_channel_id and token_channel_id and profile_channel_id != token_channel_id:
+        raise PublishError(
+            "destination_mismatch",
+            "The active editorial profile is linked to '%s' (%s) but the authorized "
+            "Google account is '%s' (%s). Reauthorize the profile's channel in "
+            "Publishing before publishing."
+            % (
+                (profile_account or {}).get("name") or "unknown channel",
+                profile_channel_id,
+                tokens.get("channel_title") or "unknown channel",
+                token_channel_id,
+            ),
+            409,
+        )
+    channel_title = (
+        (profile_account or {}).get("name")
+        or (profile or {}).get("name")
+        or tokens.get("channel_title")
+    )
+    channel_id = profile_channel_id or token_channel_id or None
     return {
-        "channel_title": tokens.get("channel_title"),
-        "channel_id": tokens.get("channel_id"),
+        "channel_title": channel_title,
+        "channel_id": channel_id,
+        "profile_id": (profile or {}).get("id"),
+        "profile_name": (profile or {}).get("name"),
+        "provider": (profile_account or {}).get("provider"),
         "granted_iso": tokens.get("granted_iso"),
         "scopes": SCOPES,
     }

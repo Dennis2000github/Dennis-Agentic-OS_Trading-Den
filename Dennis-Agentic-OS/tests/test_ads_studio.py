@@ -896,5 +896,64 @@ class AutonomousLoopTests(ProductPipelineTests):
         self.assertNotIn("title_history", rec)
 
 
+class NoLinkCandidateTests(ProductPipelineTests):
+    """Owner request: the autonomous loop crafts candidates even WITHOUT an
+    affiliate link — no fetch, no originals, AI-crafted images carry the
+    product, and the missing link is an honest data gap."""
+
+    def test_candidate_without_link_crafts_from_own_data(self):
+        fake_job = {"id": "free_cand", "state": "complete", "engine_label": "Gemini",
+                    "outputs": [{"media_id": "med_cand_craft"}]}
+        with mock.patch("backend.studio_llm.complete",
+                        return_value={"content": "Trendy finds pick", "model": "m"}), \
+                mock.patch.object(ads_products.studio_free, "submit_job", return_value=fake_job), \
+                mock.patch.object(ads_products.studio_free, "job_status", return_value=fake_job):
+            result = ads_products.add_candidate({
+                "title": "Viral kitchen organizer",
+                "description": "space-saving rack for small kitchens",
+                "price_text": "₱249",
+                "category": "kitchen",
+                "relevance_score": 78,
+            })
+            self.assertEqual(len(result["added"]), 1)
+            product = result["added"][0]
+            self.assertIsNone(product["raw_url"])
+            self.assertEqual(product["origin"], "autonomous")
+            ads_products.craft_product(product["id"])
+            finished = self._wait(product["id"])  # mock stays active while the worker runs
+        self.assertEqual(finished["status"], "completed")
+        self.assertTrue(finished["recommendation_id"])
+        rec = ads_recommendations.get_recommendation(finished["recommendation_id"])
+        self.assertEqual(rec["origin"], "autonomous")
+        self.assertEqual(rec["title"], "Trendy finds pick")  # SEO applied at craft time
+        self.assertIsNone(rec["product"]["affiliate_url"])
+        self.assertIn("affiliate link", rec["product"]["data_gaps"])
+        # no originals existed — the AI-crafted images carry the product
+        # (two variations, both from the mocked free-engine job)
+        self.assertEqual([img["media_id"] for img in rec["crafted_images"] if img.get("status") == "complete"],
+                         ["med_cand_craft", "med_cand_craft"])
+        self.assertTrue(rec["preferred_image_id"])  # first crafted image becomes preferred
+
+    def test_candidate_dedupes_by_title(self):
+        first = ads_products.add_candidate({"title": "Same candidate", "description": "x"})
+        second = ads_products.add_candidate({"title": "Same candidate", "description": "x"})
+        self.assertEqual(len(first["added"]), 1)
+        self.assertEqual(len(second["added"]), 0)
+        self.assertEqual(second["duplicates"][0]["product"]["id"], first["added"][0]["id"])
+
+    def test_candidate_with_link_uses_the_fetch_path(self):
+        payload = {"title": "Linked product", "description": "x",
+                   "price": {"raw": "₱99"}, "images": [], "resolved_via": "static"}
+        with mock.patch.object(ads_products.studio_affiliate, "resolve", return_value=payload) as resolver, \
+                mock.patch.object(ads_products.studio_media, "add_from_url", return_value={"id": "med_l"}), \
+                mock.patch.object(ads_products.studio_free, "submit_job",
+                                  side_effect=RuntimeError("no images in this test")):
+            result = ads_products.add_candidate({
+                "title": "Linked product", "product_url": "https://shopee.ph/product/linked"})
+        self.assertEqual(len(result["added"]), 1)
+        self.assertTrue(result["added"][0]["raw_url"])  # the fetch path, not the candidate path
+        resolver.assert_not_called()  # craft not started yet — the loop crafts next
+
+
 if __name__ == "__main__":
     unittest.main()

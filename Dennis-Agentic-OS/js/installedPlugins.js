@@ -708,8 +708,7 @@
     else refresh();
   }
 
+  // Lazy: PluginsHub.refresh() calls InstalledPlugins.refresh() when the
+  // Tools → Installed Plugins panel becomes visible.
   window.InstalledPlugins = { init: init, refresh: refresh, open: open };
-
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
 })();

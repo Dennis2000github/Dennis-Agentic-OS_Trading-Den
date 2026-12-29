@@ -240,6 +240,36 @@ def _skill_dirs(root):
     return names
 
 
+def _frontmatter_description(frontmatter):
+    """Read the description field, including folded/literal YAML blocks.
+
+    Imported skills commonly use ``description: >-`` with the text on the
+    following indented lines. The old single-line regex returned the bare
+    block marker (">-") as the description; this keeps the real sentence.
+    """
+    lines = (frontmatter or "").splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(r"^description\s*:\s*(.*)$", line)
+        if not match:
+            continue
+        raw = match.group(1).strip()
+        if raw in (">", ">-", ">+", "|", "|-", "|+"):
+            block = []
+            for follow in lines[index + 1:]:
+                if follow.strip() and not follow.startswith((" ", "\t")):
+                    break
+                block.append(follow.strip())
+            text = " ".join(part for part in block if part)
+            text = " ".join(text.split())
+            if text:
+                return text
+            raw = ""
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+            raw = raw[1:-1]
+        return raw
+    return ""
+
+
 def _skill_meta(name, path):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -250,9 +280,7 @@ def _skill_meta(name, path):
     m = _FRONTMATTER_RE.match(head)
     if m:
         fm = m.group(1)
-        dm = re.search(r"^description\s*:\s*(.+)$", fm, re.MULTILINE)
-        if dm:
-            description = dm.group(1).strip()
+        description = _frontmatter_description(fm)
         body = head[m.end():]
     else:
         body = head

@@ -26,6 +26,10 @@
     signalPct: null,
     coreSize: { w: 0, h: 0 },
     reducedMotion: false,
+    pulseHistory: [],
+    interactionTime: 0,
+    interactionActive: false,
+    connectionActive: false,
   };
 
   var QUOTES = [
@@ -343,149 +347,140 @@
       var speed = state.reducedMotion ? 0 : (st === "speaking" ? 1.8 : active ? 1.25 : 0.55);
       var glow = active ? 1 : st === "muted" ? 0.45 : 0.7;
 
+      // --- update pulse history trail ---
+      state.pulseHistory.push({t: t, active: active, glow: glow});
+      if (state.pulseHistory.length > 12) state.pulseHistory.shift();
+
+      // --- update interaction state ---
+      var interactionDelta = t * 1000 - state.interactionTime;
+      if (interactionDelta < 2000) state.interactionActive = true;
+      else state.interactionActive = false;
+
       ctx.clearRect(0, 0, w, h);
 
-      // --- deep glow behind the core ---
+      // --- enhanced Claude-inspired deep space background gradient ---
+      var stateGlow = glow;
+      if (active) stateGlow = 1;
+      else if (st === "muted") stateGlow = 0.45;
+      else stateGlow = 0.7;
+      var bgBase = active ? 240 : st === "muted" ? 220 : 230;
       var bg = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 2.8);
-      bg.addColorStop(0, "rgba(14, 165, 233, " + 0.16 * glow + ")");
-      bg.addColorStop(0.55, "rgba(8, 90, 140, " + 0.08 * glow + ")");
-      bg.addColorStop(1, "rgba(2, 8, 20, 0)");
+      bg.addColorStop(0, "rgba(" + bgBase + ", " + (bgBase - 10) + ", " + (bgBase + 12) + ", " + (0.6 + 0.2 * stateGlow) + ")");
+      bg.addColorStop(0.5, "rgba(" + (bgBase - 10) + ", " + (bgBase - 20) + ", " + (bgBase + 2) + ", " + (0.35 + 0.15 * stateGlow) + ")");
+      bg.addColorStop(1, "rgba(8, 5, 18, 0)");
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, w, h);
 
-      // --- projector platform below ---
+      // --- minimal projector platform base ---
       var py = h * 0.88;
       var plat = ctx.createRadialGradient(cx, py, 0, cx, py, R * 1.9);
-      plat.addColorStop(0, "rgba(34, 211, 238, " + 0.20 * glow + ")");
-      plat.addColorStop(1, "rgba(2, 8, 20, 0)");
+      plat.addColorStop(0, "rgba(100, 80, 140, " + (0.12 + 0.03 * stateGlow) + ")");
+      plat.addColorStop(1, "rgba(10, 2, 15, 0)");
       ctx.fillStyle = plat;
       ctx.fillRect(cx - R * 2, py - R * 0.8, R * 4, R * 1.6);
-      for (var pr = 0; pr < 4; pr++) {
-        var rx = R * (1.55 - pr * 0.3);
+      for (var pr = 0; pr < 3; pr++) {
+        var rx = R * (1.5 - pr * 0.35);
         ctx.beginPath();
-        ctx.strokeStyle = "rgba(34, 211, 238, " + (0.4 - pr * 0.08) * glow + ")";
-        ctx.lineWidth = 1.5 - pr * 0.2;
-        ctx.ellipse(cx, py, rx, rx * 0.18, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(150, 110, 200, " + (0.22 - pr * 0.05 + 0.02 * stateGlow) + ")";
+        ctx.lineWidth = 1.0 - pr * 0.15;
+        ctx.ellipse(cx, py, rx, rx * 0.16, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
 
-      // --- light beam from platform to nucleus ---
-      var beamW = R * 0.10 * (1 + level * 0.8);
+      // --- subtle energy conduit beam ---
+      var beamW = R * 0.08 * (1 + level * 0.5);
       var beam = ctx.createLinearGradient(0, py, 0, cy);
-      beam.addColorStop(0, "rgba(103, 232, 249, " + 0.30 * glow + ")");
-      beam.addColorStop(1, "rgba(103, 232, 249, 0)");
+      beam.addColorStop(0, "rgba(170, 130, 210, " + (0.18 + 0.02 * stateGlow) + ")");
+      beam.addColorStop(0.7, "rgba(170, 130, 210, " + (0.03 + 0.02 * stateGlow) + ")");
+      beam.addColorStop(1, "rgba(170, 130, 210, 0)");
       ctx.fillStyle = beam;
       ctx.fillRect(cx - beamW / 2, cy, beamW, py - cy);
+
+      // --- pulse history trail (subtle ghost pulses) ---
+      ctx.save();
+      ctx.translate(cx, cy);
+      for (var ph = 0; ph < state.pulseHistory.length; ph++) {
+        var histPulse = state.pulseHistory[ph];
+        var histT = histPulse.t;
+        var histActive = histPulse.active;
+        var histGlow = histPulse.glow;
+        var histAlpha = 0.15 * (1 - ph / state.pulseHistory.length);
+        var histP = 0.5 + 0.5 * Math.sin(histT * (histActive ? 4 : 2) * (state.reducedMotion ? 0 : 1));
+        var histR = R * (0.30 + 0.10 + histP * 0.03);
+        var histNucleus = ctx.createRadialGradient(0, 0, 0, 0, 0, histR * 2.8);
+        histNucleus.addColorStop(0, "rgba(200, 180, 255, " + histAlpha + ")");
+        histNucleus.addColorStop(0.5, "rgba(130, 110, 180, " + (histAlpha * 0.5) + ")");
+        histNucleus.addColorStop(1, "rgba(20, 10, 40, 0)");
+        ctx.globalAlpha = histAlpha;
+        ctx.fillStyle = histNucleus;
+        ctx.beginPath();
+        ctx.arc(0, 0, histR * 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
 
       ctx.save();
       ctx.translate(cx, cy);
 
-      // --- outer dashed ring (slow rotation) ---
+      // --- rotating elegance ring ---
       ctx.save();
-      ctx.rotate(t * 0.05 * speed);
+      ctx.rotate(t * 0.03 * speed);
       ctx.beginPath();
-      ctx.setLineDash([3, 9]);
-      ctx.strokeStyle = "rgba(34, 211, 238, " + 0.5 * glow + ")";
-      ctx.lineWidth = 1.2;
-      ctx.arc(0, 0, R * 1.52, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(150, 110, 200, " + (0.3 + 0.05 * (state.interactionActive ? 1 : 0)) + ")";
+      ctx.lineWidth = 0.8;
+      ctx.arc(0, 0, R * 1.45, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.restore();
 
-      // --- tick ring ---
-      ctx.save();
-      ctx.rotate(-t * 0.02 * speed);
-      for (var i = 0; i < 72; i++) {
-        var a = (i / 72) * Math.PI * 2;
-        var long = i % 6 === 0;
-        var r1 = R * 1.30, r2 = r1 + (long ? 10 : 5);
-        ctx.beginPath();
-        ctx.strokeStyle = "rgba(103, 232, 249, " + (long ? 0.65 : 0.32) * glow + ")";
-        ctx.lineWidth = long ? 1.6 : 1;
-        ctx.moveTo(Math.cos(a) * r1, Math.sin(a) * r1);
-        ctx.lineTo(Math.cos(a) * r2, Math.sin(a) * r2);
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      // --- solid ring + inner ring ---
-      ctx.beginPath();
-      ctx.strokeStyle = "rgba(34, 211, 238, " + 0.75 * glow + ")";
-      ctx.lineWidth = 2;
-      ctx.arc(0, 0, R * 1.16, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.strokeStyle = "rgba(96, 165, 250, " + 0.4 * glow + ")";
-      ctx.lineWidth = 1;
-      ctx.arc(0, 0, R * 1.05, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // --- triangle array (rotating, alternating up/down) ---
-      ctx.save();
-      ctx.rotate(t * 0.12 * speed);
-      for (var k = 0; k < 8; k++) {
-        var ta = (k / 8) * Math.PI * 2;
-        var tx = Math.cos(ta) * R * 0.88;
-        var ty = Math.sin(ta) * R * 0.88;
-        var ts = R * 0.13;
-        ctx.save();
-        ctx.translate(tx, ty);
-        ctx.rotate(ta + Math.PI / 2);
-        ctx.beginPath();
-        if (k % 2 === 0) { ctx.moveTo(0, -ts); ctx.lineTo(ts, ts); ctx.lineTo(-ts, ts); }
-        else { ctx.moveTo(0, ts); ctx.lineTo(ts, -ts); ctx.lineTo(-ts, -ts); }
-        ctx.closePath();
-        ctx.strokeStyle = "rgba(165, 243, 252, " + 0.85 * glow + ")";
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-        ctx.restore();
-      }
-      ctx.restore();
-
-      // --- two tilted orbit ellipses with traveling nodes ---
-      for (var e = 0; e < 2; e++) {
-        var tilt = (e === 0 ? -0.32 : 0.26);
-        var phase = t * (e === 0 ? 0.5 : -0.38) * speed;
-        ctx.save();
-        ctx.rotate(tilt);
-        ctx.beginPath();
-        ctx.setLineDash([14, 10]);
-        ctx.strokeStyle = "rgba(56, 189, 248, " + 0.55 * glow + ")";
-        ctx.lineWidth = 1.4;
-        ctx.ellipse(0, 0, R * 1.78, R * 0.52, 0, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        // traveling node
-        var nx = Math.cos(phase * Math.PI * 2) * R * 1.78;
-        var ny = Math.sin(phase * Math.PI * 2) * R * 0.52;
-        ctx.beginPath();
-        ctx.fillStyle = "rgba(165, 243, 252, " + 0.95 * glow + ")";
-        ctx.shadowColor = "rgba(34, 211, 238, 0.9)";
-        ctx.shadowBlur = 12;
-        ctx.arc(nx, ny, 2.6, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.shadowBlur = 0;
-        ctx.restore();
-      }
-
-      // --- nucleus: pulsing reactor ---
-      var pulse = 0.5 + 0.5 * Math.sin(t * (active ? 5 : 2) * (state.reducedMotion ? 0 : 1));
-      var nr = R * (0.34 + level * 0.14 + pulse * 0.035);
-      var nucleus = ctx.createRadialGradient(0, 0, 0, 0, 0, nr * 2.6);
-      nucleus.addColorStop(0, "rgba(240, 253, 255, 0.9)");
-      nucleus.addColorStop(0.22, "rgba(103, 232, 249, " + 0.75 * glow + ")");
-      nucleus.addColorStop(0.45, "rgba(34, 211, 238, " + 0.4 * glow + ")");
-      nucleus.addColorStop(1, "rgba(14, 116, 200, 0)");
+      // --- nucleus: pulsing AI core (primary) ---
+      var pulse = 0.5 + 0.5 * Math.sin(t * (active ? 4 : 2) * (state.reducedMotion ? 0 : 1));
+      var nr = R * (0.30 + level * 0.10 + pulse * 0.03);
+      var nucleus = ctx.createRadialGradient(0, 0, 0, 0, 0, nr * 2.8);
+      nucleus.addColorStop(0, "rgba(200, 180, 255, " + (0.85 + 0.05 * (state.interactionActive ? 1 : 0)) + ")");
+      nucleus.addColorStop(0.18, "rgba(130, 110, 180, " + (0.55 + 0.05 * (state.interactionActive ? 1 : 0)) * stateGlow + ")");
+      nucleus.addColorStop(0.40, "rgba(80, 60, 110, " + (0.3 + 0.05 * (state.interactionActive ? 1 : 0)) * stateGlow + ")");
+      nucleus.addColorStop(1, "rgba(20, 10, 40, 0)");
       ctx.fillStyle = nucleus;
       ctx.beginPath();
-      ctx.arc(0, 0, nr * 2.6, 0, Math.PI * 2);
+      ctx.arc(0, 0, nr * 2.8, 0, Math.PI * 2);
       ctx.fill();
-      // crisp energy core (compact, hot center)
+      // refined energy core (compact, focused center)
       ctx.beginPath();
-      ctx.fillStyle = "rgba(240, 253, 255, " + 0.95 * glow + ")";
-      ctx.arc(0, 0, nr * 0.30, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(210, 190, 255, " + (0.88 + 0.04 * (state.interactionActive ? 1 : 0)) * stateGlow + ")";
+      ctx.arc(0, 0, nr * 0.28, 0, Math.PI * 2);
       ctx.fill();
-      // lens flare: horizontal + vertical spikes
+      // subtle accent halo
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(150, 120, 200, " + (0.12 + 0.03 * (state.interactionActive ? 1 : 0)) * stateGlow + ")";
+      ctx.lineWidth = 0.6;
+      ctx.arc(0, 0, nr * 0.85, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // --- rotating accent ring ---
+      ctx.save();
+      ctx.rotate(t * 0.02 * speed);
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(150, 110, 200, " + (0.22 + 0.03 * (state.interactionActive ? 1 : 0)) + ")";
+      ctx.lineWidth = 0.6;
+      ctx.arc(0, 0, R * 1.20, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // --- connection indicator blink (subtle) ---
+      if (state.connectionActive) {
+        var connAlpha = 0.5 + 0.5 * Math.sin(t * 3);
+        ctx.save();
+        ctx.globalAlpha = connAlpha;
+        ctx.beginPath();
+        ctx.arc(0, 0, R * 1.6, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(100, 180, 220, " + (0.3 * connAlpha) + ")";
+        ctx.lineWidth = 1.0;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // --- lens flare: horizontal + vertical spikes
       var flare = ctx.createLinearGradient(-nr * 3, 0, nr * 3, 0);
       flare.addColorStop(0, "rgba(34, 211, 238, 0)");
       flare.addColorStop(0.5, "rgba(165, 243, 252, " + 0.5 * glow + ")");
@@ -519,7 +514,9 @@
         kick();
       }, { threshold: 0 }).observe(canvas);
     }
-    canvas.addEventListener("click", function () { wakeCore(); });
+    function noteInteraction() { state.interactionTime = performance.now(); }
+    canvas.addEventListener("pointermove", noteInteraction);
+    canvas.addEventListener("click", function () { noteInteraction(); wakeCore(); });
     size();
     kick();
     state.core = { stop: function () { if (raf) cancelAnimationFrame(raf); raf = null; } };
@@ -789,7 +786,7 @@
   // ------------------------------------------------------------------
   var JarvisDashboard = {
     refresh: function () {
-      if (!state.initialized) return;
+      if (!state.initialized) { boot(); return; }
       updateWakeControls();
       loadTelemetry();
       loadBriefings();
@@ -797,15 +794,15 @@
   };
   window.JarvisDashboard = JarvisDashboard;
 
-  function ready(fn) {
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", fn);
-    else fn();
-  }
-
-  ready(function () {
-    if (!$("jarvis-view")) return;
+  // Lazy: app.js calls JarvisDashboard.refresh() when the JARVIS view becomes
+  // active, so landing on another view no longer pays for JARVIS boot fetches.
+  function boot() {
+    if (state.initialized || !$("jarvis-view")) return;
     state.initialized = true;
     initCore();
+    if (window.hermesApollo && window.hermesApollo.initTtsBridge) {
+      window.hermesApollo.initTtsBridge();
+    }
     // Shared Provider → Model → Voice picker on the bottom-right voice control.
     // Apollo (JARVIS voice) is the default scope; Global default is also here.
     if (window.DennisVoicePicker && $("jarvis-bar-voice")) {
@@ -829,5 +826,5 @@
     state.briefTimer = setInterval(loadBriefings, 30000);
     if (state.refreshTimer) clearInterval(state.refreshTimer);
     state.refreshTimer = setInterval(loadTelemetry, 30000);
-  });
+  }
 })();

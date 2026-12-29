@@ -250,6 +250,83 @@ def add_links(payload):
     return {"added": added, "duplicates": duplicates, "invalid": invalid}
 
 
+def add_candidate(payload):
+    """Register an autonomous-discovery candidate as a craftable product.
+
+    With a verified Shopee URL this delegates to add_links (the normal
+    fetch path). Without one — the pool was walled and the agent returned
+    a hypothesis — the candidate is still crafted, from its OWN data:
+    no fetch, no original images, the AI-crafted images carry the
+    Recommendation, and the missing link is recorded as an honest data
+    gap (owner request: craft candidates even without the affiliate link).
+    Returns the add_links shape: {added, duplicates, invalid}.
+    """
+    if not isinstance(payload, dict):
+        raise ProductError("A candidate payload object is required.", "invalid_payload")
+    url = str(payload.get("product_url") or payload.get("url") or "").strip()
+    if url and "shopee" in url.lower():
+        return add_links({"links": url, "origin": "autonomous"})
+
+    title = str(payload.get("title") or payload.get("name") or "").strip()[:200]
+    if not title:
+        raise ProductError("A candidate needs at least a name to craft from.", "no_title")
+    now = _iso_now()
+    key = "candidate|" + re.sub(r"\s+", " ", title.lower()).strip()
+    record = {
+        "id": "prod_" + uuid.uuid4().hex[:16],
+        "raw_url": None,  # no link — the worker takes the candidate path
+        "dedupe_key": key,
+        "platform": "shopee",
+        "canonical_url": None,
+        "source": "candidate",
+        "origin": "autonomous",
+        "status": "pending",
+        "progress": [{"iso": now, "state": "pending", "note": "Candidate submitted (no affiliate link yet)."}],
+        "error": None,
+        "attention_reason": None,
+        "product": {},
+        "images": [],
+        "manual_data": {
+            "title": title,
+            "description": str(payload.get("description") or "")[:2000],
+            "category": str(payload.get("category") or "")[:200],
+            "price": {"raw": str(payload.get("price_text") or "")[:80]} if payload.get("price_text") else None,
+        },
+        "candidate": {
+            "relevance_score": payload.get("relevance_score"),
+            "evidence_status": payload.get("evidence_status") or "hypothesis",
+            "image_url": str(payload.get("image_url") or "")[:600],
+        },
+        "analysis": None,
+        "style": None,
+        "subject_mode_override": None,
+        "character_id_override": None,
+        "craft": None,
+        "crafted_images": [],
+        "recommendation_id": None,
+        "created_at": time.time(),
+        "created_iso": now,
+        "updated_iso": now,
+    }
+    with _lock:
+        store = _read_store()
+        products = store.get("products") or []
+        by_key = {p.get("dedupe_key"): p for p in products}
+        if key in by_key:
+            existing = by_key[key]
+            return {"added": [], "duplicates": [{"url": title, "reason": "Already crafted (same candidate).",
+                                                 "product": _public(existing)}], "invalid": []}
+        products.insert(0, record)
+        if len(products) > MAX_PRODUCTS:
+            removable = [p for p in products[len(products) - MAX_PRODUCTS:]
+                         if p.get("status") in ("completed", "failed")]
+            products = removable + [p for p in products if p.get("status") not in ("completed", "failed")]
+        store["products"] = products
+        store["updated_iso"] = now
+        _write_store(store)
+    return {"added": [_public(record)], "duplicates": [], "invalid": []}
+
+
 def list_products(status=None, query=None):
     with _lock:
         store = _read_store()
@@ -703,6 +780,20 @@ def _download_originals(record):
                 {"iso": _iso_now(), "state": record.get("status"),
                  "note": "image skipped: %s" % str(exc)[:160]})
             continue
+        # Listing videos can slip through without a file extension — verify
+        # the downloaded bytes really are a photo before accepting them.
+        # (Missing content_type keeps the record: only KNOWN non-images drop.)
+        content_type = str(media.get("content_type") or "").strip().lower()
+        if content_type and not content_type.startswith("image/"):
+            record.setdefault("progress", []).append(
+                {"iso": _iso_now(), "state": record.get("status"),
+                 "note": "non-image dropped from gallery (%s): %s"
+                         % (media.get("content_type"), str(url)[:120])})
+            try:
+                studio_media.delete(media.get("id"))
+            except Exception:
+                pass
+            continue
         entry = {
             "media_id": media.get("id"),
             "source_url": url,
@@ -810,6 +901,182 @@ def _craft_images(record, analysis, style, character_block):
 # ---------------------------------------------------------------------------
 # The craft worker (runs on the bounded pool; per-product isolation)
 # ---------------------------------------------------------------------------
+def _craft_shared(record):
+    """Steps 4-8 of the craft pipeline, shared by both entry paths:
+    originals -> analysis -> style -> Recommendation (+ SEO for
+    autonomous) -> AI-crafted images -> completed. A candidate without
+    an affiliate link reaches this directly from the worker (no fetch,
+    no originals — the AI-crafted images carry the product); a pasted
+    link reaches it after validate/extract.
+    """
+    from . import ads_styles, ads_characters, ads_recommendations
+    # 4. Original images -------------------------------------------------
+    with _lock:
+        _progress(record, "downloading_images", "Saving original product images.")
+        _commit_quiet(record)
+    originals = _download_originals(record)
+    with _lock:
+        record["images"] = (record.get("images") or []) + originals
+        _progress(record, "downloading_images",
+                  "%d original image(s) preserved." % len(record.get("images") or []))
+        _commit_quiet(record)
+
+    # 5. Analyze ----------------------------------------------------------
+    with _lock:
+        _progress(record, "analyzing", "Analyzing the product.")
+        _commit_quiet(record)
+    analysis = _analyze_product(record)
+    if not record.get("raw_url"):
+        # No link to fetch: the gap is honest and visible in the Details
+        # modal ("Not retrieved (never fabricated)") — the owner can add a
+        # link later; nothing is invented.
+        gaps = analysis.setdefault("data_gaps", [])
+        if "affiliate link" not in gaps:
+            gaps.append("affiliate link")
+
+    # 6. Select the creative direction (3-level dropdown state) -----------
+    with _lock:
+        _progress(record, "selecting_style", "Selecting the creative direction.")
+        _commit_quiet(record)
+    subject_mode = record.get("subject_mode_override") or ads_characters.get_subject_mode()
+    craft_selection = get_creative_selection()
+    if craft_selection["mode"] == "format":
+        # Level 2 — the owner manually pinned an Ads Format.
+        fmt = video_formats.get_format(craft_selection["format_id"])
+        style = ads_styles.style_from_format(fmt)
+        selection = {
+            "style_id": style["id"], "reason": "Owner-selected format: %s." % fmt["name"],
+            "alternates": [], "subject_mode_note": "",
+        }
+    elif craft_selection["mode"] == "style":
+        # Level 1 — the owner pinned a complete Ads Style preset.
+        style = ads_styles.get_style(craft_selection["style_id"])
+        selection = {
+            "style_id": style["id"], "reason": "Owner-selected Ads Style.",
+            "alternates": [], "subject_mode_note": "",
+        }
+    else:
+        # Level 1 auto — the agent evaluates the product and recommends,
+        # never randomly, with the reason surfaced to the owner.
+        selection = ads_styles.recommend_style(
+            {
+                "title": (record.get("product") or {}).get("title"),
+                "description": (record.get("product") or {}).get("description"),
+                "category": (analysis.get("inferred") or {}).get("category"),
+                "keywords": ((record.get("product") or {}).get("keywords") or []),
+            },
+            subject_mode=subject_mode,
+        )
+        try:
+            style = ads_styles.get_style(selection["style_id"])
+        except ads_styles.StyleError:
+            style = ads_styles.get_default()
+            selection = {"style_id": style["id"], "reason": "Fallback to the default style.",
+                         "alternates": [], "subject_mode_note": ""}
+    style_snapshot = {
+        "style_id": style["id"],
+        "style_name": style["name"],
+        "style_version": style.get("version", 1),
+        "reason": selection.get("reason", ""),
+        "alternates": selection.get("alternates") or [],
+        "subject_mode_note": selection.get("subject_mode_note", ""),
+        "selected_by": {
+            "auto": "ai", "format": "owner-format", "style": "owner-style",
+        }[craft_selection["mode"]],
+        "snapshot_iso": _iso_now(),
+        # Recipe fields so the Recommendation's creative brief carries the
+        # full frozen direction (hook, CTA, duration, instructions...).
+        "format_id": style.get("format_id", ""),
+        "story_structure": style.get("story_structure", ""),
+        "hook": style.get("hook", ""),
+        "cta": style.get("cta", ""),
+        "duration_hint": style.get("duration_hint", ""),
+        "aspect_ratio": style.get("aspect_ratio", ""),
+        "platforms": style.get("platforms") or [],
+        "audio_direction": style.get("audio_direction", ""),
+        "image_instructions": style.get("image_instructions", ""),
+        "video_instructions": style.get("video_instructions", ""),
+    }
+    analysis["style_selection"] = {
+        "style_id": style_snapshot["style_id"],
+        "reason": style_snapshot["reason"],
+    }
+    with _lock:
+        record["analysis"] = analysis
+        record["style"] = style_snapshot
+        _commit_quiet(record)
+
+    # 7. Recommendation FIRST — original Shopee images alone are enough.
+    #    AI crafting is an enhancement layered on top and can never block
+    #    the Recommendation or fail the product.
+    with _lock:
+        _progress(record, "preparing_recommendation", "Publishing the recommendation from the original images.")
+        _commit_quiet(record)
+    resolved_character = ads_characters.resolve_character(
+        explicit_id=record.get("character_id_override"))
+    character_block = ads_characters.character_brief(resolved_character) \
+        if resolved_character["mode"] == "character" else None
+    if resolved_character["mode"] == "character" and subject_mode != "character":
+        subject_mode = "character"
+    recommendation = ads_recommendations.create_from_product(record, {
+        "style": style_snapshot,
+        "analysis": analysis,
+        "subject_mode": subject_mode,
+        "character": resolved_character if resolved_character["mode"] == "character" else None,
+        "character_block": character_block,
+    })
+    # The Autonomous loop's SEO leg: candidates found by the category
+    # search get a High-CTR / SEO title applied automatically (AI first,
+    # honest offline fallback — capped, and it can never fail the craft).
+    if record.get("origin") == "autonomous":
+        try:
+            from . import ads_seo
+            seo = ads_seo.suggest(recommendation)
+            if seo.get("suggested_title"):
+                recommendation = ads_recommendations.set_title(
+                    recommendation["id"], seo["suggested_title"])
+        except Exception:  # noqa: BLE001 — SEO is an enhancement, never a gate
+            pass
+    with _lock:
+        record["recommendation_id"] = recommendation["id"]
+        # NOT terminal yet: the product stays in a running state while the
+        # optional enhancement below runs, so the owner's UI keeps polling
+        # and the crafted images appear the moment they attach (marking
+        # "completed" here was the "crafted images show up late" bug).
+        _progress(record, "crafting_images", "Recommendation ready — enhancing with AI-crafted images.")
+        _commit(record)
+
+    # 8. AI-crafted images — OPTIONAL enhancement, appended when they succeed.
+    with _lock:
+        _progress(record, "crafting_images", "Enhancing the recommendation with AI-crafted images.")
+        _commit_quiet(record)
+    try:
+        crafted = _craft_images(record, analysis, style, character_block or {})
+    except Exception as exc:  # noqa: BLE001 — crafting must never fail the product
+        crafted = [{"status": "failed", "error": str(exc)[:300], "created_iso": _iso_now()}]
+    good = [c for c in crafted if c.get("status") == "complete" and c.get("media_id")]
+    with _lock:
+        record["crafted_images"] = crafted
+        if good:
+            try:
+                ads_recommendations.attach_crafted_images(recommendation["id"], crafted)
+                note = "Recommendation enhanced with %d AI-crafted image(s)." % len(good)
+            except Exception as exc:  # noqa: BLE001 — attach is best-effort
+                note = "AI-crafted %d image(s) locally; attaching to the recommendation failed (%s)." % (
+                    len(good), str(exc)[:120])
+        else:
+            note = "AI image crafting unavailable (%s) — Recommendation stands on the original images." % (
+                (crafted[0].get("error") or crafted[0].get("warning") or "generation failed")[:120])
+        record["craft"] = {
+            "finished_iso": _iso_now(),
+            "image_jobs": [c.get("job_id") for c in crafted if c.get("job_id")],
+            "crafted_count": len(good),
+        }
+        _progress(record, "completed", note)
+        _commit(record)
+
+
+
 def _craft_worker(product_id):
     from . import studio_affiliate, ads_styles, ads_characters, ads_recommendations
     try:
@@ -819,6 +1086,20 @@ def _craft_worker(product_id):
             if not record:
                 return
             record["error"] = None
+            if not record.get("raw_url"):
+                # 0. Autonomous candidate WITHOUT a link (owner request):
+                # skip the fetch pipeline entirely — analyze the candidate's
+                # own data and let the AI-crafted images carry the product.
+                _progress(record, "analyzing", "No affiliate link — crafting from the candidate's own data.")
+                payload = _payload_from_manual(record, "shopee")
+                payload["resolved_via"] = "candidate"
+                candidate = record.get("candidate") or {}
+                if candidate.get("image_url"):
+                    payload["images"] = [candidate["image_url"]]
+                record["product"] = payload
+                _commit_quiet(record)
+                _craft_shared(record)
+                return
             _progress(record, "validating", "Checking the link.")
 
         # 1. Validate ------------------------------------------------------
@@ -873,163 +1154,8 @@ def _craft_worker(product_id):
                       "Extracted product information %s." % (api_note or "via %s" % payload.get("resolved_via", "link")))
             _commit_quiet(record)
 
-        # 4. Original images -------------------------------------------------
-        with _lock:
-            _progress(record, "downloading_images", "Saving original product images.")
-            _commit_quiet(record)
-        originals = _download_originals(record)
-        with _lock:
-            record["images"] = (record.get("images") or []) + originals
-            _progress(record, "downloading_images",
-                      "%d original image(s) preserved." % len(record.get("images") or []))
-            _commit_quiet(record)
-
-        # 5. Analyze ----------------------------------------------------------
-        with _lock:
-            _progress(record, "analyzing", "Analyzing the product.")
-            _commit_quiet(record)
-        analysis = _analyze_product(record)
-
-        # 6. Select the creative direction (3-level dropdown state) -----------
-        with _lock:
-            _progress(record, "selecting_style", "Selecting the creative direction.")
-            _commit_quiet(record)
-        subject_mode = record.get("subject_mode_override") or ads_characters.get_subject_mode()
-        craft_selection = get_creative_selection()
-        if craft_selection["mode"] == "format":
-            # Level 2 — the owner manually pinned an Ads Format.
-            fmt = video_formats.get_format(craft_selection["format_id"])
-            style = ads_styles.style_from_format(fmt)
-            selection = {
-                "style_id": style["id"], "reason": "Owner-selected format: %s." % fmt["name"],
-                "alternates": [], "subject_mode_note": "",
-            }
-        elif craft_selection["mode"] == "style":
-            # Level 1 — the owner pinned a complete Ads Style preset.
-            style = ads_styles.get_style(craft_selection["style_id"])
-            selection = {
-                "style_id": style["id"], "reason": "Owner-selected Ads Style.",
-                "alternates": [], "subject_mode_note": "",
-            }
-        else:
-            # Level 1 auto — the agent evaluates the product and recommends,
-            # never randomly, with the reason surfaced to the owner.
-            selection = ads_styles.recommend_style(
-                {
-                    "title": (record.get("product") or {}).get("title"),
-                    "description": (record.get("product") or {}).get("description"),
-                    "category": (analysis.get("inferred") or {}).get("category"),
-                    "keywords": ((record.get("product") or {}).get("keywords") or []),
-                },
-                subject_mode=subject_mode,
-            )
-            try:
-                style = ads_styles.get_style(selection["style_id"])
-            except ads_styles.StyleError:
-                style = ads_styles.get_default()
-                selection = {"style_id": style["id"], "reason": "Fallback to the default style.",
-                             "alternates": [], "subject_mode_note": ""}
-        style_snapshot = {
-            "style_id": style["id"],
-            "style_name": style["name"],
-            "style_version": style.get("version", 1),
-            "reason": selection.get("reason", ""),
-            "alternates": selection.get("alternates") or [],
-            "subject_mode_note": selection.get("subject_mode_note", ""),
-            "selected_by": {
-                "auto": "ai", "format": "owner-format", "style": "owner-style",
-            }[craft_selection["mode"]],
-            "snapshot_iso": _iso_now(),
-            # Recipe fields so the Recommendation's creative brief carries the
-            # full frozen direction (hook, CTA, duration, instructions...).
-            "format_id": style.get("format_id", ""),
-            "story_structure": style.get("story_structure", ""),
-            "hook": style.get("hook", ""),
-            "cta": style.get("cta", ""),
-            "duration_hint": style.get("duration_hint", ""),
-            "aspect_ratio": style.get("aspect_ratio", ""),
-            "platforms": style.get("platforms") or [],
-            "audio_direction": style.get("audio_direction", ""),
-            "image_instructions": style.get("image_instructions", ""),
-            "video_instructions": style.get("video_instructions", ""),
-        }
-        analysis["style_selection"] = {
-            "style_id": style_snapshot["style_id"],
-            "reason": style_snapshot["reason"],
-        }
-        with _lock:
-            record["analysis"] = analysis
-            record["style"] = style_snapshot
-            _commit_quiet(record)
-
-        # 7. Recommendation FIRST — original Shopee images alone are enough.
-        #    AI crafting is an enhancement layered on top and can never block
-        #    the Recommendation or fail the product.
-        with _lock:
-            _progress(record, "preparing_recommendation", "Publishing the recommendation from the original images.")
-            _commit_quiet(record)
-        resolved_character = ads_characters.resolve_character(
-            explicit_id=record.get("character_id_override"))
-        character_block = ads_characters.character_brief(resolved_character) \
-            if resolved_character["mode"] == "character" else None
-        if resolved_character["mode"] == "character" and subject_mode != "character":
-            subject_mode = "character"
-        recommendation = ads_recommendations.create_from_product(record, {
-            "style": style_snapshot,
-            "analysis": analysis,
-            "subject_mode": subject_mode,
-            "character": resolved_character if resolved_character["mode"] == "character" else None,
-            "character_block": character_block,
-        })
-        # The Autonomous loop's SEO leg: candidates found by the category
-        # search get a High-CTR / SEO title applied automatically (AI first,
-        # honest offline fallback — capped, and it can never fail the craft).
-        if record.get("origin") == "autonomous":
-            try:
-                from . import ads_seo
-                seo = ads_seo.suggest(recommendation)
-                if seo.get("suggested_title"):
-                    recommendation = ads_recommendations.set_title(
-                        recommendation["id"], seo["suggested_title"])
-            except Exception:  # noqa: BLE001 — SEO is an enhancement, never a gate
-                pass
-        with _lock:
-            record["recommendation_id"] = recommendation["id"]
-            # NOT terminal yet: the product stays in a running state while the
-            # optional enhancement below runs, so the owner's UI keeps polling
-            # and the crafted images appear the moment they attach (marking
-            # "completed" here was the "crafted images show up late" bug).
-            _progress(record, "crafting_images", "Recommendation ready — enhancing with AI-crafted images.")
-            _commit(record)
-
-        # 8. AI-crafted images — OPTIONAL enhancement, appended when they succeed.
-        with _lock:
-            _progress(record, "crafting_images", "Enhancing the recommendation with AI-crafted images.")
-            _commit_quiet(record)
-        try:
-            crafted = _craft_images(record, analysis, style, character_block or {})
-        except Exception as exc:  # noqa: BLE001 — crafting must never fail the product
-            crafted = [{"status": "failed", "error": str(exc)[:300], "created_iso": _iso_now()}]
-        good = [c for c in crafted if c.get("status") == "complete" and c.get("media_id")]
-        with _lock:
-            record["crafted_images"] = crafted
-            if good:
-                try:
-                    ads_recommendations.attach_crafted_images(recommendation["id"], crafted)
-                    note = "Recommendation enhanced with %d AI-crafted image(s)." % len(good)
-                except Exception as exc:  # noqa: BLE001 — attach is best-effort
-                    note = "AI-crafted %d image(s) locally; attaching to the recommendation failed (%s)." % (
-                        len(good), str(exc)[:120])
-            else:
-                note = "AI image crafting unavailable (%s) — Recommendation stands on the original images." % (
-                    (crafted[0].get("error") or crafted[0].get("warning") or "generation failed")[:120])
-            record["craft"] = {
-                "finished_iso": _iso_now(),
-                "image_jobs": [c.get("job_id") for c in crafted if c.get("job_id")],
-                "crafted_count": len(good),
-            }
-            _progress(record, "completed", note)
-            _commit(record)
+        # 4-8. Originals -> analysis -> style -> Recommendation -> images
+        _craft_shared(record)
     except Exception as exc:  # noqa: BLE001 — worker must never die silently
         try:
             with _lock:

@@ -4063,6 +4063,7 @@
   // Initialize the prompt box once the DOM is ready (independent of init).
   ready(ensurePromptBox);
 
+  // init() is called lazily by app.js when the Workspace view becomes active.
   window.Workspace = {
     init: init,
     /* Live agent/model selection for voice bridges (JARVIS/Apollo). */
@@ -4083,5 +4084,4 @@
     _activateWindow: activateWindow,
     _modelDisabledReason: modelDisabledReason,
   };
-  ready(init);
 })();

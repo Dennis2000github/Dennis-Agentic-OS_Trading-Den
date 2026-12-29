@@ -3481,20 +3481,33 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == '/api/studio/free/credentials':
             try:
-                status = dennis_studio_free.save_google_key(body.get("api_key"))
+                provider = str(body.get("provider") or "google").strip().lower()
+                if provider == "huggingface":
+                    status = dennis_studio_free.save_hf_token(body.get("token") or body.get("api_key"))
+                else:
+                    status = dennis_studio_free.save_google_key(body.get("api_key"))
                 return self.send_json({"credentials": status, "capabilities": dennis_studio_free.capabilities()})
             except Exception as exc:
                 return self._studio_send_error(exc)
 
         if path == '/api/studio/free/test':
             try:
+                provider = str(body.get("provider") or "google").strip().lower()
+                if provider == "huggingface":
+                    ok = dennis_studio_free.hf_available()
+                    return self.send_json({"ok": ok, "provider": "huggingface",
+                                           "message": "Token stored." if ok else "No Hugging Face token stored yet."})
                 return self.send_json(dennis_studio_free.test_google_key())
             except Exception as exc:
                 return self._studio_send_error(exc)
 
         if path == '/api/studio/free/credentials/delete':
             try:
-                status = dennis_studio_free.delete_google_key()
+                provider = str(body.get("provider") or "google").strip().lower()
+                if provider == "huggingface":
+                    status = dennis_studio_free.delete_hf_token()
+                else:
+                    status = dennis_studio_free.delete_google_key()
                 return self.send_json({"credentials": status, "capabilities": dennis_studio_free.capabilities()})
             except Exception as exc:
                 return self._studio_send_error(exc)
@@ -5978,6 +5991,11 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
 class DennisHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # The dashboard boots with a burst of parallel API calls and each one
+    # opens its own connection (HTTP/1.0). The socketserver default backlog
+    # of 5 drops/refuses connections under that burst, causing multi-second
+    # SYN retries in the browser.
+    request_queue_size = 256
 
     def handle_error(self, request, client_address):
         # SSE clients disconnect abruptly all the time; don't spam tracebacks.
@@ -6051,11 +6069,54 @@ def run(port=PORT):
     # provider-backed generation, and start the publishing scheduler for
     # owner-approved scheduled uploads.
     dennis_genesis_render.set_runner(STUDIO_RUNNER)
+    # GENESIS renders are worker threads — a restart orphans any render that
+    # was active. Report them honestly failed instead of leaving them to spin
+    # (and block their projects) forever.
+    try:
+        interrupted = dennis_genesis_render.recover_interrupted()
+        if interrupted.get("recovered"):
+            print(f"  GENESIS render recovery: {len(interrupted['recovered'])} interrupted render(s) marked failed.")
+    except Exception as exc:
+        print(f"  GENESIS render recovery skipped: {exc}")
     dennis_genesis_publish.start_scheduler()
     # COSMOS autonomy: every intelligence/division set to Autonomous runs its
     # own capability every six hours and tops up after a draft. Override
     # divisions are never touched by the scheduler.
     dennis_cosmos_scheduler.start_scheduler()
+    # Warm the shared integration caches off the request path so the first
+    # dashboard load never blocks on the live Composio account list or the
+    # YouTube identity probe.
+    def _warm_integration_caches():
+        try:
+            from backend import composio as _warm_composio
+            _warm_composio.connections()
+        except Exception:
+            pass
+        try:
+            from backend.integrations import youtube as _warm_youtube
+            _warm_youtube.connected_channel()
+        except Exception:
+            pass
+        try:
+            # TTS catalog queries the Kokoro voice list plus live cloud voice
+            # lists (when keys exist), and status probes the ElevenLabs
+            # subscription quota. Warm both so the JARVIS boot never pays
+            # those cold outbound calls.
+            dennis_tts.catalog()
+            dennis_tts.status()
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm_integration_caches, daemon=True,
+                     name="integration-cache-warm").start()
+    # Automatic script generation: drafted topics go straight to SCRIBE
+    # (free-first router) + thumbnail strategist on one background worker.
+    from backend import script_auto as dennis_script_auto
+    try:
+        dennis_script_auto.ensure_worker()
+        print("  Script auto-generation worker: on (free-first SCRIBE)")
+    except Exception as exc:
+        print(f"  Script auto-generation worker skipped: {exc}")
     # Ads Studio: recover craft runs interrupted by a restart (honest
     # requires_attention states, originals preserved) and keep the shared
     # Ads Style + Video Format Vault skills current.

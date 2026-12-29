@@ -228,3 +228,17 @@ def normalize_key(text):
     text = str(text or "").lower()
     text = re.sub(r"[^a-z0-9\s]", " ", text)
     return " ".join(token for token in text.split() if token)
+
+
+def normalize_division(value, default=None):
+    """Normalize a division id (``ads``/``youtube``).
+
+    When ``default`` is supplied, unknown values fall back to it (used when
+    filtering legacy records); otherwise an unknown division raises.
+    """
+    key = str(value or "").strip().lower()
+    if key in DIVISIONS:
+        return key
+    if default is not None:
+        return default
+    raise CosmosError("invalid_division", "Division must be ads or youtube.", 400)

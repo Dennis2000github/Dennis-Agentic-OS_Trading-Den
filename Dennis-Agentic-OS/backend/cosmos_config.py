@@ -4,8 +4,10 @@ Two independent domains, one shared shape:
 
 * **Ads** — five editable commerce templates. The effective configuration is
   the selected Ads template plus the Ads Studio workspace settings.
-* **YouTube** — the selected channel configuration plus one of five editable
-  video templates. Existing channels are managed by ``youtube_channels``.
+* **YouTube** — the selected channel configuration plus one of the sixteen
+  imported video-style skill templates. The templates are projected from the
+  canonical Universal Skill Registry (``cosmos_video_templates``), never
+  duplicated here. Existing channels are managed by ``youtube_channels``.
 
 Every execution stores the effective snapshot it ran with. Editing a template
 changes subsequent executions only; historical records keep their snapshot.
@@ -171,73 +173,146 @@ DEFAULT_ADS_TEMPLATES = [
     },
 ]
 
-DEFAULT_YOUTUBE_TEMPLATES = [
-    {
-        "id": "educational-video",
-        "name": "Educational Video",
-        "description": "A structured explainer that answers one audience question with practical, sourced teaching.",
-        "video_style": "Animated educational explainer",
-        "format": "longform",
-        "default_duration_min": 12,
-        "structure": ["Hook", "The question", "Step-by-step explanation", "Worked example", "Common mistakes", "Recap", "Next step"],
-        "visual_approach": "Clean animated diagrams, labelled examples and chapter cards; no stock-photo filler.",
-        "script_direction": "Plain language, one idea per section, concrete examples, explicit sources and no fabricated credentials.",
-        "audience_interests": ["Practical tutorials", "Beginner explainers", "Tool walkthroughs", "Common mistakes"],
-        "restrictions": ["No fabricated statistics", "No guaranteed outcomes", "No individualized professional advice"],
-    },
-    {
-        "id": "documentary-explainer",
-        "name": "Documentary / Explainer",
-        "description": "A narrative documentary explainer that investigates a question across evidence and perspectives.",
-        "video_style": "Documentary-style explainer with archival and animated sequences",
-        "format": "longform",
-        "default_duration_min": 18,
-        "structure": ["Cold open", "Central question", "Context", "Evidence chapters", "Counterpoint", "Synthesis", "Closing implication"],
-        "visual_approach": "Cinematic b-roll direction, archival source cards, maps and timeline graphics.",
-        "script_direction": "Narrative but factual; attribute every claim; separate verified facts from interpretation.",
-        "audience_interests": ["Investigations", "History and context", "Business stories", "Evidence-led analysis"],
-        "restrictions": ["No fabricated interviews", "No unlicensed archival footage", "No sensational unsupported claims"],
-    },
-    {
-        "id": "faceless-youtube",
-        "name": "Faceless YouTube",
-        "description": "Voice-led, screen-and-motion content that needs no on-camera presenter.",
-        "video_style": "Faceless voiceover with screen recordings, motion graphics and b-roll",
-        "format": "longform",
-        "default_duration_min": 10,
-        "structure": ["Hook", "Promise", "Demonstration", "Evidence", "Practical takeaway", "CTA"],
-        "visual_approach": "Screen capture, UI zooms, kinetic typography and simple diagrams; consistent brand palette.",
-        "script_direction": "Conversational voiceover written for the ear; short sentences; clear transitions; no filler.",
-        "audience_interests": ["Tool tutorials", "Productivity systems", "Software comparisons", "Automation"],
-        "restrictions": ["No misleading screen recordings", "No unlicensed footage", "No fake presenter credentials"],
-    },
-    {
-        "id": "entertainment-storytelling",
-        "name": "Entertainment / Storytelling",
-        "description": "Character-led or narrative entertainment with a clear story arc.",
-        "video_style": "Character storytelling with animated scenes",
-        "format": "longform",
-        "default_duration_min": 14,
-        "structure": ["Setup", "Inciting incident", "Rising tension", "Turn", "Resolution", "Lesson"],
-        "visual_approach": "Expressive character animation, consistent world design, emotional lighting.",
-        "script_direction": "Strong voice, scene-based writing, show-don't-tell; fiction must be labelled as fiction.",
-        "audience_interests": ["Stories", "Characters", "Dramatic lessons", "Relatable situations"],
-        "restrictions": ["Label fiction clearly", "No real-person defamation", "No misleading factual framing"],
-    },
-    {
-        "id": "product-review",
-        "name": "Product Review",
-        "description": "An evidence-led product review with hands-on demonstration and clear disclosure.",
-        "video_style": "Hands-on review with close-ups and structured verdict",
-        "format": "longform",
-        "default_duration_min": 9,
-        "structure": ["Hook", "What it is", "Hands-on demonstration", "Pros and cons", "Who it is for", "Verdict", "Disclosure"],
-        "visual_approach": "Clean product close-ups, real usage, comparison shots and honest on-screen ratings.",
-        "script_direction": "State what was tested and for how long; separate measured results from impressions; disclose sponsorship or affiliate links.",
-        "audience_interests": ["Buying advice", "Comparisons", "Real-world tests", "Value analysis"],
-        "restrictions": ["Disclose sponsorship and affiliate links", "No fabricated test results", "No unverified safety claims"],
-    },
+YOUTUBE_DEFAULT_TEMPLATE_ID = "video-vox-editorial-explainer"
+
+# The five generic YouTube templates that shipped before the 16 imported
+# video-style skills. Persisted configs are migrated off these ids lazily.
+_LEGACY_YOUTUBE_TEMPLATE_IDS = (
+    "educational-video",
+    "documentary-explainer",
+    "faceless-youtube",
+    "entertainment-storytelling",
+    "product-review",
+)
+
+_LEGACY_YOUTUBE_REMAP = {
+    "educational-video": "video-all-answers-science-paradox",
+    "documentary-explainer": "video-fern-3d-noir-documentary",
+    "faceless-youtube": "video-vox-editorial-explainer",
+    "entertainment-storytelling": "video-zelva-25d-parallax-story",
+    "product-review": "video-vox-editorial-explainer",
+}
+
+# Domain metadata (format/duration) for the imported style templates. Any new
+# style template added to the skill registry still projects with sensible
+# defaults through _video_style_format().
+_VIDEO_STYLE_FORMATS = {
+    "video-vox-editorial-explainer": ("longform", 12),
+    "video-fern-3d-noir-documentary": ("longform", 18),
+    "video-cgp-grey-stickman-essay": ("longform", 10),
+    "video-engineered-within-3d-cutaway": ("longform", 10),
+    "video-mythic-shadow-puppet-theater": ("longform", 12),
+    "video-ghibli-anime-cooking-asmr": ("longform", 10),
+    "video-all-answers-science-paradox": ("shorts", 1),
+    "video-aimkid-rubber-hose-cartoon": ("shorts", 1),
+    "video-guldies-claymation-stopmotion": ("shorts", 1),
+    "video-minutephysics-whiteboard-doodle": ("shorts", 1),
+    "video-paint-explainer-comic-listicle": ("shorts", 2),
+    "video-pixelatepast-blocky-storytime": ("shorts", 1),
+    "video-rick-clips-3d-stickman": ("shorts", 1),
+    "video-three-d-series-civil-physics": ("shorts", 1),
+    "video-zack-d-3d-explainer": ("shorts", 1),
+    "video-zelva-25d-parallax-story": ("shorts", 1),
+}
+
+_LONGFORM_STRUCTURE = [
+    "Cold open hook",
+    "Central question",
+    "Context and evidence",
+    "Main chapters",
+    "Visual proof and data",
+    "Synthesis",
+    "Closing takeaway",
+    "Next step",
 ]
+
+_SHORTS_STRUCTURE = [
+    "Frame-1 hook",
+    "Setup",
+    "Escalating visual beats",
+    "Proof and turn",
+    "Payoff",
+    "Call to action",
+]
+
+
+def _video_style_format(template_id, item):
+    if template_id in _VIDEO_STYLE_FORMATS:
+        return _VIDEO_STYLE_FORMATS[template_id]
+    haystack = " ".join([
+        str(template_id or ""),
+        str(item.get("title") or ""),
+        str(item.get("description") or ""),
+        " ".join(str(tag) for tag in (item.get("tags") or [])),
+    ]).lower()
+    if "short" in haystack or "reel" in haystack:
+        return ("shorts", 2)
+    return ("longform", 10)
+
+
+def _project_youtube_template(item):
+    """Project one canonical video-style skill into a YouTube config template."""
+    template_id = str(item.get("id") or "").strip()
+    title = str(item.get("title") or item.get("name") or template_id).strip()
+    description = str(item.get("description") or "").strip()
+    if not description or description in (">", ">-", ">+", "|", "|-", "|+"):
+        description = "Imported video style skill pipeline for %s." % title
+    fmt, duration = _video_style_format(template_id, item)
+    tags = [str(tag) for tag in (item.get("tags") or []) if tag]
+    style_tags = [tag for tag in tags if tag not in ("video-template", "video-style-16")]
+    structure = _LONGFORM_STRUCTURE if fmt == "longform" else _SHORTS_STRUCTURE
+    tag_text = ", ".join(style_tags) or "style-native visuals"
+    return {
+        "id": template_id,
+        "name": title,
+        "description": description,
+        "video_style": title,
+        "format": fmt,
+        "default_duration_min": duration,
+        "structure": list(structure),
+        "visual_approach": "Follow the imported \"%s\" skill's style bible (%s) with its deterministic, beat-driven visual pipeline and QA gates." % (title, tag_text),
+        "script_direction": "Follow the \"%s\" skill's script, pacing and narration rules; pause for owner confirmation at Stage 1 and keep every claim sourced and honest." % title,
+        "audience_interests": ["Style-faithful videos", "Reference-driven pacing"] + [tag.replace("-", " ") for tag in style_tags[:4]],
+        "restrictions": [
+            "No fabricated claims or statistics",
+            "Follow the imported skill's environment and QA gates",
+            "Do not render or publish without owner approval",
+        ],
+        "template_pack": item.get("template_pack") or "video-style-16",
+        "skill_path": item.get("path") or "",
+    }
+
+
+def _youtube_defaults():
+    """Project the 16 video-style skill templates from the canonical registry."""
+    from . import cosmos_video_templates
+
+    listing = cosmos_video_templates.list_templates(category="video_style_template")
+    rows = []
+    seen = set()
+    for item in listing.get("templates") or []:
+        if not isinstance(item, dict):
+            continue
+        template_id = item.get("id")
+        if not template_id or template_id in seen:
+            continue
+        seen.add(template_id)
+        rows.append(_project_youtube_template(item))
+    if not rows:
+        raise common.CosmosError(
+            "video_templates_unavailable",
+            "No imported video style templates were found in the skill registry.",
+            500,
+        )
+    return rows
+
+
+def _default_youtube_active_id(templates):
+    ids = [item.get("id") for item in templates or [] if item.get("id")]
+    if YOUTUBE_DEFAULT_TEMPLATE_ID in ids:
+        return YOUTUBE_DEFAULT_TEMPLATE_ID
+    return ids[0] if ids else None
+
 
 _TEMPLATE_FIELDS = {
     "ads": (ADS_TEMPLATE_FIELDS, ADS_LIST_FIELDS),
@@ -249,7 +324,7 @@ def _defaults(domain):
     if domain == "ads":
         return copy.deepcopy(DEFAULT_ADS_TEMPLATES)
     if domain == "youtube":
-        return copy.deepcopy(DEFAULT_YOUTUBE_TEMPLATES)
+        return _youtube_defaults()
     raise common.CosmosError("unknown_domain", "Unknown intelligence domain.", 404)
 
 
@@ -264,12 +339,13 @@ def _validate_domain(domain):
 # Store
 # ---------------------------------------------------------------------------
 def _blank_config():
+    youtube_templates = _defaults("youtube")
     return {
         "version": common.SCHEMA_VERSION,
         "ads_templates": _defaults("ads"),
-        "youtube_templates": _defaults("youtube"),
+        "youtube_templates": youtube_templates,
         "active_ads_template_id": DEFAULT_ADS_TEMPLATES[0]["id"],
-        "active_youtube_template_id": DEFAULT_YOUTUBE_TEMPLATES[0]["id"],
+        "active_youtube_template_id": _default_youtube_active_id(youtube_templates),
         "active_youtube_channel_id": None,
         "updated_at": common.now(),
         "updated_iso": common.iso(),
@@ -287,27 +363,53 @@ def _load_config():
     changed = False
     for domain in ("ads", "youtube"):
         key = "%s_templates" % domain
+        defaults = _defaults(domain)
         items = data.get(key)
         if not isinstance(items, list):
-            data[key] = _defaults(domain)
+            data[key] = items = defaults
             changed = True
-            continue
-        known = {item.get("id") for item in items if isinstance(item, dict)}
-        for default in _defaults(domain):
-            if default["id"] not in known:
-                items.append(default)
-                changed = True
-    if not _template_ids(data, "ads"):
+        else:
+            if domain == "youtube":
+                # Replace the five legacy generic templates with the 16
+                # imported video-style skill templates (owner edits to skill
+                # templates are preserved).
+                filtered = [
+                    item for item in items
+                    if isinstance(item, dict) and item.get("id") not in _LEGACY_YOUTUBE_TEMPLATE_IDS
+                ]
+                if len(filtered) != len(items):
+                    items = data[key] = filtered
+                    changed = True
+            known = {item.get("id") for item in items if isinstance(item, dict)}
+            for default in defaults:
+                if default["id"] not in known:
+                    items.append(default)
+                    known.add(default["id"])
+                    changed = True
+    ad_ids = _template_ids(data, "ads")
+    if not ad_ids:
         data["ads_templates"] = _defaults("ads")
+        ad_ids = _template_ids(data, "ads")
         changed = True
-    if not _template_ids(data, "youtube"):
+    youtube_ids = _template_ids(data, "youtube")
+    if not youtube_ids:
         data["youtube_templates"] = _defaults("youtube")
+        youtube_ids = _template_ids(data, "youtube")
         changed = True
-    if data.get("active_ads_template_id") not in _template_ids(data, "ads"):
-        data["active_ads_template_id"] = _template_ids(data, "ads")[0]
+    if data.get("active_ads_template_id") not in ad_ids:
+        data["active_ads_template_id"] = ad_ids[0]
         changed = True
-    if data.get("active_youtube_template_id") not in _template_ids(data, "youtube"):
-        data["active_youtube_template_id"] = _template_ids(data, "youtube")[0]
+    active_youtube = data.get("active_youtube_template_id")
+    if active_youtube in _LEGACY_YOUTUBE_REMAP:
+        mapped = _LEGACY_YOUTUBE_REMAP[active_youtube]
+        if mapped not in youtube_ids:
+            mapped = YOUTUBE_DEFAULT_TEMPLATE_ID if YOUTUBE_DEFAULT_TEMPLATE_ID in youtube_ids else youtube_ids[0]
+        data["active_youtube_template_id"] = mapped
+        changed = True
+    elif active_youtube not in youtube_ids:
+        data["active_youtube_template_id"] = (
+            YOUTUBE_DEFAULT_TEMPLATE_ID if YOUTUBE_DEFAULT_TEMPLATE_ID in youtube_ids else youtube_ids[0]
+        )
         changed = True
     data.setdefault("active_youtube_channel_id", None)
     if changed:
@@ -421,6 +523,17 @@ def set_active_template(domain, template_id):
         data["updated_at"] = common.now()
         data["updated_iso"] = common.iso()
         common.write_json(common.CONFIG_FILE, data)
+    if domain == "youtube":
+        # Profile ↔ video-style sync: the active editorial profile follows the
+        # selected style so every generated script adapts to it automatically.
+        try:
+            from . import youtube_channels
+
+            channel = _resolve_channel()
+            if channel and channel.get("id"):
+                youtube_channels.update_channel(channel["id"], {"style_template_id": found["id"]})
+        except Exception:
+            pass  # sync is best-effort; the template switch itself succeeded
     return {"active_%s_template_id" % domain: found["id"]}
 
 
@@ -428,13 +541,83 @@ def set_active_channel(channel_id):
     from . import youtube_channels
 
     channel = youtube_channels.get_channel(channel_id)
+    # Keep the Studio workspace's active editorial profile in lockstep with
+    # the COSMOS config so topic/backlog APIs and recommendation snapshots
+    # always resolve the same niche.
+    youtube_channels.activate_channel(channel["id"])
     with common.acquire():
         data = _load_config()
+        previous_channel_id = data.get("active_youtube_channel_id")
         data["active_youtube_channel_id"] = channel["id"]
         data["updated_at"] = common.now()
         data["updated_iso"] = common.iso()
         common.write_json(common.CONFIG_FILE, data)
+    if previous_channel_id != channel["id"]:
+        # Profile-switch synchronization: every topic follows the profile.
+        # 1. The newly active profile inherits the currently selected video
+        #    style, so generation under it adapts to the same style.
+        # 2. Its drafted topics that have no script yet are enqueued for
+        #    automatic generation under this profile.
+        try:
+            active_template = data.get("active_youtube_template_id")
+            if active_template and channel.get("style_template_id") != active_template:
+                youtube_channels.update_channel(channel["id"], {"style_template_id": active_template})
+        except Exception:
+            pass
+        try:
+            from . import script_auto
+
+            script_auto.enqueue_pending_for_profile(channel["id"])
+        except Exception:
+            pass
     return {"active_youtube_channel_id": channel["id"]}
+
+
+# Fields the owner may edit on an editorial profile from COSMOS. Connected
+# YouTube identity (``youtube_account``, OAuth tokens, saved channels) is
+# deliberately not in this allowlist: an editorial profile's niche is stored
+# independently from whichever live YouTube channel is connected.
+EDITORIAL_PROFILE_FIELDS = (
+    "name",
+    "tagline",
+    "handle",
+    "description",
+    "target_audience",
+    "audience_age_focus",
+    "language",
+    "country",
+    "content_niche",
+    "editorial_guidelines",
+    "default_voice",
+    "default_visual_style",
+    "narration_personality",
+    "monetization_objective",
+    "content_pillars",
+    "content_cycle",
+    "publishing",
+    # Video-style sync: selecting a video style updates the active editorial
+    # profile automatically so scripts adapt to the chosen style.
+    "style_template_id",
+)
+
+
+def update_youtube_channel(channel_id, patch):
+    """Update one editorial profile (niche, audience, guidelines...)."""
+    from . import youtube_channels
+
+    if not isinstance(patch, dict):
+        raise common.CosmosError("invalid_channel", "Channel payload must be a JSON object.", 400)
+    cleaned = {field: patch[field] for field in EDITORIAL_PROFILE_FIELDS if field in patch}
+    if not cleaned:
+        raise common.CosmosError(
+            "invalid_channel",
+            "Provide at least one editorial profile field to update.",
+            400,
+        )
+    try:
+        return youtube_channels.update_channel(channel_id, cleaned)
+    except youtube_channels.common.YoutubeError as exc:
+        raise common.CosmosError(exc.code, exc.message, exc.status)
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +771,8 @@ def effective_youtube(template_id=None, channel_id=None):
         "language": channel.get("language"),
         "country": channel.get("country"),
         "content_pillars": copy.deepcopy(channel.get("content_pillars") or []),
+        "content_cycle": copy.deepcopy(channel.get("content_cycle") or {}),
+        "style_template_id": channel.get("style_template_id"),
         "editorial_guidelines": channel.get("editorial_guidelines"),
         "publishing": copy.deepcopy(channel.get("publishing") or {}),
         "default_voice": channel.get("default_voice"),

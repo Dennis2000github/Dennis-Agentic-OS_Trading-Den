@@ -45,6 +45,9 @@
     initialized: false,
     mediaToken: null,
     mediaTokenLoading: false,
+    mediaTokenPromise: null,
+    formatPage: null,
+    prodTimer: null,
     queue: { counts: {}, active: [], total: 0 },
     products: [],
     recs: [],
@@ -110,19 +113,22 @@
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
     }
-    return fetch("/api/studio/ads" + path, init).then(function (response) {
-      if (timer) clearTimeout(timer);
-      return response.text().then(function (text) {
-        var data = null;
-        try { data = text ? JSON.parse(text) : null; } catch (err) { data = null; }
-        if (!response.ok) {
-          var message = (data && (data.error || data.message)) || ("HTTP " + response.status);
-          var error = new Error(message);
-          error.code = data && data.code;
-          error.status = response.status;
-          throw error;
-        }
-        return data;
+    return loadToken().then(function (token) {
+      if (token) init.headers["X-Dennis-Token"] = token;
+      return fetch("/api/studio/ads" + path, init).then(function (response) {
+        if (timer) clearTimeout(timer);
+        return response.text().then(function (text) {
+          var data = null;
+          try { data = text ? JSON.parse(text) : null; } catch (err) { data = null; }
+          if (!response.ok) {
+            var message = (data && (data.error || data.message)) || ("HTTP " + response.status);
+            var error = new Error(message);
+            error.code = data && data.code;
+            error.status = response.status;
+            throw error;
+          }
+          return data;
+        });
       });
     }).catch(function (err) {
       if (timer) clearTimeout(timer);
@@ -140,18 +146,22 @@
   function loadToken(force) {
     if (typeof fetch === "undefined") return Promise.resolve(null);
     if (S.mediaToken && !force) return Promise.resolve(S.mediaToken);
-    if (S.mediaTokenLoading) return Promise.resolve(null);
+    if (S.mediaTokenPromise && !force) return S.mediaTokenPromise;
     S.mediaTokenLoading = true;
-    return fetch("/api/auth/session").then(function (response) { return response.json(); })
+    S.mediaTokenPromise = fetch("/api/auth/session", { cache: "no-store" }).then(function (response) { return response.json(); })
       .then(function (data) {
         S.mediaToken = (data && data.token) || null;
         S.mediaTokenLoading = false;
-        if (S.mediaToken) refresh(); // re-render previews that loaded before the token
+        if (S.mediaToken) {
+          refresh(); // re-render previews that loaded before the token
+          renderFormatPopover(); // and any open Format Library reference cards
+        }
         return S.mediaToken;
       }).catch(function () {
         S.mediaTokenLoading = false;
         return null;
       });
+    return S.mediaTokenPromise;
   }
 
   function mediaSrc(url) {
@@ -230,6 +240,7 @@
     return api("/recommendations").then(function (data) {
       S.recs = data.recommendations || [];
       renderRecs();
+      ensureProductionPolling();
     }).catch(function (err) { toast("Could not load recommendations: " + describeError(err)); });
   }
 
@@ -268,6 +279,11 @@
     var link = product.affiliate_url || "";
     var pill = enhancingProduct(rec.id) ? "Crafting images…" : "";
     var tag = rec.origin === "autonomous" ? "Autonomous" : "";
+    // Production state comes from the job entry's synced status (the render
+    // worker mirrors terminal states back onto the recommendation).
+    var job = (rec.production_jobs || []).slice(-1)[0] || null;
+    var producing = rec.status === "in_production" && (rec.production_jobs || []).length
+      && ["succeeded", "failed", "cancelled", "render_failed"].indexOf(job && job.status) === -1;
     return '<div class="cosmos-card is-thumb cosmos-vidcard" data-adsflow-rec="' + esc(rec.id) + '">' +
       vidcardMedia(image && image.url, (rec.title || "P").charAt(0), pill, tag) +
       '<div class="cosmos-vidcard-body">' +
@@ -276,14 +292,42 @@
       (link
         ? '<a class="cosmos-craft-cardlink" href="' + esc(link) + '" target="_blank" rel="noopener noreferrer" ' +
           'title="Open the affiliate link"><i data-lucide="external-link" class="w-3 h-3"></i> Affiliate link</a>'
-        : "") +
+        : '<span class="cosmos-card-link is-none" title="Crafted without an affiliate link — paste one to attach commission tracking">No affiliate link yet</span>') +
       '<div class="cosmos-craft-cardactions">' +
       '<button type="button" class="cosmos-btn is-compact" data-adsflow-rec-details="' + esc(rec.id) + '">Details</button>' +
-      '<button type="button" class="cosmos-btn is-primary is-compact" data-adsflow-rec-produce="' + esc(rec.id) + '">Produce</button>' +
+      (producing
+        ? '<button type="button" class="cosmos-btn is-danger is-compact" data-adsflow-rec-cancel="' + esc(rec.id) + '">Cancel</button>'
+        : '<button type="button" class="cosmos-btn is-primary is-compact" data-adsflow-rec-produce="' + esc(rec.id) + '">Produce</button>') +
       '<button type="button" class="cosmos-btn is-icon cosmos-craft-danger" data-adsflow-rec-delete="' + esc(rec.id) +
       '" aria-label="Delete" title="Delete"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>' +
       "</div>" +
+      productionStrip(rec, job, producing) +
       "</div></div>";
+  }
+
+  function productionStrip(rec, job, producing) {
+    if (producing) {
+      return '<div class="cosmos-craft-prodprogress" data-prod-progress="' + esc(rec.id) + '">' +
+        '<i data-lucide="loader" class="w-3.5 h-3.5 cosmos-craft-progspin"></i>' +
+        '<span>Production rendering — queued…</span></div>';
+    }
+    if (job && job.status === "succeeded") {
+      return '<div class="cosmos-craft-prodprogress is-done" data-prod-progress="' + esc(rec.id) + '">' +
+        '<i data-lucide="check" class="w-3.5 h-3.5"></i><span>Video ready</span>' +
+        (job.media_id
+          ? ' <a href="' + esc(mediaSrc("/api/studio/media/" + job.media_id)) + '" target="_blank" rel="noopener">watch →</a>'
+          : "") + "</div>";
+    }
+    if (job && (job.status === "failed" || job.status === "render_failed")) {
+      return '<div class="cosmos-craft-prodprogress is-error" data-prod-progress="' + esc(rec.id) + '">' +
+        '<i data-lucide="alert-triangle" class="w-3.5 h-3.5"></i>' +
+        "<span>" + esc(String(job.error || "Production failed.").slice(0, 160)) + "</span></div>";
+    }
+    if (job && job.status === "cancelled") {
+      return '<div class="cosmos-craft-prodprogress" data-prod-progress="' + esc(rec.id) + '">' +
+        '<i data-lucide="ban" class="w-3.5 h-3.5"></i><span>Production cancelled — Produce again whenever you like.</span></div>';
+    }
+    return "";
   }
 
   function renderRecs() {
@@ -600,7 +644,9 @@
         "<p class='cosmos-craft-detailmeta'>Seller: " + esc(product.seller || "—") + " · Price: ₱" + price +
         (product.rating ? " · ★ " + esc(product.rating) : "") + (product.sold_count != null ? " · " + esc(product.sold_count) + " sold" : "") + "</p>" +
         "<p class='cosmos-craft-detailmeta'>" + (dataGaps ? "Not retrieved (never fabricated): " + dataGaps : "All key data retrieved.") + "</p>" +
-        '<p class="cosmos-craft-detailmeta"><a href="' + esc(product.affiliate_url || "#") + '" target="_blank" rel="noopener">Affiliate link ↗</a></p>' +
+        (product.affiliate_url
+          ? '<p class="cosmos-craft-detailmeta"><a href="' + esc(product.affiliate_url) + '" target="_blank" rel="noopener">Affiliate link ↗</a></p>'
+          : '<p class="cosmos-craft-detailmeta cosmos-craft-nolink">No affiliate link yet — this was crafted from the candidate data only; paste the link to attach commission tracking.</p>') +
         "<h4>Original images (Shopee)</h4><div class='cosmos-craft-shots'>" + (originalImgs || "<span class='cosmos-craft-detailmeta'>None preserved.</span>") + "</div></div>",
         "<div><h4>Creative intelligence</h4>" +
         "<p class='cosmos-craft-detailmeta'><strong>Creative mode:</strong> " + (mode === "format" ? "Format — motion control" : "Style — prompt presets") + "</p>" +
@@ -770,19 +816,36 @@
   }
 
   function openStyleChangeModal(recId) {
-    api("/styles").then(function (data) {
-      var options = data.styles || [];
-      var body = ['<p class="cosmos-craft-note">Pick a different Ads Style for this recommendation. The new style is frozen with its version; the old snapshot stays in history.</p>'];
-      if (!options.length) body.push('<p class="cosmos-craft-note">No styles available yet.</p>');
-      else body.push('<select id="cosmos-craft-recstyle-select" class="cosmos-craft-input">' +
-        options.map(function (style) {
-          return '<option value="' + esc(style.id) + '">' + esc(style.name) + " — " + esc((style.subject_modes || []).join("/")) + "</option>";
-        }).join("") + "</select>");
+    // The Ads Style dropdown lists the Vault skills created from reference
+    // videos — they survive deleting the video from the Format Library, so
+    // every recipe stays reusable here.
+    api("/reference-skills").then(function (data) {
+      var options = data.skills || [];
+      var body = ['<p class="cosmos-craft-note">Pick a reference recipe (Vault skill) for this recommendation. ' +
+        "These skills were created from your reference videos and stay available even after the video is deleted from the Format Library. " +
+        "The recipe is frozen with its version; the old snapshot stays in history.</p>"];
+      if (!options.length) {
+        body.push('<p class="cosmos-craft-note">No reference skills yet — attach a reference video in the Format Library; ' +
+          "its reverse-engineered skill appears here.</p>");
+      } else {
+        body.push('<select id="cosmos-craft-recstyle-select" class="cosmos-craft-input">' +
+          options.map(function (skill) {
+            var meta = [];
+            if (skill.platform) meta.push(esc(skill.platform));
+            if (skill.duration_text) meta.push(esc(skill.duration_text) + "s source");
+            if (skill.beats) meta.push(esc(skill.beats) + " beats");
+            if (skill.clip_seconds) meta.push("~" + esc(skill.clip_seconds) + "s clip");
+            return '<option value="' + esc(skill.id) + '">' + esc(skill.name) +
+              (meta.length ? " — " + meta.join(" · ") : "") + "</option>";
+          }).join("") + "</select>");
+        body.push('<p class="cosmos-craft-note">Production mirrors the recipe: first ~' +
+          esc((options[0].clip_seconds) || 10) + "s of the captured structure, with the product replaced 1:1.</p>");
+      }
       openModal("Change Ads Style", body, function () {
         var select = $("cosmos-craft-recstyle-select");
-        if (!select || !select.value) { throw new Error("No style is available to select."); }
+        if (!select || !select.value) { throw new Error("No reference skill is available to select."); }
         return api("/recommendations/" + recId + "/style", { method: "POST", body: { style_id: select.value } })
-          .then(function () { toast("Style changed."); loadRecs(); loadRecModalRefresh(recId); });
+          .then(function () { toast("Reference skill selected — its recipe is frozen into the production brief."); loadRecs(); loadRecModalRefresh(recId); });
       });
     }).catch(function (err) { toast(describeError(err)); });
   }
@@ -903,7 +966,26 @@
   function openProductionReview(recId) {
     closeModal();
     closeFormatPopover();
-    api("/recommendations/" + recId + "/production").then(function (payload) {
+    function loadFreeModels() {
+      if (!S.mediaToken) return Promise.resolve(null);
+      return fetch("/api/studio/free/models", { headers: { "X-Dennis-Token": S.mediaToken } })
+        .then(function (response) { return response.json(); })
+        .catch(function () { return null; });
+    }
+    Promise.all([
+      api("/recommendations/" + recId + "/production"),
+      loadFreeModels(),
+    ]).then(function (loaded) {
+      var payload = loaded[0];
+      var free = loaded[1] || {};
+      var videoEngines = free.video_engines || [];
+      var defaultEngine = free.huggingface ? "hf-wan2.1-t2v"
+        : (free.google ? "veo-3.0-fast-generate-001"
+          : ((videoEngines[0] || {}).id || "hf-wan2.1-t2v"));
+      var engineHint = !(free.huggingface || free.google)
+        ? "<p class='cosmos-craft-detailmeta'><strong>Setup:</strong> no free video key yet — add a free " +
+          "Hugging Face token (huggingface.co/settings/tokens) or a Google AI key in Provider Setup.</p>"
+        : "";
       var review = payload.review_context || {};
       var character = review.character || {};
       var reference = review.reference || null;
@@ -922,6 +1004,9 @@
         ((reference.fallback_notes) || []).forEach(function (note) {
           referenceNote += "<p class='cosmos-craft-detailmeta'><strong>Note:</strong> " + esc(note) + "</p>";
         });
+        if (reference.audio_mode === "silent") {
+          referenceNote += "<p class='cosmos-craft-detailmeta'><strong>Audio:</strong> SILENT render — no speech, no music (music-plagiarism guard).</p>";
+        }
       }
       openModal("Production review — confirm before GENESIS starts", [
         '<p class="cosmos-craft-note">Review the production configuration. Video generation begins ONLY after you confirm. Craft never reaches this point on its own.</p>',
@@ -939,9 +1024,17 @@
         modeNote +
         referenceNote +
         "<p class='cosmos-craft-detailmeta'><strong>Scenes:</strong> " + ((payload.scenes || []).length) +
-        " · <strong>Crafted refs:</strong> " + ((review.crafted_media_ids || []).length) +
+        " · <strong>Primary outfit:</strong> " + (review.primary_outfit_media_id ? "1" : "0") +
+        " · <strong>Variety looks:</strong> " + ((review.variety_media_ids || []).length) +
+        ((review.variety_media_ids || []).length ? " (fast outfit transitions)" : "") +
         " · <strong>Originals:</strong> " + ((review.original_media_ids || []).length) + "</p></div>",
-        "<div><label class='cosmos-craft-label'>Target platforms<div class='cosmos-craft-platforms'>" +
+        "<div><label class='cosmos-craft-label'>Video model (free tier)" +
+        "<select id='cosmos-craft-prod-videoengine' class='cosmos-craft-input'>" +
+        videoEngines.map(function (engine) {
+          return '<option value="' + esc(engine.id) + '"' + (engine.id === defaultEngine ? " selected" : "") + ">" +
+            esc(engine.label) + " · " + esc((engine.durations || []).join("/") || "?") + "s</option>";
+        }).join("") + "</select>" + engineHint + "</label>" +
+        "<label class='cosmos-craft-label'>Target platforms<div class='cosmos-craft-platforms'>" +
         PLATFORMS.map(function (platform) {
           var checked = platforms.indexOf(platform) !== -1 ? " checked" : "";
           return '<label class="cosmos-craft-check"><input type="checkbox" value="' + platform + '"' + checked + "> " + platform + "</label>";
@@ -959,12 +1052,14 @@
               creative_direction: ($("cosmos-craft-prod-direction") || {}).value || "",
               settings: {
                 aspect_ratio: ($("cosmos-craft-prod-aspect") || {}).value || aspect,
+                video_engine: (($("cosmos-craft-prod-videoengine") || {}).value || ""),
                 target_platforms: checked.map(function (box) { return box.value; }),
               },
             },
           },
         }).then(function (result) {
           toast("GENESIS production started: " + (result.project && result.project.id || "project created"));
+          ensureProductionPolling();
           loadRecs();
         }).catch(function (err) {
           if (err.code === "duplicate_project") {
@@ -972,17 +1067,18 @@
           }
           throw err;
         });
-      }, "Confirm & Start Production");
+      }, null, "Confirm & Start Production");
     }).catch(function (err) { toast(describeError(err)); });
   }
 
   // ------------------------------------------------------------------
   // Format Library popover (full size)
   //
-  // Opens from a card's Formats button. Formats are stacked vertically;
-  // each format shows its Faceless / Characterize requirement labels and
-  // its uploaded reference videos horizontally, each with Delete / Select
-  // stacked vertically. Selecting a reference ties it to the product.
+  // Opens from a card's Formats button. Formats render as a HORIZONTAL TAB
+  // STRIP — clicking a tab displays only that format's landing page (its
+  // description, requirement labels, add-row (upload / link / clip
+  // duration) and its reference video cards with Delete / Select).
+  // Selecting a reference ties it to the product.
   // ------------------------------------------------------------------
   function ensureFormatPopover() {
     var pop = $("cosmos-craft-formatpop");
@@ -1006,15 +1102,17 @@
 
   function openFormatPopover(context) {
     S.formatPop = context || {};
+    S.formatPage = null;
     var pop = ensureFormatPopover();
     var contextLabel = $("cosmos-craft-formatpop-context");
     if (contextLabel) {
       var rec = S.formatPop.recId ? S.recs.filter(function (r) { return r.id === S.formatPop.recId; })[0] : null;
       contextLabel.textContent = rec
         ? "Reference videos are reverse-engineered once, stored as Vault skills and reused — select one for “" + (rec.title || "this product") + "”. If the character cannot be used, production falls back to Faceless with the format's seeded prompt."
-        : "Upload a reference video (or paste a TikTok / YouTube / Facebook link) per format. Selecting one ties it to the product you opened this from.";
+        : "Every format is a landing page — open one to see its reference videos, upload clips or paste a TikTok / YouTube / Facebook link.";
     }
     if (!S.formatsLoaded) loadAllFormats();
+    loadToken(); // reference previews need the ?token= media URL
     loadReferences();
     show(pop, true);
     renderFormatPopover();
@@ -1023,9 +1121,28 @@
 
   function closeFormatPopover() {
     S.formatPop = null;
+    S.formatPage = null;
     var pop = $("cosmos-craft-formatpop");
     if (pop) show(pop, false);
     stopReferencePolling();
+  }
+
+  function openFormatPage(formatId) {
+    if (!S.formatPop) return;
+    S.formatPage = formatId;
+    S.formatPopSearch = "";
+    var search = $("cosmos-craft-formatpop-search");
+    if (search) search.value = "";
+    renderFormatPopover();
+    var body = $("cosmos-craft-formatpop-list");
+    if (body) body.scrollTop = 0;
+    icons();
+  }
+
+  function closeFormatPage() {
+    S.formatPage = null;
+    renderFormatPopover();
+    icons();
   }
 
   function selectedReferenceId() {
@@ -1051,9 +1168,12 @@
   function referenceCard(ref) {
     var status = ref.status || "preparing";
     var selected = selectedReferenceId() === ref.id;
+    var silent = ref.audio_mode === "silent";
     var src = ref.media_id ? mediaSrc("/api/studio/media/" + ref.media_id) : (ref.source_url || "");
     var preview = status === "ready" && src
-      ? '<video class="cosmos-craft-refvideo" src="' + esc(src) + '" muted playsinline preload="metadata"></video>'
+      ? '<video class="cosmos-craft-refvideo" data-adsflow-ref-video="' + esc(ref.id) + '" src="' + esc(src) + '" playsinline controls preload="metadata"></video>' +
+        '<button type="button" class="cosmos-craft-refexpand" data-adsflow-ref-fullscreen="' + esc(ref.id) + '" title="Fullscreen">' +
+        '<i data-lucide="maximize" class="w-3.5 h-3.5"></i></button>'
       : '<div class="cosmos-craft-refvideo cosmos-craft-thumb-empty"><i data-lucide="' +
         (status === "failed" ? "alert-triangle" : "loader") + '"></i></div>';
     var statusPill = status === "ready"
@@ -1062,12 +1182,13 @@
         ? '<span class="cosmos-pill cosmos-pill-error" title="' + esc(ref.reason || "") + '">Failed</span>'
         : '<span class="cosmos-pill cosmos-pill-running">Reverse engineering…</span>';
     return '<div class="cosmos-craft-refcard' + (selected ? " is-selected" : "") + '">' +
-      preview +
-      '<div class="cosmos-craft-refname" title="' + esc(ref.name || "") + '">' + esc(ref.name || "Reference") + "</div>" +
+      '<div class="cosmos-craft-refvideo-wrap">' + preview + "</div>" +
       '<div class="cosmos-craft-refmeta">' + statusPill +
-      (ref.duration ? "<span>" + esc(ref.duration) + "s</span>" : "") +
-      (ref.scene_count ? "<span>" + esc(ref.scene_count) + " beats</span>" : "") +
-      (ref.usage_count ? "<span title=\"Vault skill reused — no re-analysis needed\">skill v" + esc(ref.skill_version || 1) + "</span>" : "") +
+      '<button type="button" class="cosmos-craft-refaudio' + (silent ? " is-silent" : "") + '" data-adsflow-ref-audio="' + esc(ref.id) + '"' +
+      ' title="' + (silent
+        ? "Silent render is ON for this reference — click for sound"
+        : "Sound on — click to make every production from this reference SILENT (no speech, no music)") + '">' +
+      '<i data-lucide="' + (silent ? "volume-x" : "volume-2") + '" class="w-3.5 h-3.5"></i></button>' +
       "</div>" +
       '<div class="cosmos-craft-refactions">' +
       '<button type="button" class="cosmos-btn cosmos-craft-danger" data-adsflow-ref-delete="' + esc(ref.id) + '">Delete</button>' +
@@ -1077,38 +1198,36 @@
       "</div>";
   }
 
-  function formatRow(fmt) {
-    var category = (S.categories || []).filter(function (c) { return c.id === fmt.category_id; })[0] || {};
-    var refs = refsForFormat(fmt.id);
-    return '<div class="cosmos-craft-formatrow">' +
-      '<div class="cosmos-craft-formatinfo">' +
-      '<div class="cosmos-craft-formatname">' + esc(fmt.name) +
-      ' <span class="cosmos-pill cosmos-pill-muted">' + esc(category.name || fmt.category_id) + "</span></div>" +
-      '<p class="cosmos-craft-summary">' + esc(fmt.description || "") + "</p>" +
-      '<div class="cosmos-craft-recmeta">' +
-      modePill("faceless", fmt.subject_modes) +
-      modePill("character", fmt.subject_modes) +
-      (fmt.duration_hint ? "<span>" + esc(fmt.duration_hint) + "</span>" : "") +
-      "</div>" +
-      '<div class="cosmos-craft-refadd">' +
+  function refAddRow(fmt) {
+    return '<div class="cosmos-craft-refadd">' +
       '<label class="cosmos-btn">Upload video' +
       '<input type="file" accept="video/mp4,video/webm,video/quicktime,video/*" hidden data-adsflow-ref-upload="' + esc(fmt.id) + '"></label>' +
       '<input type="url" class="cosmos-craft-input cosmos-craft-refurl" data-adsflow-ref-url="' + esc(fmt.id) + '" ' +
       'placeholder="TikTok / YouTube / Facebook link">' +
       '<button type="button" class="cosmos-btn" data-adsflow-ref-link="' + esc(fmt.id) + '">Add link</button>' +
-      "</div>" +
-      "</div>" +
-      '<div class="cosmos-craft-formatrefs">' +
-      (refs.length ? refs.map(referenceCard).join("")
-        : '<p class="cosmos-craft-hint">No reference videos yet — upload one or paste a link. The agent reverse-engineers it once, stores the skill in your Vault and reuses it.</p>') +
-      "</div>" +
+      '<label class="cosmos-craft-refduration" title="How much of the reference the AI video generator mirrors (minimum 10s)">' +
+      'Clip<select class="cosmos-craft-input" data-adsflow-ref-duration="' + esc(fmt.id) + '">' +
+      [10, 15, 20, 30, 60].map(function (sec) {
+        return '<option value="' + sec + '"' + (sec === 10 ? " selected" : "") + ">" + sec + "s</option>";
+      }).join("") + "</select></label>" +
       "</div>";
   }
 
-  function renderFormatPopover() {
-    if (!S.formatPop) return;
-    var host = $("cosmos-craft-formatpop-list");
-    if (!host) return;
+  function refsSection(fmt) {
+    var refs = refsForFormat(fmt.id);
+    return '<div class="cosmos-craft-formatrefs">' +
+      (refs.length
+        ? '<p class="cosmos-craft-refcount">' + refs.length + " reference video" + (refs.length === 1 ? "" : "s") +
+          " — reverse-engineered once, stored as Vault skills, reused forever.</p>" +
+          refs.map(referenceCard).join("")
+        : '<p class="cosmos-craft-hint">No reference videos yet — upload one or paste a link above. ' +
+          "The agent reverse-engineers it once, names the skill after the video and reuses it.</p>") +
+      "</div>";
+  }
+
+  // Horizontal tab strip — one tab per format; a tab's video cards only
+  // render after it is clicked (S.formatPage).
+  function formatTabs() {
     var needle = S.formatPopSearch.trim().toLowerCase();
     var items = (S.formats || []).filter(function (fmt) {
       if (fmt.enabled === false) return false;
@@ -1116,15 +1235,67 @@
       var hay = (fmt.name + " " + (fmt.description || "") + " " + (fmt.tags || []).join(" ")).toLowerCase();
       return hay.indexOf(needle) !== -1;
     });
+    var tabs = items.slice(0, 80).map(function (fmt) {
+      var refs = refsForFormat(fmt.id).length;
+      return '<button type="button" class="cosmos-craft-formattab' +
+        (S.formatPage === fmt.id ? " is-active" : "") +
+        '" data-adsflow-format-open="' + esc(fmt.id) + '">' + esc(fmt.name) +
+        (refs ? ' <span class="cosmos-craft-tabcount">' + refs + "</span>" : "") +
+        "</button>";
+    });
+    if (items.length > 80) {
+      tabs.push('<span class="cosmos-craft-hint">+' + (items.length - 80) + " more — refine the search.</span>");
+    }
+    return '<div class="cosmos-craft-formattabs" role="tablist">' +
+      (tabs.join("") || '<span class="cosmos-craft-hint">No formats match.</span>') + "</div>";
+  }
+
+  // A format's landing page — its full reference-video management view.
+  function formatLanding(fmt) {
+    var category = (S.categories || []).filter(function (c) { return c.id === fmt.category_id; })[0] || {};
+    return '<div class="cosmos-craft-formatlanding">' +
+      '<div class="cosmos-craft-formathead">' +
+      '<div><h4 class="cosmos-craft-formattitle">' + esc(fmt.name) +
+      ' <span class="cosmos-pill cosmos-pill-muted">' + esc(category.name || fmt.category_id) + "</span></h4>" +
+      '<p class="cosmos-craft-summary">' + esc(fmt.description || "") + "</p></div>" +
+      '<div class="cosmos-craft-recmeta cosmos-craft-formatmeta">' +
+      modePill("faceless", fmt.subject_modes) +
+      modePill("character", fmt.subject_modes) +
+      (fmt.duration_hint ? "<span>" + esc(fmt.duration_hint) + "</span>" : "") +
+      "</div>" +
+      "</div>" +
+      refAddRow(fmt) +
+      refsSection(fmt) +
+      "</div>";
+  }
+
+  function renderFormatPopover() {
+    if (!S.formatPop) return;
+    var host = $("cosmos-craft-formatpop-list");
+    if (!host) return;
+    var headTitle = document.querySelector("#cosmos-craft-formatpop-head h3");
+    if (headTitle) headTitle.textContent = "Format Library";
     if (!S.formatsLoaded) {
       host.innerHTML = '<p class="cosmos-craft-hint">Loading the Format Library…</p>';
       return;
     }
-    host.innerHTML = items.slice(0, 80).map(formatRow).join("") ||
-      '<p class="cosmos-craft-hint">No formats match.</p>';
-    if (items.length > 80) {
-      host.innerHTML += '<p class="cosmos-craft-hint">' + (items.length - 80) + " more — refine the search.</p>";
+    if (S.formatPage) {
+      // A tab is open: the format's landing page renders UNDER the tab strip.
+      var fmt = (S.formats || []).filter(function (f) { return f.id === S.formatPage; })[0];
+      if (!fmt) {
+        S.formatPage = null;
+        host.innerHTML = formatTabs() +
+          '<p class="cosmos-craft-hint">Pick a format tab to see its reference videos.</p>';
+        icons();
+        return;
+      }
+      host.innerHTML = formatTabs() + formatLanding(fmt);
+      icons();
+      return;
     }
+    // No tab clicked yet — only the horizontal tab list shows.
+    host.innerHTML = formatTabs() +
+      '<p class="cosmos-craft-hint">Pick a format tab above to see its reference videos.</p>';
     icons();
   }
 
@@ -1160,6 +1331,12 @@
     }
   }
 
+  function referenceDuration(formatId) {
+    var select = document.querySelector('[data-adsflow-ref-duration="' + formatId + '"]');
+    var value = select ? parseInt(select.value, 10) : 10;
+    return isFinite(value) && value >= 10 ? value : 10; // AI-generator minimum
+  }
+
   function addReferenceLink(formatId) {
     var input = document.querySelector('[data-adsflow-ref-url="' + formatId + '"]');
     var url = input && input.value ? input.value.trim() : "";
@@ -1167,7 +1344,7 @@
     toast("Adding reference — reverse engineering starts…");
     api("/references", {
       method: "POST",
-      body: { source_type: "link", url: url, format_id: formatId },
+      body: { source_type: "link", url: url, format_id: formatId, target_duration: referenceDuration(formatId) },
     }).then(function (ref) {
       if (input) input.value = "";
       loadReferences();
@@ -1187,13 +1364,119 @@
       var name = String(file.name || "Reference").replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " ").trim() || "Reference video";
       return api("/references", {
         method: "POST",
-        body: { source_type: "upload", media_id: uploaded.id, format_id: formatId, name: name.slice(0, 120) },
+        body: { source_type: "upload", media_id: uploaded.id, format_id: formatId,
+                name: name.slice(0, 120), target_duration: referenceDuration(formatId) },
       }).then(function () {
         toast("Reference uploaded — analyzing structure…");
         loadReferences();
         startReferencePolling();
       });
     }).catch(function (err) { toast(describeError(err)); });
+  }
+
+  function toggleReferenceAudio(refId) {
+    var ref = (S.references || []).filter(function (r) { return r.id === refId; })[0];
+    if (!ref) return;
+    var next = ref.audio_mode === "silent" ? "sound" : "silent";
+    api("/references/" + refId + "/audio", { method: "POST", body: { audio_mode: next } })
+      .then(function (updated) {
+        ref.audio_mode = updated.audio_mode;
+        renderFormatPopover();
+        toast(next === "silent"
+          ? "Silent render ON for this reference — its productions get no speech and no music."
+          : "Sound on for this reference.");
+      })
+      .catch(function (err) { toast(describeError(err)); });
+  }
+
+  function fullscreenReferenceVideo(refId) {
+    var video = document.querySelector('video[data-adsflow-ref-video="' + refId + '"]');
+    if (!video) return;
+    var request = video.requestFullscreen || video.webkitRequestFullscreen || video.msRequestFullscreen;
+    if (request) {
+      try {
+        var result = request.call(video);
+        if (result && result.catch) result.catch(function () { overlayFullscreenVideo(video); });
+        return;
+      } catch (err) { /* fall through to the overlay */ }
+    }
+    overlayFullscreenVideo(video);
+  }
+
+  function overlayFullscreenVideo(video) {
+    var existing = $("cosmos-craft-refvideo-full");
+    if (existing) existing.remove();
+    var overlay = document.createElement("div");
+    overlay.id = "cosmos-craft-refvideo-full";
+    overlay.innerHTML = '<video src="' + esc(video.getAttribute("src") || "") + '" playsinline controls autoplay></video>' +
+      '<button type="button" class="cosmos-craft-refvideo-close" aria-label="Close">&times;</button>';
+    overlay.addEventListener("click", function (event) {
+      if (event.target === overlay || event.target.closest(".cosmos-craft-refvideo-close")) overlay.remove();
+    });
+    document.body.appendChild(overlay);
+  }
+
+  // -- production progress (live loading indicator on the card) -----------
+  function ensureProductionPolling() {
+    if (S.prodTimer) return;
+    S.prodTimer = setInterval(function () {
+      var active = (S.recs || []).filter(function (r) {
+        var job = (r.production_jobs || []).slice(-1)[0] || {};
+        return r.status === "in_production" && (r.production_jobs || []).length
+          && ["succeeded", "failed", "cancelled", "render_failed"].indexOf(job.status) === -1;
+      });
+      if (!active.length) { stopProductionPolling(); return; }
+      active.forEach(function (rec) { updateProductionProgress(rec.id); });
+    }, 5000);
+  }
+
+  function stopProductionPolling() {
+    if (S.prodTimer) { clearInterval(S.prodTimer); S.prodTimer = null; }
+  }
+
+  function updateProductionProgress(recId) {
+    var strip = document.querySelector('[data-prod-progress="' + recId + '"]');
+    if (!strip) return;
+    api("/recommendations/" + recId + "/production-progress")
+      .then(function (p) {
+        if (p.media_id) {
+          strip.innerHTML = '<i data-lucide="check" class="w-3.5 h-3.5"></i>' +
+            "<span>Video ready</span>" +
+            (p.media_id ? ' <a href="' + esc(mediaSrc("/api/studio/media/" + p.media_id)) +
+              '" target="_blank" rel="noopener">watch →</a>' : "");
+          strip.classList.add("is-done");
+          icons();
+          loadRecs(); // re-render from the synced job entry
+          return;
+        }
+        if (p.error) {
+          strip.innerHTML = '<i data-lucide="alert-triangle" class="w-3.5 h-3.5"></i>' +
+            "<span>" + esc(String(p.error).slice(0, 160)) + "</span>";
+          strip.classList.add("is-error");
+          icons();
+          loadRecs(); // re-render from the synced job entry
+          return;
+        }
+        var stage = p.stage || p.status || "working";
+        var bits = ["Production " + esc(String(stage)) + "…"];
+        if (p.scenes_total) bits.push("scene " + (p.scenes_ready || 0) + "/" + p.scenes_total);
+        if (p.elapsed_seconds != null) bits.push(Math.round(p.elapsed_seconds) + "s elapsed");
+        if (p.detail) bits.push(esc(String(p.detail).slice(0, 110)));
+        strip.innerHTML = '<i data-lucide="loader" class="w-3.5 h-3.5 cosmos-craft-progspin"></i>' +
+          "<span>" + bits.join(" · ") + "</span>";
+        icons();
+      })
+      .catch(function () { /* transient — next tick retries */ });
+  }
+
+  function cancelProduction(recId) {
+    if (!window.confirm("Cancel this production? The render stops and you can start again anytime.")) return;
+    api("/recommendations/" + recId + "/production-cancel", { method: "POST", body: {} })
+      .then(function (result) {
+        toast(result.ok ? "Production cancelled — Produce again anytime." : "Cancel requested.");
+        loadRecs();
+      })
+      .catch(function (err) { toast(describeError(err)); });
   }
 
   function deleteReference(refId) {
@@ -1390,8 +1673,10 @@
         "[data-adsflow-rec-cmode],[data-adsflow-rec-regen],[data-adsflow-rec-drive]," +
         "[data-adsflow-rec-duplicate],[data-adsflow-rec-seo],[data-adsflow-prod-seo]," +
         "[data-adsflow-pick],[data-adsflow-ref-delete]," +
-        "[data-adsflow-ref-select],[data-adsflow-ref-link],[data-adsflow-product-craft]," +
-        "[data-adsflow-product-remove],[data-drive-pick],[data-adsflow-open]");
+        "[data-adsflow-ref-select],[data-adsflow-ref-link],[data-adsflow-ref-audio]," +
+        "[data-adsflow-ref-fullscreen],[data-adsflow-rec-cancel],[data-adsflow-product-craft]," +
+        "[data-adsflow-product-remove],[data-drive-pick],[data-adsflow-open]," +
+        "[data-adsflow-format-open]");
       if (!target) return;
       var attribute;
       if ((attribute = target.getAttribute("data-adsflow-product-craft"))) {
@@ -1416,10 +1701,16 @@
       }
       if ((attribute = target.getAttribute("data-adsflow-open"))) {
         if (attribute === "formats") openFormatPopover({});
+      } else if ((attribute = target.getAttribute("data-adsflow-format-open"))) {
+        openFormatPage(attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-rec-formats"))) {
         openFormatPopover({ recId: attribute });
       } else if ((attribute = target.getAttribute("data-adsflow-ref-select"))) {
         selectReference(null, attribute);
+      } else if ((attribute = target.getAttribute("data-adsflow-ref-audio"))) {
+        toggleReferenceAudio(attribute);
+      } else if ((attribute = target.getAttribute("data-adsflow-ref-fullscreen"))) {
+        fullscreenReferenceVideo(attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-ref-delete"))) {
         deleteReference(attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-ref-link"))) {
@@ -1428,6 +1719,8 @@
         deleteRecommendation(attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-rec-produce"))) {
         openProductionReview(attribute);
+      } else if ((attribute = target.getAttribute("data-adsflow-rec-cancel"))) {
+        cancelProduction(attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-rec-details"))) {
         openRecModal(attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-open-rec"))) {
@@ -1472,7 +1765,10 @@
     document.addEventListener("click", function (event) {
       if (event.target.closest("#cosmos-craft-add-links")) addLinks();
       else if (event.target.closest("#cosmos-craft-refresh-recs")) loadRecs();
-      else if (event.target.closest("#cosmos-craft-formatpop-back")) closeFormatPopover();
+      else if (event.target.closest("#cosmos-craft-formatpop-back")) {
+        if (S.formatPage) closeFormatPage(); // landing page → back to the library grid
+        else closeFormatPopover();
+      }
       else if (event.target.closest("#cosmos-craft-drive-toggle")) toggleDrivePop();
       else if (event.target.closest("#cosmos-craft-drive-refresh")) loadDriveLinks(true);
       else if (S.driveOpen && !event.target.closest("#cosmos-craft-drivepop") &&
@@ -1507,7 +1803,8 @@
     // Escape closes the popover (Back button stays the primary path).
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape") {
-        if (S.formatPop) closeFormatPopover();
+        if (S.formatPop && S.formatPage) closeFormatPage();
+        else if (S.formatPop) closeFormatPopover();
         if (S.driveOpen) toggleDrivePop(false);
       }
     });

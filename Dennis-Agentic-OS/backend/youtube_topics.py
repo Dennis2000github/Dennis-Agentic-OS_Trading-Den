@@ -123,6 +123,31 @@ def _clean_status(value):
     return status
 
 
+def _style_skill_ids():
+    """The 16 verified video-style skill ids (canonical registry)."""
+    try:
+        from . import cosmos_video_templates
+
+        listing = cosmos_video_templates.list_templates(category="video_style_template")
+        return {t["id"] for t in listing.get("templates") or [] if t.get("id")}
+    except Exception:
+        return set()
+
+
+def _clean_style_skill(value):
+    """Validate a video-style skill id; empty/None means the profile default."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text not in _style_skill_ids():
+        raise TopicError(
+            "invalid_style_skill",
+            "Unknown video style. Choose one of the verified video-style skills "
+            "(GET /api/cosmos/scribe/styles).",
+        )
+    return text
+
+
 def create_topic(channel_id, payload, force=False):
     if not isinstance(payload, dict):
         raise TopicError("invalid_topic", "Topic payload must be a JSON object.")
@@ -170,6 +195,9 @@ def create_topic(channel_id, payload, force=False):
         "search_intent": intent,
         "commercial_relevance": relevance,
         "score": score,
+        # Video style chosen for THIS topic at draft time (one of the 16
+        # verified video-style skills). None inherits the profile default.
+        "style_skill_id": _clean_style_skill(payload.get("style_skill_id")),
         "validation_id": validation_id,
         "validation_subject": (validation.get("subject") if validation else None),
         "script_id": None,
@@ -179,6 +207,7 @@ def create_topic(channel_id, payload, force=False):
         "similar_to": [match for match in duplicates if not match["blocks"]][:3],
         "rejected_reason": None,
         "published_video_id": None,
+        "script_generation": {},
         "archived": False,
         "deleted_at": None,
         "created_at": stamp,
@@ -190,7 +219,78 @@ def create_topic(channel_id, payload, force=False):
         items = _load_topics()
         items.append(topic)
         _save_topics(items)
+    # Drafted topics go straight to automatic generation: SCRIBE (free-first
+    # router) writes the script and the thumbnail strategist renders the
+    # thumbnail. Explicit opt-out keeps manual flows in control.
+    if topic["status"] in ("idea", "validated", "approved") and payload.get("auto_script") is not False:
+        try:
+            from . import script_auto
+
+            script_auto.enqueue(topic["id"], channel["id"], source="auto_draft")
+        except Exception:
+            pass  # the queue status is persisted on the topic either way
     return common.public(topic)
+
+
+_SCRIPT_GENERATION_FIELDS = (
+    "status", "queued_iso", "started_iso", "completed_iso", "failed_iso",
+    "source", "provider", "script_id", "project_id", "genesis_project_id",
+    "handoff_error", "model",
+    "thumbnail_status", "thumbnail_url", "error",
+)
+
+# Fields persisted as structured values (dicts / ids) instead of plain text.
+_SCRIPT_GENERATION_DICT_FIELDS = ("progress",)
+_SCRIPT_GENERATION_ID_FIELDS = ("style_skill_id",)
+
+
+def set_script_generation(channel_id, topic_id, patch):
+    """Persist automatic script-generation progress on one topic (bounded)."""
+    if not isinstance(patch, dict):
+        raise TopicError("invalid_topic", "script_generation must be an object.")
+    clean = {
+        field: common.clean_text(patch.get(field), field.replace("_", " ").title(), 500)
+        for field in _SCRIPT_GENERATION_FIELDS
+        if patch.get(field) is not None
+    }
+    for field in _SCRIPT_GENERATION_DICT_FIELDS:
+        if field in patch and patch.get(field) is not None:
+            value = patch[field]
+            clean[field] = value if isinstance(value, dict) else None
+    for field in _SCRIPT_GENERATION_ID_FIELDS:
+        if field in patch and patch.get(field) is not None:
+            clean[field] = common.clean_text(patch.get(field), "Style skill", 120) or None
+    with common.acquire():
+        items = _load_topics()
+        topic = common.find(items, str(topic_id or ""))
+        if not topic or topic.get("channel_id") != channel_id or topic.get("deleted_at"):
+            raise TopicError("topic_not_found", "Topic not found.", 404)
+        state = dict(topic.get("script_generation") or {})
+        state.update(clean)
+        topic["script_generation"] = state
+        topic["updated_at"] = common.now()
+        topic["updated_iso"] = common.iso()
+        _save_topics(items)
+    return common.public(topic.get("script_generation") or {})
+
+
+def stale_script_generations(before_epoch):
+    """Topics whose auto-generation was left queued/running by an old process."""
+    with common.acquire():
+        items = _load_topics()
+    rows = []
+    for item in items:
+        state = item.get("script_generation") or {}
+        if state.get("status") not in ("queued", "running"):
+            continue
+        created = item.get("updated_at") or 0
+        try:
+            created = float(created)
+        except (TypeError, ValueError):
+            created = 0
+        if created < float(before_epoch):
+            rows.append({"channel_id": item.get("channel_id"), "topic_id": item.get("id")})
+    return rows
 
 
 def _clean_coverage(value):
@@ -308,6 +408,8 @@ def update_topic(channel_id, topic_id, patch):
             if relevance not in COMMERCIAL_RELEVANCE:
                 raise TopicError("invalid_topic", "Unknown commercial relevance.")
             item["commercial_relevance"] = relevance
+        if "style_skill_id" in patch:
+            item["style_skill_id"] = _clean_style_skill(patch.get("style_skill_id"))
         if "competitor_coverage" in patch:
             item["competitor_coverage"] = _clean_coverage(patch.get("competitor_coverage"))
         if "unanswered_questions" in patch:
@@ -400,6 +502,40 @@ def attach_script(channel_id, topic_id, script_id):
             raise TopicError("topic_not_found", "Topic not found.", 404)
         item["script_id"] = script_id
         if item.get("status") in ("approved", "scripted"):
+            item["status"] = "scripted"
+        stamp = common.now()
+        item["updated_at"] = stamp
+        item["updated_iso"] = common.iso(stamp)
+        _save_topics(items)
+    return common.public(item)
+
+
+def link_script_project(channel_id, topic_id, script_id, project_id=None, thumbnail_strategy=None):
+    """Attach a generated script + Studio project file to a drafted topic.
+
+    This is the explicit GENESIS draft-to-script path: unlike the manual
+    validation/approval pipeline it lets a drafted idea become ``scripted``
+    once a real script exists, while keeping the production intake gate
+    unchanged (``scripted`` + linked ``script_id`` are still required).
+    """
+    channel = channels.get_channel(channel_id)
+    with common.acquire():
+        items = _load_topics()
+        item = common.find(items, str(topic_id or ""))
+        if not item or item.get("channel_id") != channel["id"] or item.get("deleted_at"):
+            raise TopicError("topic_not_found", "Topic not found.", 404)
+        current = item.get("status") or "idea"
+        if current in ("published", "rejected"):
+            raise TopicError(
+                "invalid_transition",
+                "A %s topic cannot be linked to a new script." % current,
+            )
+        item["script_id"] = script_id
+        if project_id:
+            item["project_id"] = project_id
+        if isinstance(thumbnail_strategy, dict):
+            item["thumbnail_strategy"] = common.public(thumbnail_strategy)
+        if current in ("idea", "researching", "validated", "approved", "scripted"):
             item["status"] = "scripted"
         stamp = common.now()
         item["updated_at"] = stamp

@@ -155,7 +155,7 @@ def insert_project_unique(record):
                 continue
             other = existing.get("source") or {}
             if other.get("kind") == source.get("kind") and other.get("id") == source.get("id"):
-                if existing.get("status") not in ("published", "archived"):
+                if existing.get("status") not in ("published", "archived", "failed", "cancelled", "superseded"):
                     raise common.CosmosError(
                         "duplicate_project",
                         "This %s already has an active production project (%s)."
@@ -194,7 +194,11 @@ def update_project(project_id, patch, expected_status=None):
 
 
 def find_active_by_source(source_kind, source_id):
-    """Return an existing non-terminal project for a backlog record, if any."""
+    """Return an existing non-terminal project for a backlog record, if any.
+
+    A FAILED project is terminal — the owner must be able to re-produce;
+    blocking re-production on a dead project caused endless lockouts.
+    """
     with _lock:
         items = _load(PROJECTS_FILE, "projects")
         for record in items:
@@ -202,7 +206,7 @@ def find_active_by_source(source_kind, source_id):
                 continue
             source = record.get("source") or {}
             if source.get("kind") == source_kind and source.get("id") == source_id:
-                if record.get("status") not in ("published", "archived"):
+                if record.get("status") not in ("published", "archived", "failed", "cancelled", "superseded"):
                     return common.public(record)
     return None
 

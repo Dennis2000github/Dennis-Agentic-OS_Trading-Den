@@ -448,6 +448,9 @@
   var JarvisOs = {
     confirm: confirmAction,
     refresh: function () {
+      if (window.hermesApollo && window.hermesApollo.initTtsBridge) {
+        window.hermesApollo.initTtsBridge();
+      }
       loadVoice();
       loadConnections();
       loadAudit();

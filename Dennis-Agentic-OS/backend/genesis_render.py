@@ -16,8 +16,15 @@ The architecture distinguishes two things that are often confused:
    unavailable — nothing pretends to render.
 
 Render job states reflect real execution only: ``queued → preparing →
-[waiting_media] → assembling → complete | failed | cancelled``. Progress is
-stage-based; there are no synthetic percentages.
+[waiting_media] → assembling → complete | failed | cancelled``. The progress
+percent is derived from real execution signals only: completed generation
+jobs vs. submitted jobs, voiceover synthesis, assembly and finalization —
+there are no time-based synthetic percentages.
+
+YouTube topic projects render as narrated videos: scene stills are generated
+per scene under the topic's chosen video-style skill, an edge-tts voiceover
+is synthesized from the script narration (with synced SRT captions), and
+ffmpeg assembles everything with camera motion and mixed audio.
 """
 
 from __future__ import annotations
@@ -43,6 +50,10 @@ FFMPEG_TIMEOUT = 60 * 60
 _status_lock = threading.RLock()
 _runner = None
 _engine = None
+# Live worker threads by render id. A render whose worker thread is gone can
+# never reach a terminal state on its own — that is how a job ends up
+# "still loading" forever after a crash, and cancel is the only honest exit.
+_threads = {}
 
 
 class RenderError(Exception):
@@ -210,7 +221,11 @@ def build_manifest(project, allow_generation=False):
     pending = []
     for scene in project.get("scenes") or []:
         if not scene.get("media_id"):
-            if allow_generation and _generation_ready(scene):
+            # A scene with a complete generation spec OR no spec at all is
+            # renderable when generation is allowed: spec-less scenes default
+            # to the free engine pipeline in _generate_missing_media. A scene
+            # with a half-configured spec still fails honestly.
+            if allow_generation and (_generation_ready(scene) or not scene.get("generation")):
                 pending.append(scene)
                 continue
             raise RenderError(
@@ -348,6 +363,10 @@ def create_render(project):
             "status": "queued",
             "stage": "queued",
             "detail": "Queued.",
+            # Real execution progress 0-100 (see module docstring).
+            "progress_percent": 0,
+            # Which engine produced the output: local-webgl | stills-ffmpeg.
+            "engine_path": None,
             "error": None,
             "warnings": [],
             "manifest": _manifest_snapshot(project),
@@ -378,28 +397,91 @@ def create_render(project):
         except common.CosmosError:
             pass
     thread = threading.Thread(target=_execute, args=(record["id"],), daemon=True, name="genesis-render")
+    _remember_thread(record["id"], thread)
     thread.start()
     return store.get_render(record["id"])
 
 
+def _remember_thread(render_id, thread):
+    """Track the worker thread so a dead worker is detectable later."""
+    _threads[render_id] = thread
+    if len(_threads) > 200:
+        # Drop entries whose job is no longer active; the store caps renders
+        # at MAX_RENDERS, so this keeps the dict small without bookkeeping
+        # on every update.
+        for done_id in list(_threads):
+            if done_id == render_id:
+                continue
+            try:
+                if store.get_render(done_id).get("status") not in ACTIVE_STATUSES:
+                    _threads.pop(done_id, None)
+            except common.CosmosError:
+                _threads.pop(done_id, None)
+
+
+def _worker_dead(render_id):
+    """True when the render is active but its worker thread is gone."""
+    thread = _threads.get(render_id)
+    if thread is None:
+        return False  # pre-upgrade record or another process — recovery sweeps handle it
+    return not thread.is_alive()
+
+
 def cancel_render(render_id):
+    """Request cancellation on a render.
+
+    Cancel is idempotent: an already-terminal render returns its record
+    unchanged instead of raising, so a Cancel click that races a failure
+    refreshes the truth instead of reporting a confusing error. Assembly
+    cannot be killed mid-ffmpeg, so there the request is recorded and the
+    worker discards the output when the encoder returns.
+    """
     record = store.get_render(render_id)
     status = record.get("status")
     if status in ("complete", "failed", "cancelled"):
-        raise RenderError("render_terminal", "Render %s is already %s." % (render_id, status), 409)
+        return record
+    if _worker_dead(render_id):
+        # The worker died without finishing (crash). The job is over — report
+        # it as failed instead of pretending it can still be cancelled.
+        _fail(render_id, "render_worker_died",
+              "The render worker exited without finishing the job. Start a new render from the project.")
+        return store.get_render(render_id)
     if status == "assembling":
-        raise RenderError(
-            "render_not_cancellable",
-            "ffmpeg assembly has already started; it cannot be interrupted safely. "
-            "Wait for the job to finish and start a new render if needed.",
-            409,
-        )
+        store.update_render(render_id, {
+            "cancel_requested": True,
+            "detail": "Cancellation requested — the running ffmpeg pass will finish and its output is discarded.",
+        })
+        return store.get_render(render_id)
     return store.update_render(render_id, {
         "status": "cancelled" if status == "queued" else status,
         "cancel_requested": True,
         "detail": "Cancellation requested.",
         "finished_at": common.now() if status == "queued" else record.get("finished_at"),
     })
+
+
+def recover_interrupted():
+    """Startup sweep: a render left in an active state by a previous process
+    can never finish — its worker thread died with that process. Mark those
+    jobs honestly failed and release the project + production source they
+    were blocking, so nothing spins forever after a restart.
+    """
+    recovered = []
+    try:
+        records = store.list_renders(limit=500)
+    except common.CosmosError:
+        return {"recovered": recovered}
+    for record in records:
+        if record.get("status") not in ACTIVE_STATUSES:
+            continue
+        try:
+            _fail(record["id"], "render_interrupted",
+                  "The render was interrupted by a server restart and cannot resume. "
+                  "Start it again from the project.")
+            recovered.append(record["id"])
+        except Exception:
+            pass  # a single unreadable record must not block the rest
+    return {"recovered": recovered}
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +496,34 @@ def _cancelled(render_id):
     return current.get("status") == "cancelled" or current.get("cancel_requested")
 
 
+def _abort_provider_jobs(render_id):
+    """Stop the generation jobs this render submitted, best-effort.
+
+    A failed or cancelled render must not leave provider jobs generating
+    media nobody will use — that is exactly "still producing" after the job
+    is over. Jobs already accepted by a provider cannot be recalled; those
+    are left alone (the provider finishes them on its own clock).
+    """
+    try:
+        record = store.get_render(render_id)
+    except common.CosmosError:
+        return
+    for job_id in record.get("provider_jobs") or []:
+        if str(job_id).startswith("free_"):
+            try:
+                from . import studio_free
+                studio_free.cancel_job(job_id, "The render that requested this media is no longer running.")
+            except Exception:
+                pass  # abort is best-effort; the render outcome stands
+            continue
+        if _runner is None:
+            continue
+        try:
+            _runner.cancel(job_id)
+        except Exception:
+            pass  # running/terminal provider jobs cannot be cancelled
+
+
 def _fail(render_id, code, message):
     try:
         if _cancelled(render_id):
@@ -423,13 +533,29 @@ def _fail(render_id, code, message):
                 "detail": "Cancelled.",
                 "finished_at": common.now(),
             })
-            return
-        store.update_render(render_id, {
-            "status": "failed",
-            "stage": "failed",
-            "error": {"code": code, "message": message[:800]},
-            "finished_at": common.now(),
-        })
+        else:
+            store.update_render(render_id, {
+                "status": "failed",
+                "stage": "failed",
+                "error": {"code": code, "message": message[:800]},
+                "finished_at": common.now(),
+            })
+        _abort_provider_jobs(render_id)
+        try:
+            record = store.get_render(render_id)
+            project = _project(record["project_id"])
+            # Release the source: a failed project must not block re-producing.
+            if project.get("status") in ("in_production", "queued", "preparing"):
+                from . import genesis
+                genesis.store.update_project(project["id"], {
+                    "status": "failed",
+                    "stage": "failed",
+                    "updated_at": common.now(),
+                    "updated_iso": common.iso(),
+                })
+            _sync_production_source(project, record)
+        except Exception:
+            pass  # provenance sync is best-effort
     except common.CosmosError:
         pass
 
@@ -440,12 +566,53 @@ def _complete(render_id, patch):
         "status": "complete",
         "stage": "done",
         "detail": "Render complete.",
+        "progress_percent": 100,
         "finished_at": common.now(),
     })
     try:
         store.update_render(render_id, patch)
     except common.CosmosError:
         pass
+    try:
+        record = store.get_render(render_id)
+        _sync_production_source(_project(record["project_id"]), record)
+    except Exception:
+        pass  # provenance sync is best-effort
+
+
+def _sync_production_source(project, render):
+    """Mirror a render's terminal state onto the Ads recommendation that
+    started it, so its card shows the real outcome instead of spinning."""
+    if (project or {}).get("source_kind") != "ads_recommendation":
+        return
+    try:
+        from . import ads_recommendations
+        ads_recommendations.sync_production_status(
+            project.get("source_id"), (render or {}).get("id"),
+            "succeeded" if (render or {}).get("status") == "complete" else "failed",
+            (render or {}).get("error"), (render or {}).get("media_id"))
+    except Exception:
+        pass
+
+
+def _mark_cancelled(render_id, detail="Cancelled."):
+    """Mark cancelled AND mirror it onto the source recommendation + project —
+    otherwise the card spins forever after a cancel."""
+    _update(render_id, status="cancelled", stage="cancelled", detail=detail,
+            finished_at=common.now())
+    _abort_provider_jobs(render_id)
+    try:
+        record = store.get_render(render_id)
+        project = _project(record["project_id"])
+        if project.get("status") in ("in_production", "queued", "preparing"):
+            from . import genesis
+            genesis.store.update_project(project["id"], {
+                "status": "cancelled", "stage": "cancelled",
+                "updated_at": common.now(), "updated_iso": common.iso(),
+            })
+        _sync_production_source(project, record)
+    except Exception:
+        pass  # provenance sync is best-effort
 
 
 def _execute(render_id):
@@ -456,68 +623,216 @@ def _execute(render_id):
     try:
         ffmpeg, _ = _require_binaries()
         if _cancelled(render_id):
-            _update(render_id, status="cancelled", detail="Cancelled.", finished_at=common.now())
+            _mark_cancelled(render_id, "Cancelled.")
             return
 
         started = time.time()
-        _update(render_id, status="preparing", stage="prepare", detail="Validating project inputs.", started_at=started)
+        _update(render_id, status="preparing", stage="prepare", detail="Validating project inputs.",
+                progress_percent=5, started_at=started)
         project = _project(record["project_id"])
         # Validate in permissive mode first: generation-only scenes are
         # resolved below through the shared StudioRunner.
         build_manifest(project, allow_generation=True)
 
+        # Engine selection — YouTube projects try the local WebGL pipeline
+        # (Three.js scene engine + headless-Chrome QA + −14 LUFS assembly)
+        # first, and fall back to the stills pipeline visibly when it is
+        # unavailable, impractical (long-form), or fails mid-flight.
+        if (project.get("division") or "") == "youtube":
+            outcome = _try_webgl(render_id, project)
+            if outcome == "cancelled":
+                _mark_cancelled(render_id, "Cancelled.")
+                return
+            if isinstance(outcome, dict):
+                _finalize(render_id, project, record, outcome["data"],
+                          outcome.get("warnings") or [], outcome.get("captions_burned", False),
+                          outcome.get("duration_seconds"),
+                          provider="genesis-local-webgl",
+                          extra_meta=outcome.get("extra_meta") or {})
+                return
+            # outcome None → honest fallback to the stills pipeline below.
+
+        project = _project(record["project_id"])
+
         # Stage: provider-backed generation for scenes that need it.
         _generate_missing_media(render_id, project)
         if _cancelled(render_id):
-            _update(render_id, status="cancelled", detail="Cancelled.", finished_at=common.now())
+            _mark_cancelled(render_id, "Cancelled.")
             return
-        manifest = build_manifest(_project(record["project_id"]))
+        project = _project(record["project_id"])
+
+        # Stage: narrated voiceover for YouTube projects (edge-tts from the
+        # script narration, with synced SRT captions) — the render fails
+        # honestly when synthesis fails instead of shipping a silent video.
+        _ensure_voiceover(render_id, project)
+        if _cancelled(render_id):
+            _mark_cancelled(render_id, "Cancelled.")
+            return
+
+        manifest = build_manifest(project)
 
         # Stage: assemble with ffmpeg.
-        _update(render_id, status="assembling", stage="assemble", detail="Assembling %d clip(s) with ffmpeg." % len(manifest["clips"]))
+        _update(render_id, status="assembling", stage="assemble", progress_percent=82,
+                detail="Assembling %d clip(s) with ffmpeg." % len(manifest["clips"]))
         data, warnings, captions_burned, output_duration = _assemble(ffmpeg, record, manifest)
 
         if _cancelled(render_id):
             # Cancellation arrived while ffmpeg was running: the assembled
             # bytes are discarded and the job is honestly reported cancelled.
-            _update(render_id, status="cancelled", stage="cancelled",
-                    detail="Cancelled before the output was saved.", finished_at=common.now())
+            _mark_cancelled(render_id, "Cancelled before the output was saved.")
             return
 
-        # Stage: finalize — persist into the shared media library.
-        _update(render_id, stage="finalize", detail="Saving the rendered video into the media library.")
-        media_record = studio_media.add_bytes(
-            data,
-            "video/mp4",
-            kind="video",
-            filename="%s-genesis-render.mp4" % record["project_id"],
-            meta={
-                "title": "%s — final render" % (project.get("title") or "Production"),
-                "role": "output",
-                "provider": "genesis-ffmpeg",
-                "model_id": availability().get("version"),
-                "job_id": render_id,
-                "duration": output_duration,
-            },
-        )
-
-        _complete(render_id, {
-            "media_id": media_record["id"],
-            "output_size": media_record.get("size"),
-            "duration_seconds": output_duration,
-            "captions_burned": captions_burned,
-            "warnings": warnings,
-            "detail": "Render complete — media %s." % media_record["id"],
-        })
-
-        # Link the finished render into the project record.
-        _link_render(record["project_id"], render_id, media_record["id"])
+        _finalize(render_id, project, record, data, warnings, captions_burned,
+                  output_duration, provider="genesis-ffmpeg",
+                  extra_meta={"model_id": availability().get("version")})
     except RenderError as exc:
         _fail(render_id, exc.code, exc.message)
     except common.CosmosError as exc:
         _fail(render_id, exc.code, exc.message)
     except Exception as exc:  # never leave a job stuck in a running state
         _fail(render_id, "render_error", str(exc))
+
+
+def _finalize(render_id, project, record, data, warnings, captions_burned,
+              output_duration, provider, extra_meta=None):
+    """Persist the finished bytes, complete the job and link the project."""
+    _update(render_id, stage="finalize", progress_percent=95,
+            detail="Saving the rendered video into the media library.")
+    meta = {
+        "title": "%s — final render" % (project.get("title") or "Production"),
+        "role": "output",
+        "provider": provider,
+        "job_id": render_id,
+        "duration": output_duration,
+    }
+    for key, value in (extra_meta or {}).items():
+        if value is not None:
+            meta[key] = value
+    media_record = studio_media.add_bytes(
+        data,
+        "video/mp4",
+        kind="video",
+        filename="%s-genesis-render.mp4" % record["project_id"],
+        meta=meta,
+    )
+    _complete(render_id, {
+        "media_id": media_record["id"],
+        "output_size": media_record.get("size"),
+        "duration_seconds": output_duration,
+        "captions_burned": captions_burned,
+        "engine_path": (extra_meta or {}).get("engine_path")
+                       or ("stills-ffmpeg" if provider == "genesis-ffmpeg" else None),
+        "warnings": list(warnings or []),
+        "detail": "Render complete — media %s." % media_record["id"],
+    })
+    _link_render(record["project_id"], render_id, media_record["id"])
+
+
+def _bump(render_id, **patch):
+    """Update the render record, never lowering progress_percent.
+
+    Tolerates a vanished record: engine/progress provenance must never crash
+    the render worker itself.
+    """
+    try:
+        current = store.get_render(render_id)
+        previous = int(current.get("progress_percent") or 0)
+        new_value = patch.get("progress_percent")
+        if isinstance(new_value, int) and new_value < previous:
+            patch["progress_percent"] = previous
+    except common.CosmosError:
+        pass
+    try:
+        return _update(render_id, **patch)
+    except common.CosmosError:
+        return None
+
+
+def _try_webgl(render_id, project):
+    """Run the local WebGL pipeline for a YouTube project.
+
+    Returns ``{"data": …, "warnings": …, "captions_burned": …,
+    "duration_seconds": …, "extra_meta": …}`` on success, ``None`` when the
+    stills pipeline should take over (with the reason recorded as a warning),
+    or the string ``"cancelled"``.
+    """
+    from . import genesis_style_presets as presets
+    from . import genesis_webgl_render as webgl
+
+    settings = project.get("settings") or {}
+    engine_choice = str(settings.get("render_engine") or "auto").strip().lower()
+
+    def _existing_warnings():
+        try:
+            return list(store.get_render(render_id).get("warnings") or [])
+        except common.CosmosError:
+            return []
+
+    def _fallback(reason):
+        _bump(render_id,
+              engine_path="stills-ffmpeg",
+              warnings=_existing_warnings() + [reason],
+              detail="Local WebGL pipeline unavailable — rendering with the stills pipeline.")
+        return None
+
+    narration_seconds = webgl._narration_estimate_seconds(webgl._narration_of(project))
+    if engine_choice == "stills":
+        return _fallback("Engine choice: stills pipeline (settings.render_engine=stills).")
+    if narration_seconds > webgl.WEBGL_MAX_SECONDS and engine_choice != "webgl":
+        return _fallback(
+            "Narration is ~%ds — long-form renders use the stills pipeline (WebGL cap %ds)."
+            % (int(narration_seconds), int(webgl.WEBGL_MAX_SECONDS)))
+
+    try:
+        readiness = webgl.readiness()
+    except Exception as exc:
+        return _fallback("Readiness check failed: %s" % str(exc)[:200])
+    if not readiness.get("webgl_ready"):
+        missing = ", ".join((readiness.get("missing_tools") or []) + (readiness["skills"].get("missing") or []))
+        return _fallback("Local WebGL tools missing (%s) — stills pipeline used." % missing[:220])
+
+    style_skill_id = webgl._project_style_skill(project)
+    preset = presets.preset_for(style_skill_id)
+
+    def _progress(percent, detail):
+        if _cancelled(render_id):
+            raise RenderError("render_cancelled", "Cancelled.")
+        _bump(render_id, progress_percent=int(percent), detail=str(detail)[:400])
+
+    _bump(render_id, engine_path="local-webgl",
+          detail="Local WebGL engine selected (style %s)." % (style_skill_id or "default"))
+    try:
+        result = webgl.render_webgl(render_id, project, _progress)
+    except RenderError as exc:
+        if exc.code == "render_cancelled":
+            return "cancelled"
+        return _fallback("Local WebGL render failed (%s): %s — stills pipeline used." % (exc.code, exc.message[:220]))
+    except webgl.WebGLUnavailable as exc:
+        return _fallback("%s — stills pipeline used." % str(exc)[:260])
+    except Exception as exc:  # noqa: BLE001 — any engine crash falls back honestly
+        return _fallback("Local WebGL render crashed: %s — stills pipeline used." % str(exc)[:220])
+
+    if _cancelled(render_id):
+        return "cancelled"
+
+    captions_burned = False
+    warnings = []
+    qa = result.get("qa") or {}
+    if qa:
+        warnings.append("Video QA (watch skill): %s" % json.dumps(
+            {k: qa.get(k) for k in ("ok", "duration_s", "loudness_lufs") if k in qa})[:220])
+    return {
+        "data": result["data"],
+        "warnings": warnings,
+        "captions_burned": bool(result.get("srt")),
+        "duration_seconds": result.get("duration_s"),
+        "extra_meta": {
+            "engine_path": "local-webgl",
+            "model_id": style_skill_id or "default-style",
+            "style_look": preset["look"][:120],
+            "frames": result.get("frames"),
+        },
+    }
 
 
 def _project(project_id):
@@ -548,13 +863,59 @@ def _link_render(project_id, render_id, media_id):
     })
 
 
-def _generate_missing_media(render_id, project):
-    """Submit provider-backed jobs for scenes that declare generation intent.
+def _project_style_note(project):
+    """Build the visual style directive for scene generation.
 
-    Media generation always goes through the shared StudioRunner; this module
-    never talks to a provider itself. Scenes without media and without a
-    usable generation spec fail the render with a precise error.
+    Resolves the topic's chosen video-style skill (falling back to the
+    editorial profile's style) and condenses its SKILL.md guidance into the
+    scene prompt — this is how the selected style actually reaches the
+    rendered visuals instead of only shaping the script text.
     """
+    source = project.get("source") or {}
+    snapshot = source.get("config_snapshot") or {}
+    style_skill_id = (
+        source.get("style_skill_id")
+        or snapshot.get("style_skill_id")
+        or None
+    )
+    if not style_skill_id:
+        return "", None
+    try:
+        from . import cosmos_video_templates
+
+        template = cosmos_video_templates.get_template(style_skill_id, include_skill_md=True)
+    except Exception:
+        return "", style_skill_id
+    title = template.get("title") or template.get("name") or style_skill_id
+    guidance = re.sub(r"<[^>]+>", " ", str(template.get("skill_md") or ""))
+    guidance = re.sub(r"[#*`>_\-]{2,}", " ", guidance)
+    guidance = re.sub(r"\s+", " ", guidance).strip()
+    # Keep the prompt inside studio_free's limits while carrying real
+    # guidance from the installed skill.
+    note = "Visual style '%s': %s" % (title, guidance[:600].strip())
+    return note, style_skill_id
+
+
+def _generate_missing_media(render_id, project):
+    """Submit generation jobs for scenes that declare generation intent.
+
+    Two engines families share one waiting loop:
+
+    * ``provider: "free"`` — the OS's free tier (studio_free: Pollinations /
+      Gemini image edits, Veo + Hugging Face Wan video). Jobs land their
+      outputs straight in the media library with a media_id.
+    * every other provider — the shared StudioRunner over the paid provider
+      registry.
+
+    Scenes without media and without a usable generation spec default to the
+    free pipeline with prompts enriched by the project's chosen video-style
+    skill, so the selected style shapes the actual visuals.
+
+    Scenes without media and without a usable generation spec fail the render
+    with a precise error.
+    """
+    from . import studio_free as _free
+
     pending_scenes = [scene for scene in (project.get("scenes") or []) if not scene.get("media_id")]
     if not pending_scenes:
         return
@@ -565,18 +926,92 @@ def _generate_missing_media(render_id, project):
         )
     jobs = {}
     titles = {}
+    free_jobs = {}
+    settings = project.get("settings") or {}
+    style_note, style_skill_id = _project_style_note(project)
+    if style_note:
+        _update(render_id, detail="Applying video style skill '%s' to %d scene(s)." % (style_skill_id, len(pending_scenes)))
     for scene in pending_scenes:
         generation = scene.get("generation") or {}
+        provider = str(generation.get("provider") or "").lower()
+        title = scene.get("title") or scene.get("id")
+        if provider == "free":
+            kind = "image" if scene.get("kind") == "image" else "video"
+            plan = {
+                "kind": kind,
+                "engine": generation.get("model_id") or ("auto" if kind == "image" else ""),
+                "prompt": generation.get("prompt") or scene.get("description") or title or "",
+                "aspect_ratio": settings.get("aspect_ratio") or "16:9",
+            }
+            if kind == "image":
+                # Character sheets + crafted product images — Gemini edits can
+                # dress the character with the product inline.
+                refs = [str(m) for m in (project.get("model_media_ids") or [])][:2] \
+                     + [str(m) for m in (project.get("product_media_ids") or [])][:3]
+                plan["image_urls"] = ["/api/studio/media/%s" % m for m in refs if m]
+            else:
+                # Video: Veo (Google Flow) is image-conditioned — hand it the
+                # primary dressed outfit so the character is wearing the
+                # product in the generated clip.
+                primary = next(iter(project.get("product_media_ids") or []), None)
+                if primary:
+                    plan["image_urls"] = ["/api/studio/media/%s" % primary]
+            try:
+                job = _free.submit_job(plan)
+            except _free.FreeError as exc:
+                raise RenderError(
+                    "provider_submit_failed",
+                    "Scene '%s': %s (%s)" % (title, exc.message, exc.code),
+                )
+            free_jobs[scene["id"]] = job["id"]
+            titles[scene["id"]] = title
+            continue
         if not (generation.get("provider") and generation.get("model_id")):
-            raise RenderError(
-                "scene_without_media",
-                "Scene '%s' has no media and no generation provider/model configured."
-                % (scene.get("title") or scene.get("id")),
-            )
+            # No generation spec: default the scene to the FREE pipeline
+            # (the same free-first engines the script and thumbnail used)
+            # instead of blocking the render. The owner can still pin a paid
+            # provider per scene in the project editor. The chosen video-style
+            # skill is injected into every prompt so the rendered visuals
+            # follow the selected style instead of a hardcoded look.
+            kind = "image" if scene.get("kind") == "image" else "video"
+            prompt_bits = [
+                scene.get("description") or scene.get("title") or title or "",
+                "Project: %s" % (project.get("title") or ""),
+            ]
+            if style_note:
+                prompt_bits.append(style_note)
+            if kind == "video":
+                prompt_bits.append(
+                    "Clean educational motion-graphics clip, smooth camera, "
+                    "consistent style across scenes, no text overlays.")
+            else:
+                prompt_bits.append(
+                    "Cinematic editorial illustration for this story beat, "
+                    "rich detail, consistent look across scenes, no text or captions.")
+            plan = {
+                "kind": kind,
+                "engine": "auto" if kind == "image" else "",
+                "prompt": " — ".join(bit for bit in prompt_bits if bit.strip())[:2000],
+                "aspect_ratio": settings.get("aspect_ratio") or "16:9",
+            }
+            if kind == "video":
+                primary = next(iter(project.get("product_media_ids") or []), None)
+                if primary:
+                    plan["image_urls"] = ["/api/studio/media/%s" % primary]
+            try:
+                job = _free.submit_job(plan)
+            except _free.FreeError as exc:
+                raise RenderError(
+                    "provider_submit_failed",
+                    "Scene '%s': %s (%s)" % (title, exc.message, exc.code),
+                )
+            free_jobs[scene["id"]] = job["id"]
+            titles[scene["id"]] = title
+            continue
         params = dict(generation.get("params") or {})
         params.setdefault("prompt", generation.get("prompt") or scene.get("description") or scene.get("title") or "")
         params.setdefault("duration", scene.get("duration_hint") or 5)
-        params.setdefault("aspect_ratio", (project.get("settings") or {}).get("aspect_ratio") or "16:9")
+        params.setdefault("aspect_ratio", settings.get("aspect_ratio") or "16:9")
         try:
             job, _duplicate = _runner.submit(
                 generation["provider"], generation["model_id"], params, auto_download=True
@@ -584,24 +1019,40 @@ def _generate_missing_media(render_id, project):
         except Exception as exc:
             raise RenderError(
                 "provider_submit_failed",
-                "Scene '%s': %s" % (scene.get("title") or scene.get("id"), exc),
+                "Scene '%s': %s" % (title, exc),
             )
         jobs[scene["id"]] = job["id"]
-        titles[scene["id"]] = scene.get("title") or scene.get("id")
-    if not jobs:
+        titles[scene["id"]] = title
+    if not jobs and not free_jobs:
         return
+    waiting = len(jobs) + len(free_jobs)
     _update(render_id, status="waiting_media", stage="generate",
-            detail="Waiting for %d provider job(s): %s." % (len(jobs), ", ".join(jobs.values())),
-            provider_jobs=list(jobs.values()))
+            detail="Waiting for %d generation job(s): %s." % (
+                waiting, ", ".join(list(jobs.values()) + list(free_jobs.values()))),
+            provider_jobs=list(jobs.values()) + list(free_jobs.values()))
 
     deadline = time.time() + MAX_PROVIDER_WAIT
     pending = dict(jobs)
-    while pending:
+    free_pending = dict(free_jobs)
+    total_jobs = len(jobs) + len(free_jobs)
+
+    def _media_progress(detail_suffix=""):
+        done = total_jobs - len(pending) - len(free_pending)
+        percent = 10 + int(55 * done / total_jobs) if total_jobs else 65
+        _update(render_id, stage="generate",
+                progress_percent=max(10, min(65, percent)),
+                detail="Generated scene media %d/%d.%s" % (done, total_jobs, detail_suffix))
+
+    _update(render_id, status="waiting_media", stage="generate", progress_percent=10,
+            detail="Waiting for %d generation job(s): %s." % (
+                total_jobs, ", ".join(list(jobs.values()) + list(free_jobs.values()))),
+            provider_jobs=list(jobs.values()) + list(free_jobs.values()))
+    while pending or free_pending:
         if _cancelled(render_id):
-            _update(render_id, status="cancelled", detail="Cancelled.", finished_at=common.now())
+            _mark_cancelled(render_id, "Cancelled.")
             return
         if time.time() > deadline:
-            raise RenderError("provider_timeout", "Provider jobs did not finish within one hour.")
+            raise RenderError("provider_timeout", "Generation jobs did not finish within one hour.")
         for scene_id, job_id in list(pending.items()):
             try:
                 job = _runner.store.get(job_id)
@@ -619,6 +1070,7 @@ def _generate_missing_media(render_id, project):
                     )
                 _attach_scene_media(project["id"], scene_id, media_ids[0])
                 del pending[scene_id]
+                _media_progress()
             elif state in ("failed", "cancelled"):
                 error = job.get("error") or {}
                 raise RenderError(
@@ -628,9 +1080,150 @@ def _generate_missing_media(render_id, project):
                         error.get("message") or error.get("code") or "no detail",
                     ),
                 )
-        if pending:
+        for scene_id, job_id in list(free_pending.items()):
+            try:
+                snapshot = _free.job_status(job_id)
+            except _free.FreeError as exc:
+                raise RenderError("provider_job_lost", "Free job %s: %s" % (job_id, exc.message))
+            if snapshot.get("state") == "succeeded":
+                media_ids = [o.get("media_id") for o in (snapshot.get("outputs") or []) if o.get("media_id")]
+                if not media_ids:
+                    raise RenderError(
+                        "provider_no_output",
+                        "Free job %s finished without media." % job_id,
+                    )
+                _attach_scene_media(project["id"], scene_id, media_ids[0])
+                del free_pending[scene_id]
+                _media_progress()
+            elif snapshot.get("state") == "failed":
+                error = snapshot.get("error") or {}
+                message = error.get("message") if isinstance(error, dict) else str(error)
+                failed_scene = next(
+                    (s for s in (project.get("scenes") or []) if s.get("id") == scene_id), None)
+                if failed_scene and failed_scene.get("kind") == "image":
+                    # Images are best-effort: a dead image provider (quota,
+                    # credit gate) must not kill the video scene — skip it
+                    # and keep rendering.
+                    from . import genesis
+                    remaining = [s for s in (project.get("scenes") or [])
+                                 if s.get("id") != scene_id]
+                    genesis.store.update_project(project["id"], {"scenes": remaining})
+                    project["scenes"] = remaining
+                    try:
+                        current = store.get_render(render_id)
+                        _update(render_id, warnings=(current.get("warnings") or []) + [
+                            "Image scene '%s' skipped: %s" % (
+                                failed_scene.get("title") or scene_id, str(message)[:220])],
+                            detail="Image scene skipped — continuing with the video scene.")
+                    except Exception:
+                        pass
+                    del free_pending[scene_id]
+                    _media_progress(" One image scene was skipped.")
+                    continue
+                raise RenderError(
+                    "provider_job_failed",
+                    "Scene '%s': %s (%s)" % (
+                        titles.get(scene_id) or scene_id, message,
+                        error.get("code") if isinstance(error, dict) else "free_error",
+                    ),
+                )
+        if pending or free_pending:
             time.sleep(POLL_INTERVAL)
-    _update(render_id, detail="All scene media is ready.", provider_jobs=list(jobs.values()))
+    _update(render_id, detail="All scene media is ready.", progress_percent=66,
+            provider_jobs=list(jobs.values()) + list(free_jobs.values()))
+
+
+def _ensure_voiceover(render_id, project):
+    """Synthesize the narration voiceover for YouTube projects with edge-tts.
+
+    The narration is the scenes' real script text. The generated mp3 becomes
+    the project's voiceover track and the synced SRT becomes burned captions,
+    so the assembled video actually speaks its script instead of playing as a
+    silent clip. Failures are honest render failures — a narrated video
+    without its narration is a broken deliverable, never shipped silently.
+    """
+    if (project.get("division") or "") != "youtube":
+        return
+    audio = project.get("audio") or {}
+    if audio.get("voiceover_media_id"):
+        return
+    narration = "\n\n".join(
+        str(scene.get("description") or "").strip()
+        for scene in (project.get("scenes") or [])
+        if str(scene.get("description") or "").strip()
+    ).strip()
+    if not narration:
+        return
+    snapshot = ((project.get("source") or {}).get("config_snapshot") or {})
+    voice = str(snapshot.get("voice") or "").strip() or "en-US-AndrewMultilingualNeural"
+    _update(render_id, stage="voiceover", progress_percent=68,
+            detail="Synthesizing the narration voiceover (edge-tts, %s)." % voice)
+    result = None
+    last_error = None
+    # The edge-tts service occasionally drops a connection (close code 1006,
+    # transient by the tool's own guidance) — one honest retry.
+    for attempt in (1, 2):
+        try:
+            from . import youtube_production
+
+            result = youtube_production.generate_voiceover(narration[:30000], voice=voice)
+            break
+        except Exception as exc:
+            last_error = exc
+            if attempt == 1:
+                time.sleep(2.0)
+    if result is None:
+        message = str(getattr(last_error, "message", None) or last_error)
+        raise RenderError(
+            "voiceover_failed",
+            "Voiceover synthesis failed (%s): %s" % (voice, message[:300]),
+        )
+    out_dir = result.get("out_dir") or ""
+    mp3_path = os.path.join(out_dir, "voice.mp3")
+    srt_path = os.path.join(out_dir, "captions.srt")
+    if not out_dir or not os.path.isfile(mp3_path):
+        raise RenderError("voiceover_failed", "Voiceover synthesis produced no audio file.")
+    try:
+        with open(mp3_path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise RenderError("voiceover_failed", "Voiceover audio could not be read: %s" % exc)
+    media_record = studio_media.add_bytes(
+        data,
+        "audio/mpeg",
+        kind="audio",
+        filename="%s-voiceover.mp3" % project["id"],
+        meta={
+            "title": "%s — narration voiceover" % (project.get("title") or "Production"),
+            "role": "voiceover",
+            "provider": "edge-tts",
+            "model_id": voice,
+            "job_id": render_id,
+        },
+    )
+    patch = {
+        "audio": dict(audio, voiceover_media_id=media_record["id"]),
+        "updated_at": common.now(),
+        "updated_iso": common.iso(),
+    }
+    if os.path.isfile(srt_path):
+        try:
+            size = os.path.getsize(srt_path)
+            if 0 < size <= 2 * 1024 * 1024:
+                with open(srt_path, "r", encoding="utf-8", errors="replace") as handle:
+                    srt_text = handle.read()
+                if "-->" in srt_text:
+                    # Inline captions travel with the project and are burned
+                    # during assembly (same path as owner-attached SRT).
+                    patch["audio"]["captions_srt"] = srt_text.strip() + "\n"
+        except OSError:
+            pass  # captions stay off; the voiceover itself is the deliverable
+    from . import genesis
+
+    genesis.store.update_project(project["id"], patch)
+    project["audio"] = patch["audio"]
+    _update(render_id, stage="voiceover", progress_percent=76,
+            detail="Voiceover ready (edge-tts %s) — media %s." % (voice, media_record["id"]))
 
 
 def _attach_scene_media(project_id, scene_id, media_id):
@@ -804,6 +1397,7 @@ def _assemble(ffmpeg, record, manifest):
         filters = []
         concat_pairs = []
         concat_audio = []
+        segment_durations = []
         probed = [_probe_clip(clip["path"]) for clip in clips]
         # ffmpeg input indices are positional. Silent lavfi inputs are added
         # between clip inputs whenever a clip has no audio track, so the index
@@ -818,22 +1412,40 @@ def _assemble(ffmpeg, record, manifest):
             # duration; anything with a real duration is a video.
             if is_image and probed[index]["duration"]:
                 is_image = False
-            # Still images are looped for their scene duration (or a 4s
+            # Still images are held for their scene duration (or a 4s
             # default); video clips play for their real probed length.
             display_duration = float(clip.get("duration_hint") or 0) if is_image else None
             if is_image and not display_duration:
                 display_duration = 4.0
+            video_input = next_input
             if is_image:
-                inputs += ["-loop", "1", "-t", "%.3f" % display_duration, "-i", clip["path"]]
+                # Single-frame input + zoompan: the still fills the frame and
+                # gets a slow cinematic push/pull (alternating per scene) for
+                # its whole narration-timed duration instead of sitting
+                # frozen on screen.
+                inputs += ["-i", clip["path"]]
+                next_input += 1
+                frames = max(int(round(display_duration * fps)), fps)  # >= 1s
+                if index % 2 == 0:
+                    zoom_expr = "min(1.0+0.10*on/%d,1.10)" % frames
+                else:
+                    zoom_expr = "max(1.10-0.10*on/%d,1.0)" % frames
+                filters.append(
+                    "[%d:v]scale=%d:%d:force_original_aspect_ratio=increase,"
+                    "crop=%d:%d,zoompan=z='%s':d=%d:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                    "s=%dx%d:fps=%d,format=yuv420p[v%d]"
+                    % (video_input, width, height, width, height, zoom_expr, frames,
+                       width, height, fps, index)
+                )
             else:
                 inputs += ["-i", clip["path"]]
-            video_input = next_input
-            next_input += 1
-            filters.append(
-                "[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,"
-                "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=%d,format=yuv420p[v%d]"
-                % (video_input, width, height, width, height, fps, index)
-            )
+                next_input += 1
+                filters.append(
+                    "[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,"
+                    "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=%d,format=yuv420p[v%d]"
+                    % (video_input, width, height, width, height, fps, index)
+                )
+            segment_durations.append(display_duration if is_image else max(0.5, probed[index]["duration"] or 1.0))
             concat_pairs.append("[v%d]" % index)
             if probed[index]["has_audio"]:
                 filters.append(
@@ -865,8 +1477,22 @@ def _assemble(ffmpeg, record, manifest):
 
         voiceover = (manifest["audio_tracks"] or {}).get("voiceover_media_id")
         music = (manifest["audio_tracks"] or {}).get("music_media_id")
+
+        # Keep the narration intact: when the synthesized voiceover runs
+        # longer than the visual timeline, the video holds its last frame
+        # until the narration ends instead of cutting the voice mid-word.
+        if voiceover:
+            vo_duration = _probe_clip(voiceover["path"])["duration"] or 0.0
+            timeline = sum(segment_durations) if segment_durations else 0.0
+            extra = vo_duration - timeline
+            if extra > 0.75:
+                filters.append("[vcat]tpad=stop_mode=clone:stop_duration=%.3f[vext]" % extra)
+                filters.append("[acat]apad=pad_dur=%.3f[aext]" % (extra + 0.25))
+                final_video = "[vext]"
+                final_audio = "[aext]"
+
         if voiceover or music:
-            parts = ["[acat]"]
+            parts = ["[%s]" % final_audio[1:-1]]
             if voiceover:
                 inputs += ["-i", voiceover["path"]]
                 voiceover_input = next_input
@@ -887,8 +1513,8 @@ def _assemble(ffmpeg, record, manifest):
                     "volume=0.25[xmusic]" % music_input
                 )
                 parts.append("[xmusic]")
-            # duration=first pins the mix to the assembled timeline, so a
-            # longer voiceover or music bed can never extend the video.
+            # duration=first pins the mix to the (narration-padded) timeline,
+            # so a longer music bed can never extend the video past the voice.
             filters.append(
                 "%samix=inputs=%d:duration=first:dropout_transition=2[amix]"
                 % ("".join(parts), len(parts))
@@ -905,8 +1531,8 @@ def _assemble(ffmpeg, record, manifest):
                 handle.write(captions_srt)
             style = "FontSize=20,Outline=1,MarginV=30"
             filters.append(
-                "[vcat]subtitles=filename='%s':force_style='%s'[vcap]"
-                % (_escape_filter_path(srt_path), style)
+                "[%s]subtitles=filename='%s':force_style='%s'[vcap]"
+                % (final_video[1:-1], _escape_filter_path(srt_path), style)
             )
             final_video = "[vcap]"
             burned = True

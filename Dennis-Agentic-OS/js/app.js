@@ -89,10 +89,7 @@ function switchMainView(viewName) {
   const jarvisView = document.getElementById('jarvis-view');
   const tradingDenView = document.getElementById('trading-den-view');
   const vaultView = document.getElementById('vault-view');
-  const hermesView = document.getElementById('hermes-view');
-  const studioView = document.getElementById('studio-view');
   const cosmosView = document.getElementById('cosmos-view');
-  const skillBuilderView = document.getElementById('skill-builder-view');
   const pluginsView = document.getElementById('plugins-view');
   const galaxyView = document.getElementById('memory-galaxy-view');
   const settingsView = document.getElementById('settings-view');
@@ -100,28 +97,22 @@ function switchMainView(viewName) {
   const workspaceNav = document.getElementById('sidebar-nav-workspace');
   const tradingNav = document.getElementById('sidebar-nav-trading');
   const vaultNav = document.getElementById('sidebar-nav-vault');
-  const hermesNav = document.getElementById('sidebar-nav-hermes');
-  const skillBuilderNav = document.getElementById('sidebar-nav-skillbuilder');
   const pluginsNav = document.getElementById('sidebar-nav-plugins');
   const galaxyNav = document.getElementById('sidebar-nav-galaxy');
-  const studioNav = document.getElementById('sidebar-nav-studio');
   const cosmosNav = document.getElementById('sidebar-nav-cosmos');
   const settingsNav = document.getElementById('sidebar-nav-settings');
 
   const navs = [
     { nav: jarvisNav, view: 'jarvis' },
     { nav: workspaceNav, view: 'workspace' },
-    { nav: studioNav, view: 'studio' },
     { nav: cosmosNav, view: 'cosmos' },
     { nav: tradingNav, view: 'trading-den' },
     { nav: vaultNav, view: 'vault' },
     { nav: galaxyNav, view: 'memory-galaxy' },
-    { nav: hermesNav, view: 'hermes' },
-    { nav: skillBuilderNav, view: 'skill-builder' },
     { nav: pluginsNav, view: 'plugins' },
     { nav: settingsNav, view: 'settings' }
   ];
-  const VIEWS = ['jarvis', 'workspace', 'trading-den', 'vault', 'memory-galaxy', 'hermes', 'studio', 'cosmos', 'skill-builder', 'plugins', 'settings'];
+  const VIEWS = ['jarvis', 'workspace', 'trading-den', 'vault', 'memory-galaxy', 'cosmos', 'plugins', 'settings'];
   // Legacy view names that now live as tabs inside the Plugins hub.
   // (freellm / connections surfaces were removed with their dead backend;
   // those legacy names now fall through to the JARVIS default.)
@@ -157,27 +148,14 @@ function switchMainView(viewName) {
   if (tradingDenView) tradingDenView.classList.toggle('hidden', active !== 'trading-den');
   if (vaultView) vaultView.classList.toggle('hidden', active !== 'vault');
   if (galaxyView) galaxyView.classList.toggle('hidden', active !== 'memory-galaxy');
-  if (hermesView) hermesView.classList.toggle('hidden', active !== 'hermes');
-  if (studioView) studioView.classList.toggle('hidden', active !== 'studio');
   if (cosmosView) cosmosView.classList.toggle('hidden', active !== 'cosmos');
   const osMain = document.getElementById('os-main');
-  if (osMain) osMain.classList.toggle('os-studio-active', active === 'studio');
-  if (skillBuilderView) skillBuilderView.classList.toggle('hidden', active !== 'skill-builder');
   if (pluginsView) pluginsView.classList.toggle('hidden', active !== 'plugins');
   if (settingsView) settingsView.classList.toggle('hidden', active !== 'settings');
   // Legacy deep links (installed-plugins) land on the matching Plugins hub
   // tab instead of a standalone view that no longer exists.
   if (active === 'plugins' && LEGACY_PLUGIN_VIEWS[viewName] && window.PluginsHub) {
     window.PluginsHub.show(LEGACY_PLUGIN_VIEWS[viewName][0], LEGACY_PLUGIN_VIEWS[viewName][1]);
-  }
-  // Leaving the Studio clears its deep-link hash (#studio/...) so a reload
-  // boots to the home screen instead of reopening the last workspace.
-  // A deliberately pasted #studio/... link still works: it is only cleared
-  // once the user navigates to another view.
-  if (active !== 'studio' && /^#studio\b/i.test(window.location.hash)) {
-    try {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    } catch (err) { /* keep the hash rather than break navigation */ }
   }
   // The same rule applies to COSMOS agent deep links.
   if (active !== 'cosmos' && /^#cosmos\b/i.test(window.location.hash)) {
@@ -186,12 +164,18 @@ function switchMainView(viewName) {
     } catch (err) { /* keep the hash rather than break navigation */ }
   }
   if (active === 'cosmos' && window.Cosmos) window.Cosmos.refresh();
+  if (window.TradingDen) window.TradingDen.setActive(active === 'trading-den');
+  if (active === 'workspace') {
+    if (window.Workspace) window.Workspace.init();
+    if (!window.__agentRegistryLoaded) {
+      window.__agentRegistryLoaded = true;
+      loadAgentRegistry();
+    }
+  }
   if (active === 'jarvis' && window.JarvisDashboard) window.JarvisDashboard.refresh();
-  if (active === 'hermes' && window.Hermes) window.Hermes.reload();
-  if (active === 'studio' && window.Studio) window.Studio.refresh();
-  if (active === 'skill-builder' && window.SkillBuilder) window.SkillBuilder.refresh();
   if (active === 'plugins' && window.Plugins) window.Plugins.refresh();
   if (active === 'plugins' && window.PluginsHub) window.PluginsHub.refresh();
+  if (active === 'vault' && window.Vault && window.Vault.refresh) window.Vault.refresh();
   if (active === 'memory-galaxy' && window.MemoryGalaxy) window.MemoryGalaxy.refresh();
   if (active === 'settings' && window.JarvisOs) window.JarvisOs.refresh();
 }
@@ -245,16 +229,10 @@ function initSidebar() {
         switchMainView('jarvis');
       } else if (label.includes('memory galaxy')) {
         switchMainView('memory-galaxy');
-      } else if (label.includes('studio')) {
-        switchMainView('studio');
       } else if (label.includes('trading den')) {
         switchMainView('trading-den');
       } else if (label.includes('vault')) {
         switchMainView('vault');
-      } else if (label.includes('hermes')) {
-        switchMainView('hermes');
-      } else if (label.includes('skill builder')) {
-        switchMainView('skill-builder');
       } else if (label.includes('plugins')) {
         switchMainView('plugins');
       } else if (label.includes('workspace')) {
@@ -331,6 +309,11 @@ function initTradingDen() {
   // Served by the OS and proxied same-origin to the DenMa backend.
   const DENMA_PAGE = '/trading_den/MMcloneLoopEngineering/templates/index.html';
   let loadedUrl = null;
+  // The embedded DenMa dashboard is heavy (it polls candles for every asset
+  // and the market list continuously). It must only run while the Trading Den
+  // view is actually visible; loading it at boot slowed every other view.
+  let viewActive = false;
+  let statusTimer = null;
 
   function showOverlay(state, message, error) {
     if (overlay) overlay.classList.remove('hidden');
@@ -364,7 +347,7 @@ function initTradingDen() {
     if (openTop) openTop.href = DENMA_PAGE;
 
     if (s.running) {
-      if (loadedUrl !== DENMA_PAGE && iframe) {
+      if (viewActive && loadedUrl !== DENMA_PAGE && iframe) {
         iframe.src = DENMA_PAGE;
         loadedUrl = DENMA_PAGE;
       }
@@ -383,6 +366,7 @@ function initTradingDen() {
   }
 
   async function refreshBackendStatus() {
+    if (!viewActive) return;
     try {
       const res = await fetch('/api/trading-den');
       applyBackendStatus(await res.json());
@@ -390,6 +374,29 @@ function initTradingDen() {
       showOverlay('stopped', 'Backend status unavailable', '');
     }
   }
+
+  function setActive(on) {
+    const next = !!on;
+    if (next === viewActive) {
+      if (next) refreshBackendStatus();
+      return;
+    }
+    viewActive = next;
+    if (!viewActive) {
+      // Tear down the embedded dashboard so its timers and market/candle
+      // pollers stop while the owner is on another view.
+      if (iframe) iframe.removeAttribute('src');
+      loadedUrl = null;
+      return;
+    }
+    refreshBackendStatus();
+    if (!statusTimer) {
+      statusTimer = setInterval(() => {
+        if (viewActive && !document.hidden) refreshBackendStatus();
+      }, 5000);
+    }
+  }
+  window.TradingDen = { setActive, refresh: refreshBackendStatus };
 
   if (restartBtn) {
     restartBtn.addEventListener('click', async () => {
@@ -407,9 +414,11 @@ function initTradingDen() {
   }
   if (dashTab) dashTab.addEventListener('click', refreshBackendStatus);
 
-  refreshBackendStatus();
-  setInterval(() => { if (!document.hidden) refreshBackendStatus(); }, 5000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshBackendStatus(); });
+  // No boot-time fetch: switchMainView() activates the view (and starts the
+  // status polling + embedded dashboard) only when Trading Den is shown.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && viewActive) refreshBackendStatus();
+  });
 }
 
 /* ----------------------------------------------------
@@ -959,7 +968,7 @@ let catalogAgentsList = [];
 let isDiagnosticVerified = false;
 
 function initAgentRegistryAndWorkflows() {
-  loadAgentRegistry();
+  // The registry list is loaded by switchMainView('workspace') on demand.
 
   // Antigravity Modal Controls
   const antigravityModal = document.getElementById('antigravity-modal');

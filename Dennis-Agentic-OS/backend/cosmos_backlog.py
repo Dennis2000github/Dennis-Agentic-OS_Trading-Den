@@ -59,7 +59,7 @@ def _channel_for(recommendation):
     return youtube_channels.active_channel()["id"]
 
 
-def draft(recommendation_id):
+def draft(recommendation_id, style_skill_id=None):
     recommendation = cosmos_store.get_recommendation(recommendation_id)
     if recommendation.get("status") == "rejected":
         raise common.CosmosError("recommendation_rejected", "Rejected recommendations cannot be drafted.", 409)
@@ -98,6 +98,9 @@ def draft(recommendation_id):
             "priority": "P2",
             "search_intent": intent,
             "commercial_relevance": relevance,
+            # Video style chosen on the suggestion card at draft time; None
+            # inherits the active editorial profile's default style.
+            "style_skill_id": style_skill_id,
             "notes": _provenance_note(recommendation),
         }
         try:

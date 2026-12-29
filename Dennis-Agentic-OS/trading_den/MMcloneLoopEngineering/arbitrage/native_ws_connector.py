@@ -68,6 +68,7 @@ class NativeWebSocketConnector:
         self._latest_tickers: Dict[str, Ticker] = {}
         self._last_sequence: Dict[str, int] = {}
         self._missed_sequences: Dict[str, int] = {}
+        self._warn_times: Dict[str, float] = {}
 
         self._callbacks_ob: List[Callable[[OrderBook], None]] = []
         self._callbacks_ticker: List[Callable[[Ticker], None]] = []
@@ -195,9 +196,26 @@ class NativeWebSocketConnector:
                 self._health[exchange].error_count += 1
                 self._health[exchange].error_message = str(e)
                 backoff = min(self.max_reconnect_delay, delay * 2) + 0.25
-                logger.warning("Native WS stream error on %s %s: %s. Reconnecting in %.1fs...", exchange.upper(), symbol, e, backoff)
+                self._warn_limited(
+                    "ws-%s-%s" % (exchange, symbol),
+                    "Native WS stream error on %s %s: %s. Reconnecting in %.1fs...",
+                    exchange.upper(), symbol, e, backoff, interval=15.0,
+                )
                 await asyncio.sleep(backoff)
                 delay = backoff
+
+    def _warn_limited(self, key: str, msg: str, *args, interval: float = 15.0) -> None:
+        """Log a warning at most once per ``interval`` seconds for ``key``.
+
+        Market-data feeds are high frequency: emitting a warning for every
+        sequence gap or rejected ticker floods the log and steals GIL time
+        from the API server sharing this process.
+        """
+        now = time.monotonic()
+        if now - self._warn_times.get(key, 0.0) < interval:
+            return
+        self._warn_times[key] = now
+        logger.warning(msg, *args)
 
     def _track_sequence(self, venue: str, symbol: str, seq: Optional[int]):
         """Detect gaps in sequence numbers and log warnings."""
@@ -208,9 +226,11 @@ class NativeWebSocketConnector:
         if last_seq is not None and seq > last_seq + 1:
             missed = seq - last_seq - 1
             self._missed_sequences[key] = self._missed_sequences.get(key, 0) + missed
-            logger.warning(
+            self._warn_limited(
+                "seq-" + key,
                 "Sequence gap detected on %s %s: expected %d, received %d (missed %d)",
-                venue.upper(), symbol, last_seq + 1, seq, missed
+                venue.upper(), symbol, last_seq + 1, seq, missed,
+                interval=30.0,
             )
         self._last_sequence[key] = seq
 
@@ -252,7 +272,7 @@ class NativeWebSocketConnector:
                         is_synchronized=True,
                     )
                     if not ob.is_valid():
-                        logger.warning("Rejecting invalid OrderBook received on BINANCE %s", symbol)
+                        self._warn_limited("rejob-BINANCE-" + symbol, "Rejecting invalid OrderBook received on BINANCE %s", symbol, interval=30.0)
                         return
                     self._latest_books[f"BINANCE:{symbol}"] = ob
                     for cb in self._callbacks_ob:
@@ -282,7 +302,7 @@ class NativeWebSocketConnector:
                         is_synchronized=True,
                     )
                     if not t.is_valid():
-                        logger.warning("Rejecting invalid Ticker received on BINANCE %s", symbol)
+                        self._warn_limited("rejt-BINANCE-" + symbol, "Rejecting invalid Ticker received on BINANCE %s", symbol, interval=30.0)
                         return
                     self._latest_tickers[f"BINANCE:{symbol}"] = t
                     for cb in self._callbacks_ticker:
@@ -315,7 +335,7 @@ class NativeWebSocketConnector:
                             is_synchronized=True,
                         )
                         if not ob.is_valid():
-                            logger.warning("Rejecting invalid OrderBook received on BYBIT %s", symbol)
+                            self._warn_limited("rejob-BYBIT-" + symbol, "Rejecting invalid OrderBook received on BYBIT %s", symbol, interval=30.0)
                             return
                         self._latest_books[f"BYBIT:{symbol}"] = ob
                         for cb in self._callbacks_ob:
@@ -345,7 +365,7 @@ class NativeWebSocketConnector:
                         is_synchronized=True,
                     )
                     if not t.is_valid():
-                        logger.warning("Rejecting invalid Ticker received on BYBIT %s", symbol)
+                        self._warn_limited("rejt-BYBIT-" + symbol, "Rejecting invalid Ticker received on BYBIT %s", symbol, interval=30.0)
                         return
                     self._latest_tickers[f"BYBIT:{symbol}"] = t
                     for cb in self._callbacks_ticker:
@@ -378,7 +398,7 @@ class NativeWebSocketConnector:
                             is_synchronized=True,
                         )
                         if not ob.is_valid():
-                            logger.warning("Rejecting invalid OrderBook received on OKX %s", symbol)
+                            self._warn_limited("rejob-OKX-" + symbol, "Rejecting invalid OrderBook received on OKX %s", symbol, interval=30.0)
                             return
                         self._latest_books[f"OKX:{symbol}"] = ob
                         for cb in self._callbacks_ob:
@@ -408,7 +428,7 @@ class NativeWebSocketConnector:
                             is_synchronized=True,
                         )
                         if not t.is_valid():
-                            logger.warning("Rejecting invalid Ticker received on OKX %s", symbol)
+                            self._warn_limited("rejt-OKX-" + symbol, "Rejecting invalid Ticker received on OKX %s", symbol, interval=30.0)
                             return
                         self._latest_tickers[f"OKX:{symbol}"] = t
                         for cb in self._callbacks_ticker:

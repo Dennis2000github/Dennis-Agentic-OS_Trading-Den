@@ -441,24 +441,29 @@ def registry():
     """Aggregate view: providers, capabilities, health. One shared answer."""
     providers = []
     capabilities = []
+    views = {}
     for provider_id in PROVIDERS:
         view = provider_view(provider_id)
+        views[provider_id] = view
         providers.append(view)
         capabilities.extend(view["capabilities"])
     return {
         "providers": providers,
         "capabilities": capabilities,
-        "health": health(),
+        # Reuse the views above instead of resolving every provider twice
+        # (the composio probe is a live network call).
+        "health": health(views),
         "executors_registered": permissions.registered_executors(),
         "checked_at": store.iso(),
     }
 
 
-def health():
+def health(views=None):
     """Shared status view: provider availability plus execution audit rollup."""
+    views = views if isinstance(views, dict) else {}
     providers = {}
     for provider_id in PROVIDERS:
-        view = provider_view(provider_id)
+        view = views.get(provider_id) or provider_view(provider_id)
         providers[provider_id] = {
             "status": view["status"],
             "enabled": view["enabled"],

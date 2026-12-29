@@ -141,7 +141,7 @@ VOICE_LIST_SOURCES = {
 
 _VOICE_LIST_TTL = 300.0
 _VOICE_LIST_LOCK = threading.Lock()
-_VOICE_LIST_CACHE = {"at": 0.0, "data": {}}
+_VOICE_LIST_CACHE = {"at": {}, "data": {}, "refreshing": set()}
 
 
 def _fetch_https_json(host, path, headers, timeout=8):
@@ -205,25 +205,58 @@ def _fish_voice_list():
     return out
 
 
+def _refresh_provider_voices_async(pid, fetcher):
+    with _VOICE_LIST_LOCK:
+        if pid in _VOICE_LIST_CACHE["refreshing"]:
+            return
+        _VOICE_LIST_CACHE["refreshing"].add(pid)
+
+    def _bg():
+        try:
+            result = fetcher() or []
+            with _VOICE_LIST_LOCK:
+                _VOICE_LIST_CACHE["data"][pid] = result
+                _VOICE_LIST_CACHE["at"][pid] = time.time()
+        except Exception:
+            # Stamp failures too so a dead provider isn't hammered.
+            with _VOICE_LIST_LOCK:
+                _VOICE_LIST_CACHE["at"][pid] = time.time()
+        finally:
+            with _VOICE_LIST_LOCK:
+                _VOICE_LIST_CACHE["refreshing"].discard(pid)
+
+    try:
+        threading.Thread(target=_bg, daemon=True, name="voices-refresh-" + pid).start()
+    except Exception:
+        with _VOICE_LIST_LOCK:
+            _VOICE_LIST_CACHE["refreshing"].discard(pid)
+
+
 def provider_voices(pid):
     """Live voice list for a cloud provider; [] when no key or fetch fails.
 
     Cached for _VOICE_LIST_TTL seconds so opening the picker never hammers
-    the provider. Read-only GETs only — nothing here mutates provider state.
+    the provider, then refreshed in the background (stale-while-revalidate)
+    so an expired cache never blocks /api/tts/catalog on the outbound call.
+    Read-only GETs only — nothing here mutates provider state.
     """
-    with _VOICE_LIST_LOCK:
-        now = time.time()
-        cached = _VOICE_LIST_CACHE["data"].get(pid)
-        if cached is not None and now - _VOICE_LIST_CACHE["at"] <= _VOICE_LIST_TTL:
-            return cached
     fetchers = {"elevenlabs": _elevenlabs_voice_list, "fish": _fish_voice_list}
     fetcher = fetchers.get(pid)
     if fetcher is None:
         return []
+    now = time.time()
+    with _VOICE_LIST_LOCK:
+        cached = _VOICE_LIST_CACHE["data"].get(pid)
+        stamp = _VOICE_LIST_CACHE["at"].get(pid, 0.0)
+    if cached is not None:
+        if now - stamp <= _VOICE_LIST_TTL:
+            return cached
+        _refresh_provider_voices_async(pid, fetcher)
+        return cached
     result = fetcher() or []
     with _VOICE_LIST_LOCK:
-        _VOICE_LIST_CACHE["at"] = time.time()
         _VOICE_LIST_CACHE["data"][pid] = result
+        _VOICE_LIST_CACHE["at"][pid] = time.time()
     return result
 
 
@@ -839,17 +872,12 @@ _EL_STATUS_CACHE = {"ts": 0.0, "data": None}
 _EL_STATUS_TTL = 60.0  # seconds — the subscription call is a slow outbound API hit
 
 
-def elevenlabs_status():
-    key = _elevenlabs_key()
-    out = {"configured": bool(key), "quota": None}
-    if not key:
-        return out
-    # Cache: /api/tts/status polls this on every dashboard refresh, and a live
-    # subscription check adds ~2s of outbound latency to every poll.
-    now = time.time()
-    cached = _EL_STATUS_CACHE["data"]
-    if cached is not None and now - _EL_STATUS_CACHE["ts"] < _EL_STATUS_TTL:
-        return dict(cached)
+_EL_STATUS_REFRESH_LOCK = threading.Lock()
+_EL_STATUS_REFRESHING = False
+
+
+def _load_elevenlabs_status(key):
+    out = {"configured": True, "quota": None}
     try:
         conn = http.client.HTTPSConnection("api.elevenlabs.io", timeout=10)
         conn.request("GET", "/v1/user/subscription", headers={"xi-api-key": key})
@@ -865,7 +893,53 @@ def elevenlabs_status():
             }
     except (OSError, ValueError):
         pass
-    _EL_STATUS_CACHE["ts"] = now
+    return out
+
+
+def _refresh_elevenlabs_status_async(key):
+    global _EL_STATUS_REFRESHING
+    with _EL_STATUS_REFRESH_LOCK:
+        if _EL_STATUS_REFRESHING:
+            return
+        _EL_STATUS_REFRESHING = True
+
+    def _bg():
+        global _EL_STATUS_REFRESHING
+        try:
+            out = _load_elevenlabs_status(key)
+            _EL_STATUS_CACHE["data"] = dict(out)
+            _EL_STATUS_CACHE["ts"] = time.time()
+        except Exception:
+            pass
+        finally:
+            with _EL_STATUS_REFRESH_LOCK:
+                _EL_STATUS_REFRESHING = False
+
+    try:
+        threading.Thread(target=_bg, daemon=True, name="elevenlabs-status-refresh").start()
+    except Exception:
+        with _EL_STATUS_REFRESH_LOCK:
+            _EL_STATUS_REFRESHING = False
+
+
+def elevenlabs_status():
+    key = _elevenlabs_key()
+    if not key:
+        return {"configured": False, "quota": None}
+    # Cache: /api/tts/status polls this on every dashboard refresh, and a live
+    # subscription check adds ~1s of outbound latency to every poll.
+    now = time.time()
+    cached = _EL_STATUS_CACHE["data"]
+    if cached is not None:
+        if now - _EL_STATUS_CACHE["ts"] < _EL_STATUS_TTL:
+            return dict(cached)
+        # Stale-while-revalidate: serve the last known quota and refresh in
+        # the background instead of blocking the dashboard poll on the live
+        # subscription call.
+        _refresh_elevenlabs_status_async(key)
+        return dict(cached)
+    out = _load_elevenlabs_status(key)
+    _EL_STATUS_CACHE["ts"] = time.time()
     _EL_STATUS_CACHE["data"] = dict(out)
     return out
 

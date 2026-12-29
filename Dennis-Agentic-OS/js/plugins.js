@@ -553,13 +553,17 @@
       if (host) host.scrollTop = 0;
     });
 
-    ensureToken().then(function () { refresh(); });
+    // Data loads lazily when the Plugins view is opened (window.Plugins.refresh
+    // from switchMainView). Eager loading at boot fetched the ~900KB megalist
+    // README while the view was hidden.
   }
 
   function refresh() {
-    if (!state.initialized) { init(); return; }
+    if (!state.initialized) init();
     if (!state.view) return;
-    loadStatus().then(loadTree).then(function () {
+    // Load the owner token first: <img> asset URLs carry it in the query
+    // string (assetUrl), so rendering before it resolves caused 401s.
+    ensureToken().then(loadStatus).then(loadTree).then(function () {
       return openFile(state.current || "README.md", { keep: true });
     });
     icons();

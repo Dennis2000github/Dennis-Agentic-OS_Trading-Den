@@ -65,6 +65,28 @@ def available():
     return {"ffmpeg": find_binary("ffmpeg"), "ffprobe": find_binary("ffprobe")}
 
 
+def ytdlp_command():
+    """Resolve a yt-dlp argv that works without PATH luck.
+
+    Prefers the app's own ``bin/yt-dlp`` (the official python zipapp). Its
+    shebang is ``#!/usr/bin/env python3``, which on a minimal server PATH can
+    resolve to an incompatible ``/usr/bin/python3`` — so a zipapp is always
+    executed with THIS process's interpreter instead.
+    """
+    exe = find_binary("yt-dlp")
+    if not exe:
+        return None
+    try:
+        with open(exe, "rb") as handle:
+            shebang = handle.read(2)
+    except OSError:
+        return [exe]
+    if shebang == b"#!":  # python zipapp — pin the running interpreter
+        import sys
+        return [sys.executable, exe]
+    return [exe]
+
+
 def run(argv, timeout=120, cwd=None):
     """Run an argv list with no shell, returning ``(code, stdout, stderr)``."""
     try:
@@ -295,6 +317,26 @@ def extract_frames(path, timestamps, out_dir, width=DEFAULT_FRAME_WIDTH,
 # ---------------------------------------------------------------------------
 # Acquisition for frame/scene work
 # ---------------------------------------------------------------------------
+def video_title(url, ytdlp_argv=None, timeout=90):
+    """Best-effort source video title (for naming reference skills).
+
+    Returns ``(title, error)``. Never raises — a missing title just means
+    the caller keeps its fallback name.
+    """
+    argv = list(ytdlp_argv or ytdlp_command() or [])
+    if not argv:
+        return None, "yt-dlp is not available"
+    code, out, err = run(
+        argv + ["--no-playlist", "--no-warnings", "--no-progress", "--quiet",
+                "--skip-download", "--no-call-home", "--print", "%(title)s", url],
+        timeout=timeout)
+    title = (out or "").strip().splitlines()
+    title = title[0].strip() if title else ""
+    if code == 0 and title:
+        return title[:160], ""
+    return None, (err or "no title").strip()[:200]
+
+
 def download_section(url, out_dir, max_seconds=DEFAULT_SECTION_SECONDS,
                      ytdlp_argv=None, timeout=240):
     """Download at most ``max_seconds`` of a video for local analysis.
@@ -303,23 +345,27 @@ def download_section(url, out_dir, max_seconds=DEFAULT_SECTION_SECONDS,
     Returns ``(path, error)``.  The caller owns the file.
     """
     os.makedirs(out_dir, exist_ok=True)
-    argv = list(ytdlp_argv or [])
-    if not argv:
-        exe = shutil.which("yt-dlp")
-        if exe:
-            argv = [exe]
+    argv = list(ytdlp_argv or ytdlp_command() or [])
     if not argv:
         return None, "yt-dlp is not available"
     template = os.path.join(out_dir, "source.%(ext)s")
-    code, _out, err = run(
-        argv + [
-            "--no-playlist", "--no-warnings", "--no-progress", "--quiet",
-            "-f", "bv*[height<=720]+ba/b[height<=720]/b",
-            "--download-sections", "*0-%d" % int(max_seconds),
-            "-o", template, url,
-        ],
-        timeout=timeout,
-    )
+    argv += [
+        "--no-playlist", "--no-warnings", "--no-progress", "--quiet",
+        "-f", "bv*[height<=720]+ba/b[height<=720]/b",
+        "--download-sections", "*0-%d" % int(max_seconds),
+        "-o", template,
+    ]
+    # Optional Netscape cookies file (DENNIS_YTDLP_COOKIES) — needed when a
+    # platform starts answering with "Sign in to confirm you're not a bot".
+    cookies = (os.environ.get("DENNIS_YTDLP_COOKIES") or "").strip()
+    if cookies and os.path.isfile(cookies):
+        argv += ["--cookies", cookies]
+    # bv*+ba formats need a stream merge — hand yt-dlp the app's own ffmpeg
+    # (the server may run with a PATH where no ffmpeg is visible).
+    ffmpeg = find_binary("ffmpeg")
+    if ffmpeg:
+        argv += ["--ffmpeg-location", ffmpeg]
+    code, _out, err = run(argv + [url], timeout=timeout)
     for name in sorted(os.listdir(out_dir)):
         if name.startswith("source.") and not name.endswith(".part"):
             path = os.path.join(out_dir, name)
@@ -354,3 +400,57 @@ def analyse_media(path, out_dir, max_frames=DEFAULT_MAX_FRAMES,
 
 def temp_dir(prefix="dennis-media-"):
     return tempfile.mkdtemp(prefix=prefix)
+
+
+def stream_info(path):
+    """First-pass codec facts: ``{video_codec, audio_codec, width, height}``.
+
+    ``video_codec is None`` ⇔ the file carries no video stream at all (an
+    audio-only download, e.g. a TikTok photo/slideshow post).
+    """
+    ffprobe = find_binary("ffprobe")
+    if not ffprobe or not os.path.isfile(path):
+        return {"video_codec": None, "audio_codec": None, "width": 0, "height": 0}
+    code, out, _err = run([
+        ffprobe, "-v", "error", "-show_entries",
+        "stream=codec_type,codec_name,width,height", "-of", "json", str(path),
+    ], timeout=60)
+    info = {"video_codec": None, "audio_codec": None, "width": 0, "height": 0}
+    if code != 0:
+        return info
+    try:
+        streams = json.loads(out).get("streams") or []
+    except (ValueError, TypeError):
+        return info
+    for stream in streams:
+        kind = (stream.get("codec_type") or "").lower()
+        if kind == "video" and not info["video_codec"]:
+            info["video_codec"] = (stream.get("codec_name") or "").lower() or None
+            try:
+                info["width"] = int(stream.get("width") or 0)
+                info["height"] = int(stream.get("height") or 0)
+            except (TypeError, ValueError):
+                pass
+        elif kind == "audio" and not info["audio_codec"]:
+            info["audio_codec"] = (stream.get("codec_name") or "").lower() or None
+    return info
+
+
+def transcode_to_h264(path, out_dir, timeout=300):
+    """Re-encode to a universally playable H.264/AAC MP4 (faststart).
+
+    Returns ``(new_path, "")`` or ``(None, error)``. Used when a source video
+    arrives in a codec browsers refuse (HEVC/HVC1 from some platforms).
+    """
+    ffmpeg = find_binary("ffmpeg")
+    if not ffmpeg:
+        return None, "ffmpeg is not available for transcoding."
+    target = os.path.join(out_dir, safe_name(os.path.basename(path), "clip") + ".h264.mp4")
+    code, _out, err = run([
+        ffmpeg, "-y", "-v", "error", "-i", str(path),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", target,
+    ], timeout=timeout)
+    if code == 0 and os.path.isfile(target) and os.path.getsize(target) > 0:
+        return target, ""
+    return None, (err or "the clip could not be transcoded").strip()[:300]

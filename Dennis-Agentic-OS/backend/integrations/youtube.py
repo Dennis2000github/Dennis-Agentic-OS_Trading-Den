@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.parse
 
@@ -42,6 +43,11 @@ TOOLKIT = "youtube"
 # YouTube call on every render; `refresh=1` deliberately bypasses it.
 CHANNEL_CACHE_TTL = 120.0
 _CHANNEL_CACHE = {"payload": None, "expires": 0.0}
+_CHANNEL_LOCK = threading.Lock()
+# Guards only the refresh-spawn flag; never held across network I/O, so
+# stale-while-revalidate callers never wait on a live YouTube probe.
+_CHANNEL_REFRESH_LOCK = threading.Lock()
+_CHANNEL_REFRESHING = False
 
 # op -> tool mapping. Classes mirror permissions.HARD_APPROVAL naming.
 _O = [
@@ -347,6 +353,38 @@ def _save_composio_channel(payload):
         pass
 
 
+def _refresh_channel_async():
+    global _CHANNEL_REFRESHING
+    with _CHANNEL_REFRESH_LOCK:
+        if _CHANNEL_REFRESHING:
+            return
+        _CHANNEL_REFRESHING = True
+
+    def _bg():
+        global _CHANNEL_REFRESHING
+        try:
+            with _CHANNEL_LOCK:
+                cached = _CHANNEL_CACHE.get("payload")
+                if cached and store.now() < _CHANNEL_CACHE.get("expires", 0):
+                    return
+                payload = _load_connected_channel()
+                payload["checked_at"] = store.iso()
+                with store.lock():
+                    _CHANNEL_CACHE["payload"] = dict(payload)
+                    _CHANNEL_CACHE["expires"] = store.now() + CHANNEL_CACHE_TTL
+        except Exception:
+            pass
+        finally:
+            with _CHANNEL_REFRESH_LOCK:
+                _CHANNEL_REFRESHING = False
+
+    try:
+        threading.Thread(target=_bg, daemon=True, name="youtube-channel-refresh").start()
+    except Exception:
+        with _CHANNEL_REFRESH_LOCK:
+            _CHANNEL_REFRESHING = False
+
+
 def connected_channel(refresh=False):
     """Resolve the actual channel behind the shared YouTube connection.
 
@@ -354,9 +392,28 @@ def connected_channel(refresh=False):
     profile is editorial data and is never used as the live identity source.
     """
     cached = _CHANNEL_CACHE.get("payload")
-    if not refresh and cached and store.now() < _CHANNEL_CACHE.get("expires", 0):
+    if not refresh and cached:
+        if store.now() < _CHANNEL_CACHE.get("expires", 0):
+            return dict(cached)
+        # Stale-while-revalidate: dashboard renders never wait on the live
+        # YouTube probe; the refreshed identity lands on the next render.
+        _refresh_channel_async()
         return dict(cached)
+    with _CHANNEL_LOCK:
+        # Single-flight: several COSMOS modules boot at once; they share one
+        # live identity probe instead of each paying for their own.
+        cached = _CHANNEL_CACHE.get("payload")
+        if not refresh and cached and store.now() < _CHANNEL_CACHE.get("expires", 0):
+            return dict(cached)
+        payload = _load_connected_channel()
+        payload["checked_at"] = store.iso()
+        with store.lock():
+            _CHANNEL_CACHE["payload"] = dict(payload)
+            _CHANNEL_CACHE["expires"] = store.now() + CHANNEL_CACHE_TTL
+        return dict(payload)
 
+
+def _load_connected_channel():
     payload = _channel_payload("unavailable")
     try:
         state = connection_state()
@@ -394,12 +451,7 @@ def connected_channel(refresh=False):
     except Exception as exc:  # noqa: BLE001 - identity must degrade honestly
         payload["status"] = "unavailable"
         payload["error"] = _identity_text(str(exc), 400) or "Channel identity unavailable."
-
-    payload["checked_at"] = store.iso()
-    with store.lock():
-        _CHANNEL_CACHE["payload"] = dict(payload)
-        _CHANNEL_CACHE["expires"] = store.now() + CHANNEL_CACHE_TTL
-    return dict(payload)
+    return payload
 
 
 def op_schema(op):

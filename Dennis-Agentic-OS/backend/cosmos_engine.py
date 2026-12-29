@@ -476,9 +476,14 @@ def _clean_category(category):
 
 def _autocraft_candidates(recommendation_ids, max_products=4):
     """The Autonomous loop's last leg: craft the freshly discovered
-    candidates (real Shopee links only) into Recommendations tagged
-    ``origin: "autonomous"`` — the craft pipeline then applies the SEO
-    title automatically. Best-effort: failures never fail the execution."""
+    candidates into Recommendations tagged ``origin: "autonomous"`` — the
+    craft pipeline then applies the SEO title automatically.
+
+    Candidates WITH a verified Shopee link take the normal fetch path;
+    candidates WITHOUT one are crafted from their own data (owner request —
+    the bot wall must not stall the loop: no link, no fetch, AI-crafted
+    images carry the product, the missing link is an honest data gap).
+    Best-effort: failures never fail the execution."""
     from . import ads_products
     queued = []
     for rec_id in recommendation_ids[:max_products]:
@@ -495,10 +500,19 @@ def _autocraft_candidates(recommendation_ids, max_products=4):
             url = validation["url"]
         url = url or payload.get("product_url") or payload.get("url") or ""
         url = str(url or "").strip()
-        if "shopee" not in url.lower():
-            continue  # no verified link — the board's rule, kept here
         try:
-            result = ads_products.add_links({"links": url, "origin": "autonomous"})
+            if url and "shopee" in url.lower():
+                result = ads_products.add_links({"links": url, "origin": "autonomous"})
+            else:
+                result = ads_products.add_candidate({
+                    "title": payload.get("name") or rec.get("title") or "",
+                    "description": payload.get("description") or rec.get("summary") or "",
+                    "category": payload.get("category") or "",
+                    "price_text": payload.get("price_text") or payload.get("price") or "",
+                    "image_url": payload.get("image_url") or "",
+                    "relevance_score": payload.get("relevance_score"),
+                    "evidence_status": payload.get("evidence_status"),
+                })
         except Exception:
             continue
         for product in [entry.get("product") for entry in result.get("duplicates", []) if entry.get("product")] + result.get("added", []):
@@ -576,20 +590,27 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
 
     started = time.time()
     try:
-        response = studio_llm.complete(
-            [
+        # Route through the free-first framework router: the division's
+        # dropdown selection runs first, and when it hits its free limit the
+        # router switches to free candidates automatically instead of failing
+        # the capability run (the historical `big-pickle` limit failure).
+        from . import framework_router
+
+        response = framework_router.complete(
+            task="cosmos.%s.%s" % (agent_id, capability_def["id"]),
+            role="intelligence",
+            intelligence=agent_id,
+            division=division,
+            messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            agent_id=llm_choice.get("agent_id"),
-            model_id=model or None,
+            requested_model=model or None,
+            requested_agent_id=llm_choice.get("agent_id"),
             temperature=0.35,
             max_tokens=8000,
-            # Discovery prompts are long, but the CLI window is capped at
-            # 300s: a healthy run answers in well under a minute (measured
-            # ~32s for the full 18k-char prompt); anything longer is the
-            # free model throttling, and the owner should not wait 10
-            # minutes for a timeout. The error names the model and the fix.
+            # Discovery prompts are long; a healthy run answers in well under
+            # a minute (measured ~32s for the full 18k-char prompt).
             timeout=300,
         )
     except Exception as exc:

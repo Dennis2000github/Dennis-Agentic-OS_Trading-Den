@@ -9,6 +9,7 @@ real upload happens: the Google endpoints are mocked, and the render
 adapter uses locally generated fixture clips.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -26,9 +27,15 @@ from backend import genesis_api  # noqa: E402
 from backend import genesis_publish as publish  # noqa: E402
 from backend import genesis_render as render  # noqa: E402
 from backend import genesis_store as store  # noqa: E402
+from backend import cosmos_api  # noqa: E402
+from backend import studio_llm  # noqa: E402
 from backend import studio_media  # noqa: E402
 from backend import studio_workspaces  # noqa: E402
+from backend import youtube_channels  # noqa: E402
 from backend import youtube_common  # noqa: E402
+from backend import youtube_research  # noqa: E402
+from backend import youtube_script_projects  # noqa: E402
+from backend import youtube_scripts  # noqa: E402
 from backend import youtube_topics  # noqa: E402
 
 
@@ -213,6 +220,576 @@ class IntakeTests(GenesisTestBase):
         })
         self.assertEqual(status, 409)
         self.assertEqual(body["code"], "duplicate_project")
+
+
+def _router_mod():
+    from backend import framework_router
+
+    return framework_router
+
+
+def _projects_mod():
+    from backend import youtube_script_projects
+
+    return youtube_script_projects
+
+
+class DraftedVideoTests(GenesisTestBase):
+    """Drafted YouTube topics stay visible in GENESIS without bypassing intake."""
+
+    CRITERIA = {
+        key: {"score": 5} for key in (
+            "rpm_potential", "proven_demand", "geographic_audience",
+            "content_sustainability", "content_gap",
+        )
+    }
+
+    def _channel(self, name="Coffee Niche Lab", niche="Home coffee brewing"):
+        return youtube_channels.create_channel({
+            "name": name,
+            "content_niche": niche,
+            "target_audience": "Home baristas",
+        })
+
+    def _validate_and_approve(self, channel_id, title):
+        validation = youtube_research.create_validation(
+            channel_id, {"subject": title, "criteria": self.CRITERIA}
+        )
+        topic = youtube_topics.create_topic(
+            channel_id, {"title": title, "validation_id": validation["id"]}
+        )
+        return youtube_topics.set_status(channel_id, topic["id"], "approved")
+
+    def test_idea_topic_is_a_draft_but_blocked_from_production(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {
+            "title": "Espresso dial-in basics",
+            "angle": "Why sour and bitter shots happen",
+            "pillar": "Brewing",
+            "audience_question": "How do I dial in espresso?",
+        })
+
+        result = genesis.drafts()
+        ids = [row["id"] for row in result["drafts"]]
+        self.assertIn(topic["id"], ids)
+        row = [item for item in result["drafts"] if item["id"] == topic["id"]][0]
+        self.assertEqual(row["division"], "youtube")
+        self.assertEqual(row["source_kind"], "youtube_topic")
+        self.assertEqual(row["status"], "idea")
+        self.assertEqual(row["origin"], "YouTube Topic Backlog")
+        self.assertEqual(row["channel_id"], channel["id"])
+        self.assertEqual(row["channel_name"], "Coffee Niche Lab")
+        self.assertEqual(row["channel_niche"], "Home coffee brewing")
+        self.assertIn("Coffee Niche Lab", row["destination"])
+        self.assertIn("script", row["next_step"].lower())
+        self.assertIsNone(row["script_id"])
+
+        # Not in the eligible queue, and the production intake gate still holds.
+        queue = genesis.queue()
+        self.assertNotIn(topic["id"], [item["source_id"] for item in queue["queue"]])
+        self.assertIn(topic["id"], [item["id"] for item in queue["drafts"]])
+        self.assertEqual(queue["draft_total"], len(queue["drafts"]))
+
+        status, body = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
+            "source_kind": "youtube_topic",
+            "source_id": topic["id"],
+            "channel_id": channel["id"],
+        })
+        self.assertEqual(status, 409)
+        self.assertEqual(body["code"], "not_eligible")
+
+    def test_drafts_follow_the_active_editorial_profile(self):
+        """Profile-switch synchronization: GENESIS drafts follow the profile."""
+        coffee = self._channel("Coffee Niche Lab", "Home coffee brewing")
+        tax = self._channel("Tax Niche Lab", "Small business tax")
+        from backend import cosmos_config
+
+        cosmos_config.set_active_channel(coffee["id"])
+        coffee_topic = youtube_topics.create_topic(coffee["id"], {"title": "Pour-over water temperature"})
+        tax_topic = youtube_topics.create_topic(tax["id"], {"title": "Quarterly tax checklist"})
+
+        # The active profile's topic is visible; the other profile's is not.
+        ids = {row["id"] for row in genesis.drafts()["drafts"]}
+        self.assertIn(coffee_topic["id"], ids)
+        self.assertNotIn(tax_topic["id"], ids)
+
+        # Switching the profile switches the visible topic set.
+        cosmos_config.set_active_channel(tax["id"])
+        ids = {row["id"] for row in genesis.drafts()["drafts"]}
+        self.assertIn(tax_topic["id"], ids)
+        self.assertNotIn(coffee_topic["id"], ids)
+
+        self.assertEqual(genesis.drafts(division="ads")["drafts"], [])
+        self.assertEqual(
+            [row["id"] for row in genesis.drafts(query="quarterly")["drafts"]],
+            [tax_topic["id"]],
+        )
+
+    def test_approved_topic_stays_draft_until_scripted_then_enters_queue(self):
+        channel = self._channel()
+        approved = self._validate_and_approve(channel["id"], "Grinder burr alignment")
+        draft = [row for row in genesis.drafts()["drafts"] if row["id"] == approved["id"]][0]
+        self.assertEqual(draft["status"], "approved")
+        self.assertIsNone(draft["script_id"])
+        self.assertNotIn(approved["id"], [row["source_id"] for row in genesis.queue()["queue"]])
+
+        script = youtube_scripts.create_script(channel["id"], {
+            "topic_id": approved["id"],
+            "title": "Grinder burr alignment script",
+        })
+        topic = youtube_topics.get_topic(channel["id"], approved["id"])
+        self.assertEqual(topic["status"], "scripted")
+        self.assertNotIn(approved["id"], [row["id"] for row in genesis.drafts()["drafts"]])
+        queue_ids = [row["source_id"] for row in genesis.queue()["queue"]]
+        self.assertIn(approved["id"], queue_ids)
+
+        status, body = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
+            "source_kind": "youtube_topic",
+            "source_id": approved["id"],
+            "channel_id": channel["id"],
+        })
+        self.assertEqual(status, 201, body)
+        self.assertEqual(body["project"]["provenance"]["script_id"], script["id"])
+
+    def test_drafts_exclude_rejected_and_active_production_topics(self):
+        channel = self._channel()
+        rejected = youtube_topics.create_topic(channel["id"], {"title": "Rejected topic"})
+        youtube_topics.set_status(channel["id"], rejected["id"], "rejected", "Off niche")
+        in_production = youtube_topics.create_topic(channel["id"], {"title": "Already producing"})
+        store.insert_project({
+            "id": "gp_active_draft_guard",
+            "division": "youtube",
+            "title": "Already producing",
+            "status": "in_production",
+            "source": {"kind": "youtube_topic", "id": in_production["id"]},
+            "provenance": {},
+            "history": [],
+        })
+        deleted = youtube_topics.create_topic(channel["id"], {"title": "Deleted topic"})
+        youtube_topics.delete_topic(channel["id"], deleted["id"])
+
+        ids = {row["id"] for row in genesis.drafts()["drafts"]}
+        self.assertNotIn(rejected["id"], ids)
+        self.assertNotIn(in_production["id"], ids)
+        self.assertNotIn(deleted["id"], ids)
+
+    def test_api_overview_queue_and_drafts_endpoint_expose_drafts(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {"title": "Milk steaming science"})
+
+        status, body = genesis_api.handle("GET", "/api/cosmos/genesis/drafts", {}, {})
+        self.assertEqual(status, 200)
+        self.assertIn(topic["id"], [row["id"] for row in body["drafts"]])
+        self.assertEqual(body["total"], len(body["drafts"]))
+
+        status, body = genesis_api.handle("GET", "/api/cosmos/genesis/overview", {}, {})
+        self.assertEqual(status, 200)
+        self.assertIn(topic["id"], [row["id"] for row in body["drafts"]])
+        self.assertEqual(body["counts"]["drafted_videos"], len(body["drafts"]))
+
+        status, body = genesis_api.handle("GET", "/api/cosmos/genesis/queue", {"division": ["youtube"]}, {})
+        self.assertEqual(status, 200)
+        self.assertIn(topic["id"], [row["id"] for row in body["drafts"]])
+        self.assertEqual(body["draft_total"], len(body["drafts"]))
+        self.assertNotIn(topic["id"], [row["source_id"] for row in body["queue"]])
+
+        status, body = genesis_api.handle("GET", "/api/cosmos/genesis/queue", {"division": ["ads"]}, {})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["drafts"], [])
+
+    # ------------------------------------------------------------------
+    # Drafted-topic script projects + refine/remove actions
+    # ------------------------------------------------------------------
+    def _concept(self, index):
+        return {
+            "headline": "Channeling? %d" % index,
+            "main_image_idea": "A cross-section of a portafilter basket showing water channeling through the coffee puck.",
+            "background": "Dark espresso bar counter with warm rim light and a shallow depth of field.",
+            "attention_strategy": "Shows the hidden flaw inside the puck, creating a curiosity gap about why shots pull fast.",
+            "image_prompt": "16:9 landscape photo-real illustration of a portafilter cross-section, water channels in the coffee puck highlighted, warm rim light, dark background, clear space for a short headline.",
+            "rationale": "Directly visualizes the invisible cause behind the topic and matches the home-barista audience.",
+            "score": {
+                "instant_comprehension": 22,
+                "curiosity": 21,
+                "hierarchy_readability": 17,
+                "differentiation": 12,
+                "title_alignment": 14,
+                "weaknesses": "Needs strong contrast between water channels and coffee puck.",
+            },
+        }
+
+    def _llm_json(self, *, title="Espresso channeling fixes", concepts=3):
+        payload = {
+            "title": title,
+            "alt_titles": ["Why your espresso shots run fast"],
+            "thumbnail_concept": "Portafilter cross-section showing channeling",
+            "thumbnail_text": "Channeling?",
+            "hook": "Your shot pulls fast because of one small flaw in the puck.",
+            "sections": [
+                {
+                    "heading": "The hidden flaw",
+                    "narration": "Water always finds the path of least resistance through the coffee puck.",
+                    "on_screen_text": ["Channeling"],
+                    "animation_notes": "Cutaway of the portafilter basket.",
+                    "sound_design": "Low espresso machine hum.",
+                }
+            ],
+            "fact_check_claims": [
+                {"claim": "Water follows the path of least resistance through a coffee puck.", "source_label": "Espresso fundamentals"},
+            ],
+            "citations": [
+                {"label": "Espresso fundamentals", "url": "https://example.com/espresso", "note": "Reference"},
+            ],
+            "description": "A practical guide to fixing espresso channeling.",
+            "chapters": "0:00 Intro",
+            "thumbnail_notes": "No competitor thumbnails were supplied.",
+        }
+        if concepts is not None:
+            payload["thumbnail_concepts"] = [self._concept(i) for i in range(concepts)]
+        return json.dumps(payload)
+
+    def test_script_providers_catalog_is_exposed(self):
+        status, body = genesis_api.handle("GET", "/api/cosmos/genesis/script-providers", {}, {})
+        self.assertEqual(status, 200)
+        providers = {row["id"]: row for row in body["providers"]}
+        # The pinned paid providers (ChatGPT/Claude/Grok) were replaced: the
+        # single provider is SCRIBE on the free-first framework router.
+        self.assertEqual(set(providers), {"scribe"})
+        self.assertEqual(providers["scribe"]["kind"], "workflow")
+        self.assertEqual(providers["scribe"]["label"], "SCRIBE — Free-first auto")
+        self.assertTrue(providers["scribe"]["description"])
+
+        status, body = genesis_api.handle("GET", "/api/cosmos/genesis/overview", {}, {})
+        self.assertEqual(status, 200)
+        self.assertEqual({row["id"] for row in body["script_providers"]}, {"scribe"})
+
+    def _router_fake(self, model="gemini-3.5-flash-lite", thumbnail_image=None):
+        """framework_router.complete replacement for the SCRIBE free-first flow."""
+        from backend import scribe as scribe_service
+
+        def complete(task, **kwargs):
+            if task == "scribe.thumbnail_concepts":
+                payload = {
+                    "thumbnail_concepts": [self._concept(i) for i in range(3)],
+                    "thumbnail_notes": "No competitor thumbnails were supplied.",
+                }
+                return {
+                    "content": json.dumps(payload),
+                    "model": model, "agent_id": "gemini-api",
+                    "provider": "google", "billing": "free_tier",
+                    "usage": {"total_tokens": 9},
+                }
+            stage_id = task.split("scribe.", 1)[1]
+            stage_def = scribe_service.STAGE_BY_ID[stage_id]
+            sections = "\n".join(
+                "## %s\n\n%s" % (section, "Grounded detail sentence. " * 26)
+                for section in stage_def["required_sections"]
+            )
+            if stage_id == "fact_check":
+                sections += "\n\n| Claim | Status |\n| --- | --- |\n| Example claim | UNVERIFIED |\n"
+            return {
+                "content": "# %s\n\n%s" % (stage_def["label"], sections),
+                "model": model, "agent_id": "gemini-api",
+                "provider": "google", "billing": "free_tier",
+                "usage": {"total_tokens": 5},
+            }
+
+        return complete
+
+    def test_draft_script_project_links_script_project_topic_and_thumbnail_strategy(self):
+        from backend import framework_router
+        from backend import youtube_script_projects as projects
+
+        with mock.patch.object(framework_router, "complete",
+                               side_effect=self._router_fake()) as router_complete, \
+                mock.patch.object(projects, "_generate_thumbnail_image", return_value={
+                    "image_status": "generated", "image_asset_id": "med_test",
+                    "image_url": "/api/studio/media/med_test", "image_engine": "pollinations",
+                }):
+            channel = self._channel(name="Coffee Lab Free", niche="Home coffee brewing")
+            topic = youtube_topics.create_topic(channel["id"], {
+                "title": "Why espresso channeling ruins your shot free",
+                "angle": "Diagnose channeling with a bottomless portafilter.",
+                "audience_question": "Why does my espresso pull fast and taste sour?",
+                "pillar": "Espresso",
+                "priority": "P1",
+                "auto_script": False,  # generation runs explicitly below
+            })
+            status, body = genesis_api.handle(
+                "POST",
+                "/api/cosmos/genesis/drafts/%s/script" % topic["id"],
+                {},
+                {"provider": "scribe", "channel_id": channel["id"]},
+            )
+        self.assertEqual(status, 201, body)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["provider"]["id"], "scribe")
+        self.assertTrue(router_complete.called)
+        tasks = {call.kwargs.get("task") for call in router_complete.call_args_list}
+        self.assertIn("scribe.thumbnail_concepts", tasks)
+        self.assertIn("scribe.final_validation", tasks)
+
+        script = body["script"]
+        project = body["project"]
+        strategy = body["thumbnail_strategy"]
+        self.assertEqual(strategy["skill"], "youtube-thumbnail-strategist")
+        self.assertEqual(len(strategy["concepts"]), 3)
+        # The top concept was rendered as a real image via the free engine.
+        top_image = strategy["thumbnail_image"]
+        self.assertEqual(top_image["status"], "generated")
+        self.assertEqual(top_image["engine"], "pollinations")
+        self.assertEqual(top_image["media_id"], "med_test")
+        rendered = [c for c in strategy["concepts"] if c.get("image_status") == "generated"]
+        self.assertEqual(len(rendered), 1)
+        self.assertEqual(rendered[0]["image_asset_id"], "med_test")
+        self.assertEqual(strategy["competitive_analysis"], "unavailable")
+
+        self.assertEqual(script["topic_id"], topic["id"])
+        self.assertEqual(script["project_id"], project["id"])
+        self.assertEqual(script["generation"]["provider"], "scribe")
+        self.assertEqual(script["generation"]["workflow"], "scribe_16_stage_free_first")
+        self.assertEqual(script["generation"]["model"], "gemini-3.5-flash-lite")
+        # Sections come from the formatted-script artifact's ## headings.
+        self.assertGreaterEqual(len(script["sections"]), 1)
+
+        stored_script = youtube_scripts.get_script(channel["id"], script["id"])
+        self.assertEqual(stored_script["thumbnail_strategy"]["concepts"][0]["headline"], "Channeling? 0")
+        stored_topic = youtube_topics.get_topic(channel["id"], topic["id"])
+        self.assertEqual(stored_topic["status"], "scripted")
+        self.assertEqual(stored_topic["script_id"], script["id"])
+        self.assertEqual(stored_topic["project_id"], project["id"])
+        self.assertEqual(len(stored_topic["thumbnail_strategy"]["concepts"]), 3)
+
+        stored_project = studio_workspaces.get_project("youtube", project["id"])
+        self.assertEqual(stored_project["topic_id"], topic["id"])
+        self.assertEqual(stored_project["channel_id"], channel["id"])
+        self.assertEqual(stored_project["stage"], "script")
+        metadata = stored_project["metadata"]
+        self.assertEqual(metadata["provider"]["id"], "scribe")
+        self.assertEqual(metadata["script"]["id"], script["id"])
+        self.assertEqual(len(metadata["thumbnail_strategy"]["concepts"]), 3)
+
+        self.assertNotIn(topic["id"], [row["id"] for row in genesis.drafts()["drafts"]])
+        queue_row = [
+            row for row in genesis.queue()["queue"]
+            if row["source_id"] == topic["id"]
+        ][0]
+        self.assertEqual(queue_row["assets"]["script_id"], script["id"])
+        self.assertEqual(queue_row["assets"]["thumbnail_concepts"], 3)
+
+        status, started = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
+            "source_kind": "youtube_topic",
+            "source_id": topic["id"],
+            "channel_id": channel["id"],
+        })
+        self.assertEqual(status, 201, started)
+        self.assertEqual(started["project"]["provenance"]["script_id"], script["id"])
+
+    def test_draft_script_project_reuses_existing_studio_project(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {"title": "Reuse my project"})
+        existing = studio_workspaces.create_project("youtube", {
+            "title": "Reuse my project",
+            "description": "Existing project",
+            "status": "draft",
+            "stage": "research",
+            "channel_id": channel["id"],
+            "topic_id": topic["id"],
+        })
+        items = youtube_topics._load_topics()
+        for item in items:
+            if item["id"] == topic["id"]:
+                item["project_id"] = existing["id"]
+        youtube_topics._save_topics(items)
+        with mock.patch.object(_router_mod(), "complete", side_effect=self._router_fake()), \
+                mock.patch.object(_projects_mod(), "_generate_thumbnail_image", return_value={
+                    "image_status": "concept_only", "image_error": "offline",
+                }):
+            status, body = genesis_api.handle(
+                "POST", "/api/cosmos/genesis/drafts/%s/script" % topic["id"], {},
+                {"provider": "scribe", "channel_id": channel["id"]},
+            )
+        self.assertEqual(status, 201, body)
+        self.assertEqual(body["project"]["id"], existing["id"])
+        projects = studio_workspaces.list_projects("youtube")["projects"]
+        self.assertEqual(len(projects), 1)
+        self.assertEqual(projects[0]["stage"], "script")
+        self.assertEqual(projects[0]["status"], "in_progress")
+        self.assertEqual(projects[0]["metadata"]["script"]["id"], body["script"]["id"])
+
+    def test_draft_script_project_invalid_script_restores_reused_project(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {"title": "Bad script body"})
+        existing = studio_workspaces.create_project("youtube", {
+            "title": "Bad script body",
+            "description": "Existing project",
+            "status": "draft",
+            "stage": "research",
+            "channel_id": channel["id"],
+            "topic_id": topic["id"],
+        })
+        items = youtube_topics._load_topics()
+        for item in items:
+            if item["id"] == topic["id"]:
+                item["project_id"] = existing["id"]
+        youtube_topics._save_topics(items)
+        payload = json.loads(self._llm_json())
+        payload["sections"] = []
+        with mock.patch.object(_router_mod(), "complete", side_effect=self._router_fake()), \
+                mock.patch.object(_projects_mod(), "_generate_thumbnail_image", return_value={
+                    "image_status": "concept_only", "image_error": "offline",
+                }), \
+                mock.patch.object(_projects_mod().scripts, "generation_payload",
+                                  side_effect=_projects_mod().scripts.ScriptError(
+                                      "invalid_script", "sections must be a non-empty list.")):
+            status, body = genesis_api.handle(
+                "POST", "/api/cosmos/genesis/drafts/%s/script" % topic["id"], {},
+                {"provider": "scribe", "channel_id": channel["id"]},
+            )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["code"], "invalid_script")
+        self.assertEqual(youtube_scripts.list_scripts(channel["id"])["scripts"], [])
+        restored = studio_workspaces.get_project("youtube", existing["id"])
+        self.assertEqual(restored["status"], "draft")
+        self.assertEqual(restored["stage"], "research")
+        self.assertEqual(restored["metadata"], {})
+        stored = youtube_topics.get_topic(channel["id"], topic["id"])
+        self.assertEqual(stored["status"], "idea")
+        self.assertIsNone(stored.get("script_id"))
+
+    def test_draft_script_project_malformed_thumbnail_response_saves_nothing(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {"title": "Missing concepts"})
+        for concepts in (1, None):
+            payload = {
+                "thumbnail_concepts": [self._concept(i) for i in range(concepts)] if concepts else None,
+                "thumbnail_notes": "No competitor thumbnails were supplied.",
+            }
+            with mock.patch.object(_router_mod(), "complete", side_effect=self._router_fake()), \
+                    mock.patch.object(_projects_mod(), "_scribe_thumbnail_concepts",
+                                      return_value=(payload, {"content": "x", "model": "m", "usage": {}})), \
+                    mock.patch.object(_projects_mod(), "_generate_thumbnail_image", return_value={
+                        "image_status": "concept_only", "image_error": "offline",
+                    }):
+                status, body = genesis_api.handle(
+                    "POST", "/api/cosmos/genesis/drafts/%s/script" % topic["id"], {},
+                    {"provider": "scribe", "channel_id": channel["id"]},
+                )
+            self.assertEqual(status, 400, body)
+            self.assertEqual(body["code"], "generation_format")
+        self.assertEqual(youtube_scripts.list_scripts(channel["id"])["scripts"], [])
+        self.assertEqual(studio_workspaces.list_projects("youtube")["projects"], [])
+        stored = youtube_topics.get_topic(channel["id"], topic["id"])
+        self.assertEqual(stored["status"], "idea")
+        self.assertIsNone(stored.get("script_id"))
+        self.assertIsNone(stored.get("project_id"))
+        self.assertIsNone(stored.get("thumbnail_strategy"))
+
+    def test_draft_script_project_provider_failure_is_honest_and_atomic(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {"title": "Provider down"})
+        failure = studio_llm.LLMError(
+            "llm_unavailable", "OpenCode CLI is not available on this machine.", 503
+        )
+        with mock.patch.object(_router_mod(), "complete", side_effect=failure):
+            status, body = genesis_api.handle(
+                "POST", "/api/cosmos/genesis/drafts/%s/script" % topic["id"], {},
+                {"provider": "scribe", "channel_id": channel["id"]},
+            )
+        self.assertEqual(status, 503)
+        self.assertEqual(body["code"], "llm_unavailable")
+        self.assertIn("not available", body["error"])
+        self.assertEqual(youtube_scripts.list_scripts(channel["id"])["scripts"], [])
+        self.assertEqual(studio_workspaces.list_projects("youtube")["projects"], [])
+        stored = youtube_topics.get_topic(channel["id"], topic["id"])
+        self.assertEqual(stored["status"], "idea")
+        self.assertIsNone(stored.get("script_id"))
+
+    def test_draft_script_project_validates_provider_and_model(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {"title": "Validation test"})
+        with mock.patch.object(_router_mod(), "complete") as complete:
+            status, body = genesis_api.handle(
+                "POST", "/api/cosmos/genesis/drafts/%s/script" % topic["id"], {},
+                {"provider": "gemini", "channel_id": channel["id"]},
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(body["code"], "invalid_provider")
+            complete.assert_not_called()
+
+    def test_draft_script_project_rejects_duplicate_scripted_and_rejected(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {"title": "Already scripted"})
+        with mock.patch.object(_router_mod(), "complete", side_effect=self._router_fake()), \
+                mock.patch.object(_projects_mod(), "_generate_thumbnail_image", return_value={
+                    "image_status": "concept_only", "image_error": "offline",
+                }):
+            status, _ = genesis_api.handle(
+                "POST", "/api/cosmos/genesis/drafts/%s/script" % topic["id"], {},
+                {"provider": "scribe", "channel_id": channel["id"]},
+            )
+            self.assertEqual(status, 201)
+            status, body = genesis_api.handle(
+                "POST", "/api/cosmos/genesis/drafts/%s/script" % topic["id"], {},
+                {"provider": "scribe", "channel_id": channel["id"]},
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(body["code"], "already_scripted")
+
+        rejected = youtube_topics.create_topic(channel["id"], {"title": "Rejected topic"})
+        youtube_topics.set_status(channel["id"], rejected["id"], "rejected", "Off niche")
+        status, body = genesis_api.handle(
+            "POST", "/api/cosmos/genesis/drafts/%s/script" % rejected["id"], {},
+            {"provider": "scribe", "channel_id": channel["id"]},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(body["code"], "invalid_topic_status")
+
+    def test_draft_refine_and_remove_go_through_cosmos_api(self):
+        channel = self._channel()
+        topic = youtube_topics.create_topic(channel["id"], {"title": "Original title"})
+
+        status, body = cosmos_api.handle(
+            "PATCH",
+            "/api/cosmos/backlog/youtube/%s" % topic["id"],
+            {},
+            {
+                "channel_id": channel["id"],
+                "title": "Refined espresso title",
+                "angle": "A tighter, more practical angle.",
+                "audience_question": "How do I stop channeling?",
+                "pillar": "Espresso",
+                "priority": "P1",
+                "notes": "Lead with the bottomless portafilter demo.",
+            },
+        )
+        self.assertEqual(status, 200, body)
+        refined = body["topic"]
+        self.assertEqual(refined["title"], "Refined espresso title")
+        self.assertEqual(refined["angle"], "A tighter, more practical angle.")
+        self.assertEqual(refined["audience_question"], "How do I stop channeling?")
+        self.assertEqual(refined["priority"], "P1")
+        self.assertEqual(refined["notes"], "Lead with the bottomless portafilter demo.")
+        draft = [row for row in genesis.drafts()["drafts"] if row["id"] == topic["id"]][0]
+        self.assertEqual(draft["title"], "Refined espresso title")
+        self.assertEqual(draft["notes"], "Lead with the bottomless portafilter demo.")
+
+        status, body = cosmos_api.handle(
+            "DELETE",
+            "/api/cosmos/backlog/youtube/%s" % topic["id"],
+            {"channel_id": [channel["id"]]},
+            None,
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["deleted"], topic["id"])
+        self.assertNotIn(topic["id"], [row["id"] for row in genesis.drafts()["drafts"]])
+        status, body = cosmos_api.handle(
+            "GET",
+            "/api/cosmos/backlog/youtube/%s" % topic["id"],
+            {"channel_id": [channel["id"]]},
+            None,
+        )
+        self.assertEqual(status, 404)
 
 
 class QueueTests(GenesisTestBase):
@@ -665,6 +1242,60 @@ class ApiSurfaceTests(GenesisTestBase):
         status, body = cosmos_api.handle("GET", "/api/cosmos/genesis/overview", {}, None)
         self.assertEqual(status, 200)
         self.assertIn("counts", body)
+
+    def test_overview_returns_more_than_twelve_projects_and_publications(self):
+        for index in range(14):
+            product = ads_backlog.create_product({
+                "name": "Overview product %d" % index, "merchant": "Shopee",
+            })
+            ads_backlog.set_status(product["id"], "approved")
+            status, body = genesis_api.handle("POST", "/api/cosmos/genesis/projects", {}, {
+                "source_kind": "ads_product", "source_id": product["id"],
+                "title": "Overview production %d" % index,
+            })
+            self.assertEqual(status, 201, body)
+        for index in range(13):
+            store.insert_publication({
+                "id": "gpb_overview_%02d" % index,
+                "project_id": "gp_missing",
+                "division": "youtube",
+                "destination": "youtube",
+                "status": "scheduled",
+                "metadata": {"title": "Scheduled %d" % index},
+                "schedule_at": time.time() + 3600 + index,
+                "scheduled_iso": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600 + index)),
+                "created_at": time.time(),
+                "created_iso": common.iso(),
+                "updated_iso": common.iso(),
+            })
+        status, body = genesis_api.handle("GET", "/api/cosmos/genesis/overview", {}, {})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["projects"]), 14)
+        self.assertEqual(len(body["publications"]), 13)
+        self.assertEqual(body["counts"]["publications"]["scheduled"], 13)
+
+    def test_reopen_superseded_project_returns_it_to_production(self):
+        project, _, _ = self._project_with_media()
+        store.update_project(project["id"], {
+            "status": "superseded",
+            "quality_review": {"verdict": "pass", "media_id": project["id"]},
+            "approval": {"approved": True},
+        })
+        status, body = genesis_api.handle(
+            "POST", "/api/cosmos/genesis/projects/%s/reopen" % project["id"], {}, {})
+        self.assertEqual(status, 200, body)
+        reopened = body["project"]
+        self.assertEqual(reopened["status"], "in_production")
+        self.assertEqual(reopened["stage"], "assets")
+        self.assertIsNone(reopened["quality_review"])
+        self.assertIsNone(reopened["approval"])
+
+        store.update_project(project["id"], {"status": "published"})
+        status, body = genesis_api.handle(
+            "POST", "/api/cosmos/genesis/projects/%s/reopen" % project["id"], {}, {})
+        self.assertEqual(status, 409)
+        self.assertEqual(body["code"], "reopen_not_allowed")
 
 
 if __name__ == "__main__":

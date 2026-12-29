@@ -43,6 +43,11 @@ def public_selections():
     """Return only well-formed entries, keyed by intelligence then division."""
     result = {}
     for intelligence, divisions in _read().items():
+        # GENESIS is a system-level production dashboard, not an intelligence
+        # and must never leak into the per-intelligence LLM contract. Ignore
+        # stale entries left by older dashboard versions.
+        if intelligence not in cosmos_registry.AGENT_ORDER:
+            continue
         if not isinstance(divisions, dict):
             continue
         clean = {}
@@ -65,6 +70,8 @@ def get(intelligence, division):
     """Return the stored selection for one division, or ``None``."""
     intelligence = common.clean_text(intelligence, "Intelligence", 60).lower()
     division = common.clean_text(division, "Division", 20).lower()
+    if intelligence not in cosmos_registry.AGENT_ORDER:
+        return None
     entry = _read().get(intelligence, {})
     if not isinstance(entry, dict) or division not in entry:
         return None

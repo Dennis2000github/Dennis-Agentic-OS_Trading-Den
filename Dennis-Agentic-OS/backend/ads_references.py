@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -49,6 +50,12 @@ SCHEMA_VERSION = 1
 
 #: Longest stretch of a linked video we download for analysis.
 DOWNLOAD_MAX_SECONDS = 25
+
+#: Owner-selectable clip duration for production (the AI video generator's
+#: workable range) — a reference recipe always mirrors at least 10 seconds.
+MIN_DURATION_SECONDS = 10
+MAX_DURATION_SECONDS = 60
+DEFAULT_DURATION_SECONDS = 10
 
 #: Platforms accepted for linked references (owner's contract).
 LINK_PLATFORMS = {
@@ -152,6 +159,11 @@ def _detect_link_platform(url):
 
 def _ytdlp_argv():
     """Resolve a working yt-dlp command, or None (skill_builder pattern)."""
+    # The app's own bin dir first (agent-skill-builder/bin) — the server may
+    # run with a minimal PATH where a machine-wide yt-dlp is invisible.
+    argv = skill_media.ytdlp_command()
+    if argv:
+        return argv
     from shutil import which
     exe = which("yt-dlp")
     if exe:
@@ -209,13 +221,21 @@ def _skill_markdown(ref):
         "- Origin: %s" % (ref.get("source_url") or "uploaded file (media %s)" % ref.get("media_id")),
         "- Format: %s (`%s`)" % (fmt_name, ref.get("format_id")),
         "- Subject-mode requirement: %s" % modes,
-        "- Reverse engineering: %s structural analysis (probe + scene detection); "
+        "- Audio: %s" % (
+            "SILENT — every production from this recipe must contain NO speech "
+            "and NO music (owner's music-plagiarism guard for affiliate posts)."
+            if ref.get("audio_mode") == "silent"
+            else "Sound on — mirror the reference's sound design; never carry "
+                 "third-party music into production unless the owner owns it."),
+        "- Reverse engineering: %s analysis (probe + scene detection); "
         "no frame-by-frame vision pass yet — owner feedback refines this recipe." % (
             (ref.get("analysis") or {}).get("quality") or "none"),
         "",
         "## Captured structure",
         "- Duration: %s" % (ref.get("duration") or "unknown"),
         "- Aspect: %s" % (ref.get("aspect_ratio") or "unknown"),
+        "- Clip to mirror: first ~%ss of the structure (AI video generator range)."
+        % (ref.get("target_duration") or DEFAULT_DURATION_SECONDS),
         "- Beats: %s" % _beats_text(ref),
         "",
         "## Production rules",
@@ -270,6 +290,157 @@ def write_skill(ref):
 
 
 # ---------------------------------------------------------------------------
+# vault skills as reusable styles (survive reference deletion)
+# ---------------------------------------------------------------------------
+_FRONT_TITLE_RE = re.compile(r'(?m)^name:\s*"?(.+?)"?\s*$')
+_FRONT_DESC_RE = re.compile(
+    r'(?ms)^description:\s*"(.*?)"(?:\s*\(v(\d+)\))?\s*$')
+_CAPTURED_RE = {
+    "duration": re.compile(r"(?m)^- Duration:\s*(.+?)\s*$"),
+    "aspect": re.compile(r"(?m)^- Aspect:\s*(.+?)\s*$"),
+    "clip": re.compile(r"(?m)^- Clip to mirror: first ~([0-9.]+)s"),
+    "beats": re.compile(r"(?m)^- Beats:\s*(\d+) scene beat"),
+    "format": re.compile(r"(?m)^- Format:\s*(.+?)\s*\(`"),
+    "platform": re.compile(r"(?m)^- Platform:\s*(.+?)\s*$"),
+}
+
+
+def _read_skill_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def list_skills():
+    """Every Vault skill created from a reference video — the Ads Style
+    dropdown's source of truth. These survive deleting the reference video:
+    the SKILL.md stays in the Vault, so the recipe stays reusable forever.
+    """
+    skills = []
+    try:
+        entries = sorted(os.listdir(_skills_root()))
+    except OSError:
+        entries = []
+    for name in entries:
+        if not name.startswith("ads-reference-"):
+            continue
+        path = os.path.join(_skills_root(), name, "SKILL.md")
+        content = _read_skill_file(path)
+        if not content:
+            continue
+
+        def captured(pattern, default=None):
+            match = pattern.search(content)
+            return (match.group(1).strip() if match else default)
+
+        title = captured(_FRONT_TITLE_RE) or name
+        desc_match = _FRONT_DESC_RE.search(content)
+        version = 1
+        if desc_match:
+            try:
+                version = int(desc_match.group(2) or 1)
+            except (TypeError, ValueError):
+                version = 1
+        duration_text = captured(_CAPTURED_RE["duration"]) or "unknown"
+        try:
+            duration = float(duration_text)
+        except (TypeError, ValueError):
+            duration = None
+        clip = captured(_CAPTURED_RE["clip"])
+        skills.append({
+            "id": "skill:" + name,
+            "slug": name,
+            "name": title.replace("Ads reference recipe — ", ""),
+            "description": (desc_match.group(1).strip() if desc_match else ""),
+            "format": captured(_CAPTURED_RE["format"]) or "—",
+            "platform": captured(_CAPTURED_RE["platform"]) or "local",
+            "duration": duration,
+            "duration_text": duration_text,
+            "clip_seconds": float(clip) if clip else None,
+            "beats": int(captured(_CAPTURED_RE["beats"]) or 0),
+            "aspect": captured(_CAPTURED_RE["aspect"]) or "9:16",
+            "version": version,
+            "created_iso": (os.path.getmtime(path)
+                            and datetime.fromtimestamp(
+                                os.path.getmtime(path), tz=timezone.utc)
+                            .strftime("%Y-%m-%dT%H:%M:%SZ")),
+        })
+    return sorted(skills, key=lambda s: (s.get("created_iso") or ""), reverse=True)
+
+
+def skill_as_style(reference):
+    """Build an Ads-Style-shaped record from a Vault reference skill.
+
+    ``reference`` is ``"skill:<slug>"`` or the bare slug. The SKILL.md body
+    (after the frontmatter) IS the recipe — ``change_style`` freezes it into
+    the recommendation's brief, so production mirrors the learned structure
+    exactly like any other style preset.
+    """
+    slug = str(reference or "").strip()
+    if slug.startswith("skill:"):
+        slug = slug[len("skill:"):]
+    if not slug.startswith("ads-reference-"):
+        raise ReferenceError("Not a reference skill: %s" % reference, "unknown_reference_skill", 404)
+    path = os.path.join(_skills_root(), slug, "SKILL.md")
+    content = _read_skill_file(path)
+    if not content:
+        raise ReferenceError("Reference skill not found in the Vault: %s" % slug,
+                             "unknown_reference_skill", 404)
+    entry = next((s for s in list_skills() if s["slug"] == slug), None)
+    if not entry:
+        raise ReferenceError("Reference skill not found in the Vault: %s" % slug,
+                             "unknown_reference_skill", 404)
+    body = content.split("---", 2)[-1].lstrip("\n")
+    clip = int(entry.get("clip_seconds") or DEFAULT_DURATION_SECONDS)
+    instructions = (
+        "Mirror the reverse-engineered reference recipe below — reuse the stored "
+        "skill instead of re-analyzing the source video. Mirror the first ~%ds "
+        "of the structure (AI video generator range).%s%s" % (
+            clip,
+            "\n\n" if body.strip() else "",
+            body.strip()[:2400],
+        )
+    )
+    return {
+        "id": "skill:%s" % slug,
+        "name": "%s (reference skill)" % entry["name"],
+        "group": "From reference",
+        "summary": entry["description"] or ("Vault recipe %s — %s · %s" % (
+            entry["format"], entry["duration_text"], entry["aspect"])),
+        "platform": "TikTok, Reels, Shorts",
+        "source": "reference_skill",
+        "best_for": [],
+        "keywords": ["reference", entry["platform"].lower()],
+        "format_id": "",
+        "subformat_id": "",
+        "visual_aesthetic": "Mirrors the captured reference structure.",
+        "presentation_style": "Reference-recipe motion control",
+        "camera_direction": "Follow the recipe's beats and camera moves.",
+        "subject_direction": "",
+        "scene_design": "Scene beats as captured in the Vault skill.",
+        "lighting": "",
+        "editing_direction": "Match the recipe's pacing (first ~%ds)." % clip,
+        "story_structure": "Hook → product beats → CTA as captured.",
+        "hook": "Open the way the reference opens.",
+        "product_presentation": "The new product replaces the reference's product 1:1.",
+        "cta": "Close the way the reference closes.",
+        "audio_direction": "",
+        "image_instructions": "",
+        "video_instructions": instructions[:2400],
+        "duration_hint": "%ds" % clip,
+        "aspect_ratio": entry["aspect"] or "9:16",
+        "platforms": ["tiktok", "reels", "shorts"],
+        "subject_modes": ["faceless", "character"],
+        "required_references": ["product image"],
+        "prompt": instructions[:2400],
+        "version": entry["version"],
+        "skill_slug": slug,
+    }
+
+
+# ---------------------------------------------------------------------------
 # background analysis (the reverse-engineering pass)
 # ---------------------------------------------------------------------------
 def _analyze(ref_id):
@@ -316,10 +487,31 @@ def _analyze(ref_id):
                 return
             out_dir = tempfile.mkdtemp(prefix="ads-ref-")
             try:
+                # Cover the owner-selected clip duration even when it exceeds
+                # the default analysis window.
+                max_seconds = max(DOWNLOAD_MAX_SECONDS,
+                                  int(ref.get("target_duration") or 0))
                 path, error = skill_media.download_section(
-                    url, out_dir, max_seconds=DOWNLOAD_MAX_SECONDS, ytdlp_argv=argv)
+                    url, out_dir, max_seconds=max_seconds, ytdlp_argv=argv)
                 if not path:
                     raise ReferenceError(error or "The video could not be downloaded.", "download_failed")
+                # A reference must BE a video: platforms like TikTok happily
+                # hand back audio-only files for photo/slideshow posts.
+                streams = skill_media.stream_info(path)
+                if not streams.get("video_codec"):
+                    raise ReferenceError(
+                        "The link only contains audio — no video stream (the post is "
+                        "likely a photo/slideshow post, or the video is region/age "
+                        "locked). Paste a direct video URL instead.", "audio_only")
+                # Some platforms serve HEVC/HVC1, which browsers refuse to play
+                # — normalize those clips to H.264/AAC MP4.
+                if streams.get("video_codec") in ("hevc", "hvc1", "hvc1.1", "hvc1.2"):
+                    transcoded, transcode_error = skill_media.transcode_to_h264(path, out_dir)
+                    if not transcoded:
+                        raise ReferenceError(
+                            "The video is HEVC and could not be transcoded: %s"
+                            % transcode_error, "transcode_failed")
+                    path = transcoded
                 with open(path, "rb") as handle:
                     data = handle.read()
                 guessed = "video/mp4"
@@ -335,6 +527,12 @@ def _analyze(ref_id):
                           "source_url": url},
                 )
                 local_path, _ = media.open_path(media_record["id"])
+                # Name the reference after the source video so its Vault
+                # skill is identifiable in the Ads Style dropdown.
+                title, _title_error = skill_media.video_title(url, ytdlp_argv=argv)
+                if title and (not ref.get("name")
+                              or ref["name"] == "%s reference" % ref.get("source_platform", "").capitalize()):
+                    ref["name"] = title
             except ReferenceError as exc:
                 _update(ref_id, lambda r: r.update({"status": "failed", "reason": str(exc)}))
                 return
@@ -357,6 +555,7 @@ def _analyze(ref_id):
             record["status"] = "ready"
             record["reason"] = None
             record["media_id"] = (media_record or {}).get("id") or record.get("media_id")
+            record["name"] = ref.get("name") or record.get("name")
             record["duration"] = round(float(duration), 2) if duration else None
             record["aspect_ratio"] = skill_media._aspect(width, height) if width and height else None
             record["scene_count"] = len(scenes or [])
@@ -413,6 +612,15 @@ def create_reference(payload):
     source_type = str(payload.get("source_type") or "").strip()
     if source_type not in ("upload", "link"):
         raise ReferenceError("source_type must be 'upload' or 'link'.", "invalid_source_type")
+    try:
+        target_duration = float(payload.get("target_duration") or DEFAULT_DURATION_SECONDS)
+    except (TypeError, ValueError):
+        target_duration = float(DEFAULT_DURATION_SECONDS)
+    target_duration = max(float(MIN_DURATION_SECONDS),
+                          min(float(MAX_DURATION_SECONDS), target_duration))
+    audio_mode = str(payload.get("audio_mode") or "sound").strip().lower()
+    if audio_mode not in ("sound", "silent"):
+        audio_mode = "sound"
 
     now = _iso_now()
     ref = {
@@ -425,6 +633,8 @@ def create_reference(payload):
         "media_id": None,
         "status": "preparing",
         "reason": None,
+        "target_duration": round(target_duration, 1),
+        "audio_mode": audio_mode,
         "duration": None,
         "aspect_ratio": None,
         "scene_count": 0,
@@ -464,6 +674,7 @@ def create_reference(payload):
         ref["name"] = ref["name"] or "%s reference" % platform.capitalize()
 
     ref["skill_slug"] = _slug_for(ref)
+    retry_id = None
     with _lock:
         store = _read_store()
         refs = store.get("references") or []
@@ -471,14 +682,49 @@ def create_reference(payload):
         for existing in refs:
             if (existing.get("skill_slug") == ref["skill_slug"]
                     and existing.get("format_id") == format_id):
-                return _public(existing)
-        refs.insert(0, ref)
-        store["references"] = refs
-        _write_store(store)
+                if existing.get("status") != "failed":
+                    return _public(existing)
+                # A failed attach (e.g. yt-dlp was missing when it was added)
+                # is retried by adding the same link again: reset the record
+                # and run the reverse-engineering pass anew.
+                existing.update({
+                    "status": "preparing",
+                    "reason": None,
+                    "target_duration": round(target_duration, 1),
+                    "audio_mode": audio_mode,
+                    "media_id": None,
+                    "duration": None,
+                    "aspect_ratio": None,
+                    "scene_count": 0,
+                    "analysis": None,
+                })
+                _write_store(store)
+                retry_id = existing["id"]
+        if retry_id is None:
+            refs.insert(0, ref)
+            store["references"] = refs
+            _write_store(store)
+            retry_id = ref["id"]
 
-    thread = threading.Thread(target=_analyze, args=(ref["id"],), daemon=True)
+    thread = threading.Thread(target=_analyze, args=(retry_id,), daemon=True)
     thread.start()
-    return _public(ref)
+    return _public(next((r for r in (store.get("references") or [])
+                        if r.get("id") == retry_id), ref))
+
+
+def set_audio_mode(ref_id, mode):
+    """Owner toggle on the reference card's speaker icon: sound ↔ silent.
+
+    ``silent`` means every production from this reference renders with NO
+    speech and NO music (the music-plagiarism guard for affiliate posts).
+    The Vault skill is rewritten so the recipe always carries the rule.
+    """
+    mode = str(mode or "").strip().lower()
+    if mode not in ("sound", "silent"):
+        raise ReferenceError("audio_mode must be 'sound' or 'silent'.", "invalid_audio_mode")
+    updated = _update(ref_id, lambda r: r.update({"audio_mode": mode}))
+    write_skill(updated)
+    return updated
 
 
 def delete_reference(ref_id):

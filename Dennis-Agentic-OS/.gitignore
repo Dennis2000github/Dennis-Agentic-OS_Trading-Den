@@ -49,3 +49,10 @@ tts_service/models/*.part
 node_modules/
 dist/
 .claude/
+
+# Local maintenance backups (never commit)
+backups/
+js/*.backup
+js/*.bak
+js/*.good
+js/*.start

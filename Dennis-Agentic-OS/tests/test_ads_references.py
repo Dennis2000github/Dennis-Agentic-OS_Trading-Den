@@ -231,6 +231,119 @@ class ReferenceProductionTests(unittest.TestCase):
         self.assertIn("Note:", payload["creative_direction"])
 
 
+class ReferenceSkillStyleTests(unittest.TestCase):
+    """Target duration, audio-only detection, and the Vault-skill → Ads Style
+    bridge (skills survive deleting the reference video)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        store_path = os.path.join(self.dir.name, "ads_references.json")
+        skills_root = os.path.join(self.dir.name, "vault", "Skills")
+        recs_path = os.path.join(self.dir.name, "ads_recommendations.json")
+
+        class _NoThread:  # create_reference spawns no analysis thread
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                pass
+
+        for patcher in (
+            _tmp_patch(ads_references, "REFERENCES_FILE", store_path),
+            _tmp_patch(ads_references, "_skills_root", lambda: skills_root),
+            mock.patch.object(ads_references.threading, "Thread", _NoThread),
+            _tmp_patch(ads_recommendations, "RECOMMENDATIONS_FILE", recs_path),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.skills_root = skills_root
+        self.addCleanup(self.dir.cleanup)
+
+    def _ready_ref(self, target_duration=15):
+        ref = ads_references.create_reference({
+            "source_type": "link", "url": "https://youtu.be/skilltest",
+            "format_id": "mirror-selfie-showcase", "target_duration": target_duration,
+        })
+        ads_references._update(ref["id"], lambda r: r.update({
+            "status": "ready", "duration": 13.0, "scene_count": 3,
+            "aspect_ratio": "9:16", "analysis": {"quality": "structural", "scenes": [
+                {"start": 0}, {"start": 5}, {"start": 9}]},
+        }))
+        ads_references.write_skill(ads_references.get_reference(ref["id"]))
+        return ads_references.get_reference(ref["id"])
+
+    def test_target_duration_clamped_to_generator_range(self):
+        ref = ads_references.create_reference({
+            "source_type": "link", "url": "https://youtu.be/dur1",
+            "format_id": "mirror-selfie-showcase", "target_duration": 5})
+        self.assertEqual(ref["target_duration"], 10)  # minimum 10s
+        ref = ads_references.create_reference({
+            "source_type": "link", "url": "https://youtu.be/dur2",
+            "format_id": "mirror-selfie-showcase", "target_duration": 999})
+        self.assertEqual(ref["target_duration"], 60)  # ceiling 60s
+        ref = ads_references.create_reference({
+            "source_type": "link", "url": "https://youtu.be/dur3",
+            "format_id": "mirror-selfie-showcase"})
+        self.assertEqual(ref["target_duration"], 10)  # default
+
+    def test_audio_only_download_fails_honestly(self):
+        ref = ads_references.create_reference({
+            "source_type": "link", "url": "https://youtu.be/audio1",
+            "format_id": "mirror-selfie-showcase"})
+        # A download that yields nothing at all fails cleanly...
+        with mock.patch.object(ads_references.skill_media, "download_section",
+                               return_value=(None, "nothing")):
+            ads_references._analyze(ref["id"])
+        self.assertEqual(ads_references.get_reference(ref["id"])["status"], "failed")
+        # ...and an audio-only file (e.g. a TikTok photo post) fails with the
+        # honest "no video stream" reason instead of ingesting a fake video.
+        fake_mp3 = os.path.join(self.dir.name, "audio.mp3")
+        open(fake_mp3, "wb").write(b"ID3")
+        with mock.patch.object(ads_references.skill_media, "download_section",
+                               return_value=(fake_mp3, "")), \
+             mock.patch.object(ads_references.skill_media, "stream_info",
+                               return_value={"video_codec": None, "audio_codec": "mp3",
+                                             "width": 0, "height": 0}):
+            ads_references._analyze(ref["id"])
+        failed = ads_references.get_reference(ref["id"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("only contains audio", failed["reason"])
+
+    def test_skill_survives_and_resolves_as_style(self):
+        ref = self._ready_ref(target_duration=20)
+        # Delete the reference — the Vault skill must stay and stay usable.
+        ads_references.delete_reference(ref["id"])
+        skills = ads_references.list_skills()
+        self.assertEqual(len(skills), 1)
+        self.assertEqual(skills[0]["slug"], ref["skill_slug"])
+        self.assertEqual(skills[0]["clip_seconds"], 20)
+        self.assertTrue(skills[0]["id"].startswith("skill:"))
+        style = ads_references.skill_as_style(skills[0]["id"])
+        self.assertEqual(style["id"], "skill:" + ref["skill_slug"])
+        self.assertIn("Mirror the reverse-engineered reference recipe", style["video_instructions"])
+        self.assertEqual(style["duration_hint"], "20s")
+
+    def test_change_style_freezes_reference_skill_recipe(self):
+        from backend import ads_styles
+        ref = self._ready_ref(target_duration=15)
+        rec = {"id": "rec_skill1", "subject_mode": "faceless", "character": {},
+               "creative_mode": "format",
+               "reference_selection": {"reference_id": ref["id"], "format_id": ref["format_id"]},
+               "creative_brief": {}, "style": {}, "product": {}}
+        with mock.patch.object(ads_recommendations, "_read_store", return_value={
+                "schema_version": 1, "recommendations": [rec]}), \
+             mock.patch.object(ads_recommendations, "_write_store", lambda store: None), \
+             mock.patch.object(ads_recommendations, "get_recommendation", return_value=rec), \
+             mock.patch.object(ads_recommendations, "_update",
+                               lambda rec_id, mutator, **kw: (mutator(rec), rec)[1]):
+            updated = ads_recommendations.change_style("rec_skill1", "skill:" + ref["skill_slug"])
+        self.assertEqual(updated["style"]["style_id"], "skill:" + ref["skill_slug"])
+        self.assertEqual(updated["creative_mode"], "style")
+        self.assertIsNone(updated["reference_selection"])
+        self.assertIn("Mirror the reverse-engineered reference recipe",
+                      updated["creative_brief"]["video_instructions"])
+
+
 class ReferenceApiTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

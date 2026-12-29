@@ -612,12 +612,18 @@
       }
     });
 
-    // token then first load
+    icons();
+  }
+
+  var activated = false;
+  // Lazy first load: app.js calls Vault.refresh() when the Vault view opens.
+  function activate() {
+    if (activated) return;
+    activated = true;
     api("/api/auth/session").then(function (r) {
       state.token = r.data && r.data.token;
       return loadTree();
     });
-    icons();
   }
 
   // ======================================================================
@@ -626,6 +632,7 @@
   var Vault = {
     open: function () {
       if (window.switchMainView) window.switchMainView("vault");
+      else { activate(); ensureEditor(); }
       ensureEditor();
       setTimeout(function () { if (state.cm) state.cm.refresh(); }, 60);
     },
@@ -638,6 +645,7 @@
       setTimeout(function () { if (state.dirty) saveNote(); setMode("graph"); }, 80);
     },
     reload: loadTree,
+    refresh: activate,
   };
   window.Vault = Vault;
 

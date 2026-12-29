@@ -64,6 +64,10 @@ CHANNEL_FIELDS = (
     "monetization_objective",
     "logo_media_id",
     "banner_media_id",
+    # Video-style sync: the editorial profile carries the selected video style
+    # (one of the 16 verified video-style skills) so scripts automatically
+    # adapt to it. Kept separate from the channel identity fields above.
+    "style_template_id",
 )
 
 _seed_cache = None
@@ -157,6 +161,7 @@ def ensure_seed():
                 }
                 for pillar in seed().get("pillars", [])
             ],
+            "content_cycle": {},
             "editorial_guidelines": common.clean_text(data.get("editorial_guidelines"), "Guidelines", 4000),
             "publishing": data.get("publishing") or {},
             "default_voice": common.clean_text(data.get("default_voice"), "Voice", 200) or None,
@@ -198,8 +203,37 @@ def ensure_seed():
         return channel
 
 
+def _converge_active_pointers(channel_id):
+    """Sync the three config locations that track the active YouTube channel.
+
+    Writes the canonical channel id into:
+      - data/cosmos/config.json  (active_youtube_channel_id)
+      - data/studio/workspaces/youtube/settings.json  (active_channel_id)
+    This prevents the drift where one store points at a dead profile while
+    the other has the living one.
+    """
+    import json as _json
+    # 1) cosmos config
+    try:
+        with open("data/cosmos/config.json") as _f:
+            cfg = _json.load(_f)
+        cfg.setdefault("settings", {}).setdefault("active_youtube_channel_id", channel_id)
+        with open("data/cosmos/config.json", "w") as _f:
+            _json.dump(cfg, _f, indent=2)
+    except Exception:
+        pass
+    # 2) studio workspace settings
+    try:
+        from backend import studio_workspaces
+        studio_workspaces.update_settings("youtube", {"active_channel_id": channel_id})
+    except Exception:
+        pass
+
+
 def _public(channel):
     data = common.public(channel)
+    if not isinstance(data.get("content_cycle"), dict):
+        data["content_cycle"] = {}
     version = _find_version(channel["id"], channel.get("master_prompt_version_id"))
     if version:
         data["master_prompt"] = {
@@ -242,16 +276,109 @@ def active_channel():
     if active_id:
         for channel in items:
             if channel["id"] == active_id:
+                _converge_active_pointers(channel["id"])
                 return _public(channel)
+    # Repair: the persisted active id points at a deleted/unknown profile.
+    # Converge on the first real profile instead of silently drifting.
     if items:
-        return _public(items[0])
+        fallback = _public(items[0])
+        if active_id:
+            try:
+                studio_workspaces.update_settings("youtube", {"active_channel_id": fallback["id"]})
+            except Exception:
+                pass
+            try:
+                from . import cosmos_config
+
+                with common.acquire():
+                    config = cosmos_config._load_config()
+                    if config.get("active_youtube_channel_id") != fallback["id"]:
+                        config["active_youtube_channel_id"] = fallback["id"]
+                        config["updated_at"] = common.now()
+                        config["updated_iso"] = common.iso()
+                        common.write_json(cosmos_config.CONFIG_FILE, config)
+            except Exception:
+                pass
+        return fallback
     return _public(ensure_seed())
 
 
 def activate_channel(channel_id):
+    """Activate one editorial profile — the single source of truth.
+
+    The editorial profile IS the channel switch: the connected YouTube
+    account (saved channel directory) is synchronized to the profile so the
+    topic set, the live connection and publishing all follow one selection.
+    """
     channel = get_channel(channel_id)
     studio_workspaces.update_settings("youtube", {"active_channel_id": channel["id"]})
+    _sync_connected_account(channel)
     return {"active_channel_id": channel["id"]}
+
+
+def _sync_connected_account(channel):
+    """Point the saved-channel directory at this profile's account.
+
+    Resolution order: the profile's own linked ``youtube_account``, then a
+    handle match, then a name match against the saved connections. The first
+    match becomes the active saved channel and is written back onto the
+    profile (provenance). Best-effort: connection issues never block the
+    profile switch itself.
+    """
+    try:
+        from .integrations import youtube_connections as connections
+
+        saved = connections.list_saved()
+    except Exception:
+        return None
+    if not saved:
+        return None
+    handle = str(channel.get("handle") or "").strip().lower()
+    name = str(channel.get("name") or "").strip().lower()
+    linked = channel.get("youtube_account") or {}
+    linked_channel_id = str(linked.get("channel_id") or "").strip()
+    match = None
+    for row in saved:
+        row_channel_id = str(row.get("channel_id") or "").strip()
+        if linked_channel_id and row_channel_id == linked_channel_id:
+            match = row
+            break
+    if match is None and handle:
+        for row in saved:
+            if str(row.get("handle") or "").strip().lower() == handle:
+                match = row
+                break
+    if match is None and name:
+        for row in saved:
+            if str(row.get("name") or "").strip().lower() == name:
+                match = row
+                break
+    if match is None:
+        return None
+    try:
+        if not match.get("active"):
+            connections.set_active(match["id"])
+    except Exception:
+        pass  # activation is best-effort; the profile link still stands
+    account = {
+        "provider": match.get("provider"),
+        "channel_id": match.get("channel_id"),
+        "name": match.get("name"),
+        "handle": match.get("handle"),
+        "avatar_url": match.get("avatar_url"),
+        "connection_id": match.get("connection_id"),
+        "linked_iso": common.iso(),
+    }
+    try:
+        with common.acquire():
+            items = _load_channels()
+            record = common.find(items, channel["id"])
+            if record:
+                record["youtube_account"] = account
+                _save_channels(items)
+    except Exception:
+        pass  # provenance write is best-effort
+    return account
 
 
 def create_channel(payload):
@@ -277,12 +404,14 @@ def create_channel(payload):
             "country": common.clean_text(payload.get("country"), "Country", 20) or "US",
             "content_niche": common.clean_text(payload.get("content_niche"), "Niche", 300),
             "content_pillars": _clean_pillars(payload.get("content_pillars")),
+            "content_cycle": clean_content_cycle(payload.get("content_cycle")),
             "editorial_guidelines": common.clean_text(payload.get("editorial_guidelines"), "Guidelines", 4000),
             "publishing": _clean_publishing(payload.get("publishing")),
             "default_voice": common.clean_text(payload.get("default_voice"), "Voice", 200) or None,
             "default_visual_style": common.clean_text(payload.get("default_visual_style"), "Visual style", 500) or None,
             "narration_personality": common.clean_text(payload.get("narration_personality"), "Narration", 200) or None,
             "monetization_objective": common.clean_text(payload.get("monetization_objective"), "Objective", 500) or None,
+            "style_template_id": common.clean_text(payload.get("style_template_id"), "Video style", 120) or None,
             "logo_media_id": common.clean_text(payload.get("logo_media_id"), "Logo", 64) or None,
             "banner_media_id": common.clean_text(payload.get("banner_media_id"), "Banner", 64) or None,
             "youtube_account": None,
@@ -330,6 +459,53 @@ def _clean_pillars(value):
     return pillars
 
 
+def clean_content_cycle(value):
+    """Validate and sanitize a long-term editorial content cycle.
+
+    The cycle is editorial planning data (phases, weekly themes, review
+    checkpoints). It is stored independently from the connected YouTube
+    channel identity, exactly like the rest of an editorial profile.
+    """
+    if value in (None, {}, [], ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ChannelError("invalid_channel", "content_cycle must be an object.")
+    max_bytes = 16_000
+    try:
+        if len(json.dumps(value)) > max_bytes:
+            raise ChannelError("invalid_channel", "content_cycle is too large (limit %d bytes)." % max_bytes)
+    except (TypeError, ValueError):
+        raise ChannelError("invalid_channel", "content_cycle must be JSON-serializable.")
+
+    def clean(item, depth=0):
+        if depth > 6:
+            raise ChannelError("invalid_channel", "content_cycle is nested too deeply.")
+        if item is None or isinstance(item, bool):
+            return item
+        if isinstance(item, (int, float)):
+            return item
+        if isinstance(item, str):
+            return common.clean_text(item, "content_cycle", 700)
+        if isinstance(item, list):
+            if len(item) > 40:
+                raise ChannelError("invalid_channel", "content_cycle lists are limited to 40 entries.")
+            return [clean(entry, depth + 1) for entry in item]
+        if isinstance(item, dict):
+            if len(item) > 40:
+                raise ChannelError("invalid_channel", "content_cycle objects are limited to 40 keys.")
+            result = {}
+            for key, entry in item.items():
+                key_text = common.clean_text(key, "content_cycle key", 80)
+                if not key_text:
+                    continue
+                result[key_text] = clean(entry, depth + 1)
+            return result
+        raise ChannelError("invalid_channel", "content_cycle contains an unsupported value.")
+
+    cleaned = clean(value)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
 def _clean_publishing(value):
     base = {"schedule": ["mon", "wed", "fri"], "videos_per_week": 3, "default_duration_min": 12}
     if value is None:
@@ -373,6 +549,8 @@ def update_channel(channel_id, patch):
             channel["brand_colors"] = patch.get("brand_colors") or {}
         if "content_pillars" in patch:
             channel["content_pillars"] = _clean_pillars(patch.get("content_pillars"))
+        if "content_cycle" in patch:
+            channel["content_cycle"] = clean_content_cycle(patch.get("content_cycle"))
         if "publishing" in patch:
             channel["publishing"] = _clean_publishing(patch.get("publishing"))
         if "archived" in patch:

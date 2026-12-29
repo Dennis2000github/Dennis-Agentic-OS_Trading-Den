@@ -19,6 +19,10 @@ from . import cosmos_modes
 from . import cosmos_registry
 from . import cosmos_scheduler
 from . import cosmos_store
+from . import cosmos_video_templates
+from . import editorial_niches
+from . import scribe
+from . import scribe_benchmark
 from . import genesis
 from . import genesis_api
 from . import genesis_store
@@ -46,11 +50,19 @@ def _fail(exc):
         payload = {"error": exc.message, "code": exc.code}
         execution_id = getattr(exc, "execution_id", None)
         recommendation_id = getattr(exc, "recommendation_id", None)
+        detail = getattr(exc, "detail", None)
         if execution_id:
             payload["execution_id"] = execution_id
         if recommendation_id:
             payload["recommendation_id"] = recommendation_id
+        if detail:
+            payload["detail"] = detail
         return exc.status if 400 <= exc.status <= 599 else 400, payload
+    if isinstance(exc, youtube_common.YoutubeError):
+        return (
+            exc.status if 400 <= exc.status <= 599 else 400,
+            {"error": exc.message, "code": exc.code},
+        )
     return 500, {"error": common.clean_text(str(exc), "Error", 500) or "cosmos_error", "code": "cosmos_error"}
 
 
@@ -284,6 +296,7 @@ def overview():
         "youtube_channel": integrations_youtube.connected_channel(),
         "llm": _llm_status(),
         "llm_selections": cosmos_llm.public_selections(),
+        "scribe": scribe.summary(),
         "counts": {
             "ads_backlog": ads_backlog.counts(),
             "youtube_backlog": _youtube_summary().get("counts") or {},
@@ -298,6 +311,15 @@ def _agent_detail(agent_id):
     detail = cosmos_registry.public_agent(agent)
     detail["activity"] = cosmos_store.agent_activity(agent_id)
     detail["recommendation_counts"] = cosmos_store.recommendation_counts(agent_id=agent_id)
+    detail["shared_capabilities"] = {
+        "scribe": {
+            **scribe.summary(),
+            "selectable": True,
+            "available_to": agent_id,
+            "capabilities_endpoint": "/api/cosmos/scribe",
+            "note": "SCRIBE is a shared scriptwriting capability available to every COSMOS intelligence.",
+        },
+    }
     return detail
 
 
@@ -325,7 +347,41 @@ def _get(parts, query):
                 _query(query, "division"),
             ),
             "router": "/api/integrations",
+            "scribe": scribe.capabilities(
+                _query(query, "agent_id") or _query(query, "agent"),
+                _query(query, "division"),
+            ),
         }
+
+    if parts[0] == "video-templates":
+        # Shared COSMOS Video Template Registry & Config (accessible to ALL
+        # COSMOS intelligences — NOT owned exclusively by GENESIS or YouTube).
+        if len(parts) == 1:
+            return 200, cosmos_video_templates.list_templates(
+                division=_query(query, "division"),
+                category=_query(query, "category"),
+                query=_query(query, "q"),
+                include_disabled=_query(query, "include_disabled") in ("1", "true"),
+            )
+        if len(parts) == 2 and parts[1] == "effective":
+            return 200, cosmos_video_templates.resolve_effective_default(
+                division=_query(query, "division"),
+                project_id=_query(query, "project_id"),
+                channel_id=_query(query, "channel_id"),
+                workspace=_query(query, "workspace"),
+            )
+        if len(parts) == 2 and parts[1] == "configs":
+            return 200, cosmos_video_templates.list_configs(
+                division=_query(query, "division"),
+                project_id=_query(query, "project_id"),
+                channel_id=_query(query, "channel_id"),
+            )
+        if len(parts) == 3 and parts[1] == "configs":
+            return 200, {"ok": True, "config": cosmos_video_templates.get_config(parts[2])}
+        if len(parts) == 2:
+            include_md = _query(query, "include_skill_md", "1") not in ("0", "false")
+            return 200, {"ok": True, "template": cosmos_video_templates.get_template(parts[1], include_skill_md=include_md)}
+        return 404, {"error": "Video template endpoint not found.", "code": "not_found"}
 
     if parts[0] == "agents":
         if len(parts) == 1:
@@ -378,6 +434,17 @@ def _get(parts, query):
                 cosmos_store.get_recommendation(parts[1]).get("execution_id")
             )
         return 404, {"error": "Recommendation endpoint not found.", "code": "not_found"}
+
+    if parts[0] == "editorial" and len(parts) >= 3 and parts[1] == "niche":
+        if len(parts) == 3 and parts[2] == "suggest":
+            return 200, editorial_niches.suggest(
+                _query(query, "prompt"), channel_id=_query(query, "channel_id"),
+            )
+        if len(parts) == 3 and parts[2] == "cycle":
+            suggest = editorial_niches.suggest(_query(query, "prompt"))
+            return 200, {"ok": True, "content_cycle": suggest.get("content_cycle")}
+    if parts[0] == "scribe":
+        return _get_scribe(parts, query)
 
     if parts[0] == "llm":
         if len(parts) == 1:
@@ -455,7 +522,7 @@ def _post(parts, body, query):
         recommendation_id = parts[1]
         action = parts[2]
         if action == "draft":
-            result = cosmos_backlog.draft(recommendation_id)
+            result = cosmos_backlog.draft(recommendation_id, style_skill_id=body.get("style_skill_id"))
             recommendation = result.get("recommendation") or {}
             # Keep the autonomous five-card board full: the moment a card is
             # drafted away, an autonomous division refills itself.
@@ -472,6 +539,38 @@ def _post(parts, body, query):
         if action == "validate-affiliate":
             return 200, cosmos_backlog.validate_affiliate(recommendation_id, body)
         return 404, {"error": "Unknown recommendation action.", "code": "not_found"}
+
+    if parts and parts[0] == "video-templates":
+        if len(parts) == 2 and parts[1] == "recommend":
+            return 200, cosmos_video_templates.recommend_templates(body)
+        if len(parts) == 2 and parts[1] == "defaults":
+            return 200, cosmos_video_templates.set_default(
+                scope=body.get("scope"),
+                scope_id=body.get("scope_id"),
+                template_id=body.get("template_id"),
+                agent_id=body.get("agent_id") or "owner",
+                overrides=body.get("overrides"),
+            )
+        if len(parts) == 2 and parts[1] == "configs":
+            return 201, {"ok": True, "config": cosmos_video_templates.create_config(body)}
+        if len(parts) == 4 and parts[1] == "configs" and parts[3] == "handoff":
+            return 200, cosmos_video_templates.handoff_config(
+                config_id=parts[2],
+                from_agent=body.get("from_agent") or "owner",
+                to_agent=body.get("to_agent") or "genesis",
+                note=body.get("note") or "",
+            )
+        return 404, {"error": "Video template endpoint not found.", "code": "not_found"}
+
+    if parts and parts[0] == "editorial" and len(parts) >= 3 and parts[1] == "niche":
+        if len(parts) == 3 and parts[2] == "suggest":
+            return 200, editorial_niches.suggest(body.get("prompt"), channel_id=body.get("channel_id"))
+        if len(parts) == 3 and parts[2] == "apply":
+            return 200, editorial_niches.apply(body)
+        return 404, {"error": "Editorial niche endpoint not found.", "code": "not_found"}
+
+    if parts and parts[0] == "scribe":
+        return _post_scribe(parts, body, query)
 
     if parts and parts[0] == "llm" and len(parts) == 3:
         selection = cosmos_llm.configure(
@@ -533,12 +632,99 @@ def _post(parts, body, query):
 
 
 # ---------------------------------------------------------------------------
+# SCRIBE — shared Scriptwriting Intelligence
+# ---------------------------------------------------------------------------
+def _get_scribe(parts, query):
+    if len(parts) >= 2 and parts[1] == "benchmarks":
+        if len(parts) == 2:
+            return 200, scribe_benchmark.catalog()
+        if len(parts) == 3 and parts[2] == "runs":
+            return 200, scribe_benchmark.list_runs(
+                model=_query(query, "model"),
+                status=_query(query, "status"),
+                limit=_query(query, "limit", 50),
+            )
+        if len(parts) == 4 and parts[2] == "runs":
+            return 200, {"ok": True, "run": scribe_benchmark.get_run(parts[3])}
+        return 404, {"error": "SCRIBE benchmark endpoint not found.", "code": "not_found"}
+    if len(parts) == 1:
+        return 200, scribe.capabilities(
+            _query(query, "agent_id") or _query(query, "agent"),
+            _query(query, "division"),
+        )
+    if len(parts) == 2 and parts[1] == "stages":
+        stages = scribe.stages(division=_query(query, "division"))
+        return 200, {"ok": True, "count": len(stages), "stages": stages}
+    if len(parts) == 2 and parts[1] == "styles":
+        return 200, scribe.styles(division=_query(query, "division"))
+    if len(parts) == 2 and parts[1] == "runs":
+        return 200, scribe.list_runs(
+            mode=_query(query, "mode"),
+            status=_query(query, "status"),
+            limit=_query(query, "limit", 50),
+        )
+    if len(parts) == 3 and parts[1] == "runs":
+        return 200, {"ok": True, "run": scribe.get_run(parts[2])}
+    if len(parts) == 2 and parts[1] == "records":
+        return 200, scribe.list_records(
+            run_id=_query(query, "run_id"),
+            skill_id=_query(query, "skill_id"),
+            kind=_query(query, "kind"),
+            limit=_query(query, "limit", 200),
+        )
+    return 404, {"error": "SCRIBE endpoint not found.", "code": "not_found"}
+
+
+def _post_scribe(parts, body, query):
+    if len(parts) == 3 and parts[1] == "benchmarks" and parts[2] == "runs":
+        return 201, scribe_benchmark.start_run(body)
+    if len(parts) == 2 and parts[1] == "runs":
+        run = scribe.create_run(body)
+        return 201, {"ok": True, "run": run}
+    if len(parts) >= 4 and parts[1] == "runs" and parts[3] == "run":
+        run_id = parts[2]
+        if len(parts) == 4:
+            return 200, scribe.run_workflow(run_id, body)
+    if len(parts) >= 5 and parts[1] == "runs" and parts[3] == "stages":
+        run_id = parts[2]
+        stage_id = parts[4]
+        if len(parts) == 6 and parts[5] == "run":
+            return 200, scribe.run_stage(run_id, stage_id, body)
+        if len(parts) == 6 and parts[5] == "style-hook":
+            return 200, scribe.apply_style_hook(
+                run_id, stage_id, body.get("skill_id") or body.get("style_skill_id"),
+                model_id=body.get("model"),
+                agent_id=body.get("agent_id"),
+            )
+    if len(parts) == 4 and parts[1] == "runs" and parts[3] == "style-hook":
+        return 200, scribe.apply_style_hook(
+            parts[2],
+            body.get("stage_id") or "style_adaptation",
+            body.get("skill_id") or body.get("style_skill_id"),
+            model_id=body.get("model"),
+            agent_id=body.get("agent_id"),
+        )
+    return 404, {"error": "SCRIBE endpoint not found.", "code": "not_found"}
+
+
+# ---------------------------------------------------------------------------
 # PATCH / DELETE
 # ---------------------------------------------------------------------------
 def _patch(parts, body):
+    if len(parts) == 3 and parts[0] == "video-templates" and parts[1] == "configs":
+        return 200, {"ok": True, "config": cosmos_video_templates.update_config(parts[2], body)}
     if len(parts) == 3 and parts[0] == "templates" and parts[1] in ("ads", "youtube"):
         template = cosmos_config.update_template(parts[1], parts[2], body)
         return 200, {"template": template}
+    if len(parts) == 3 and parts[0] == "config" and parts[1] == "youtube" and parts[2] == "channel":
+        channel_id = body.get("id") or body.get("channel_id")
+        if not channel_id:
+            raise common.CosmosError("channel_required", "channel_id is required.", 400)
+        channel = cosmos_config.update_youtube_channel(channel_id, body)
+        return 200, {"channel": channel}
+    if len(parts) == 4 and parts[0] == "config" and parts[1] == "youtube" and parts[2] == "channel":
+        channel = cosmos_config.update_youtube_channel(parts[3], body)
+        return 200, {"channel": channel}
     if len(parts) == 3 and parts[0] == "backlog" and parts[1] == "ads":
         product = ads_backlog.update_product(parts[2], body)
         return 200, {"product": product}

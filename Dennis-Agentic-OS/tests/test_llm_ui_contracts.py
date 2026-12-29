@@ -83,6 +83,28 @@ class CosmosDropdownContractTests(unittest.TestCase):
         self.assertIn("/api/cosmos/llm/", self.dashboard)
         self.assertNotIn("DENNIS_YT_LLM", self.dashboard)
 
+    def test_genesis_never_uses_intelligence_only_paths(self):
+        self.assertIn("if (C.isGenesis && C.isGenesis(id)) return Promise.resolve();", self.dashboard)
+        self.assertIn("if (C.isGenesis && C.isGenesis(agentId))", self.dashboard)
+        self.assertIn('if (id === C.GENESIS_ID)', self.dashboard)
+
+    def test_cosmos_requests_send_owner_session_token(self):
+        self.assertIn('"/api/auth/session"', self.dashboard)
+        self.assertIn('init.headers.set("X-Dennis-Token", token)', self.dashboard)
+        self.assertIn('X-Dennis-Token', read("js", "cosmosGenesis.js"))
+
+    def test_editorial_profile_and_niche_ui_is_present(self):
+        for needle in (
+            "data-cosmos-profile-new",
+            "data-cosmos-profile-edit",
+            "data-niche-prompt",
+            "data-niche-suggest",
+            "data-niche-result",
+            "/api/cosmos/editorial/niche/suggest",
+            "/api/cosmos/editorial/niche/apply",
+        ):
+            self.assertIn(needle, self.dashboard, needle)
+
     def test_dashboard_css_styles_the_rows(self):
         for selector in (
             ".cosmos-llm-row",

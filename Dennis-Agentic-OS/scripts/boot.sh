@@ -20,6 +20,15 @@ else
   PY="$(command -v python3)"
 fi
 
+# Local secrets (gitignored .env at the workspace root) — exported to the
+# server process so provider tokens (HF_TOKEN, GEMINI_API_KEY, …) resolve.
+if [ -f "$ROOT_DIR/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$ROOT_DIR/.env"
+  set +a
+fi
+
 # /api/jarvis/health is owner-authenticated. Fetch the public bootstrap token
 # on every probe so a freshly started server is not reported as a false 401.
 healthy() {

@@ -1,0 +1,5 @@
+# Isolated Python dependencies for COSMOS YouTube Video Production
+# Keep lightweight for 8 GB RAM Intel macOS (no PyTorch/Whisper required).
+edge-tts>=7.0.0
+numpy>=1.26.0
+Pillow>=10.0.0

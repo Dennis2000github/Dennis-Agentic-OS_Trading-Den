@@ -629,7 +629,7 @@
     regInit();
   }
 
+  // Lazy: PluginsHub.refresh() calls ConnectedSkills.refresh() when the
+  // Tools → Skills panel becomes visible.
   window.ConnectedSkills = { init: init, refresh: refresh };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
 })();

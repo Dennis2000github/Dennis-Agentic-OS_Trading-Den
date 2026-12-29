@@ -648,6 +648,8 @@ def _reference_context(rec):
         "status": (ref or {}).get("status") or selection.get("reference_status"),
         "duration": (ref or {}).get("duration"),
         "scene_count": (ref or {}).get("scene_count"),
+        "target_duration": (ref or {}).get("target_duration"),
+        "audio_mode": (ref or {}).get("audio_mode") or "sound",
         "effective_subject_mode": effective_mode,
     }
     direction_parts = []
@@ -655,7 +657,14 @@ def _reference_context(rec):
         review["usable"] = True
         direction_parts.append(
             "Reference video recipe (v%s): mirror the captured structure of '%s' — "
-            "%s" % (ref.get("skill_version", 1), ref.get("name") or ref.get("id"), _beats_sentence(ref)))
+            "first ~%ss of the structure%s" % (
+                ref.get("skill_version", 1), ref.get("name") or ref.get("id"),
+                ref.get("target_duration") or ads_references.DEFAULT_DURATION_SECONDS,
+                " — %s" % _beats_sentence(ref)))
+        if review["audio_mode"] == "silent":
+            direction_parts.append(
+                "Note: SILENT render — the production must contain NO speech and "
+                "NO music anywhere (owner's music-plagiarism guard).")
     else:
         review["usable"] = False
         review["seeded_prompt"] = True
@@ -718,6 +727,12 @@ def build_production_payload(rec_id):
     preferred = rec.get("preferred_image_id")
     product_media = [img.get("media_id") for img in rec.get("original_images") or [] if img.get("media_id")]
     crafted_media = [img.get("media_id") for img in rec.get("crafted_images") or [] if img.get("media_id")]
+    # Production wears exactly ONE outfit; every other crafted/fetched look is
+    # optional variety — fast outfit transitions in the video, browsable in
+    # the Details modal (the preferred image is the primary outfit).
+    outfit_media = crafted_media or product_media
+    primary_media = preferred if preferred in outfit_media else (outfit_media[:1] or [None])[0]
+    variety_media = [m for m in outfit_media if m != primary_media][:6]
     creative_direction = " ".join([
         "Ads Style: %s (v%s)." % (style.get("style_name"), style.get("style_version", 1)),
         "Angle: %s" % brief.get("angle", ""),
@@ -732,13 +747,18 @@ def build_production_payload(rec_id):
     ]).strip()
     if reference_direction:
         creative_direction = (creative_direction + " " + reference_direction).strip()[:3900]
+    if variety_media:
+        creative_direction = (creative_direction +
+            " Variety outfits: after the main outfit showcase, cut between the "
+            "other %d outfit image(s) as fast outfit transitions (0.3–0.5s each)."
+            % len(variety_media)).strip()[:3900]
     scenes = []
     if brief.get("hook"):
         scenes.append({"title": "Hook", "description": brief["hook"], "kind": "image"})
     scenes.append({
         "title": product.get("title") or "Product showcase",
         "description": brief.get("video_instructions") or brief.get("concept") or "Show the product honestly.",
-        "kind": "video" if preferred else "image",
+        "kind": "video",  # the free tier always attempts video for the showcase
     })
     if brief.get("cta"):
         scenes.append({"title": "Call to action", "description": brief["cta"], "kind": "image"})
@@ -755,7 +775,10 @@ def build_production_payload(rec_id):
             "target_platforms": brief.get("platforms") or ["meta_ads"],
         },
         "model_media_ids": (character.get("reference_media_ids") or [])[:12],
-        "product_media_ids": (crafted_media[:6] or product_media[:6]),
+        # Primary dressed outfit FIRST — the video engine image-conditions on
+        # product_media_ids[0]; variety looks follow for transitions.
+        "product_media_ids": ([primary_media] if primary_media else [])
+                             + [m for m in (variety_media + product_media) if m != primary_media][:6],
         "publishing_metadata": {
             "title": rec.get("title") or "Ads recommendation",
             "description": brief.get("concept") or product.get("description") or "",
@@ -770,6 +793,8 @@ def build_production_payload(rec_id):
             "character": character,
             "reference": review_reference,
             "preferred_image_id": preferred,
+            "primary_outfit_media_id": primary_media,
+            "variety_media_ids": variety_media,
             "crafted_media_ids": crafted_media,
             "original_media_ids": product_media,
             "duration_hint": brief.get("duration_hint"),
@@ -801,11 +826,65 @@ def start_production(rec_id, confirmed=False, overrides=None):
         payload["settings"].update({
             k: v for k, v in overrides["settings"].items() if v
         })
+    # The production loop's generation specs: every scene is generated on the
+    # free tier. Image scenes (hook / CTA) dress the character with the
+    # product using the character sheet + crafted product images as inline
+    # references (Gemini when a key exists); the video scene animates the
+    # dressed character following the reference recipe on the owner-chosen
+    # free video engine (Hugging Face Wan 2.1 or a Veo model).
+    settings = payload.get("settings") or {}
+    engine = str(settings.get("video_engine") or "").strip() or "hf-wan2.1-t2v"
+    direction = str(payload.get("creative_direction") or "")[:4000]
+    product_title = ((payload.get("publishing_metadata") or {}).get("title")
+                     or payload.get("title") or "the product")
+    for scene in payload.get("scenes") or []:
+        if scene.get("generation"):
+            continue
+        if scene.get("kind") == "video":
+            scene["generation"] = {
+                "provider": "free",
+                "model_id": engine,
+                "prompt": ("Animate the character wearing %s exactly as dressed in "
+                           "the product images. Follow this direction precisely: %s"
+                           % (product_title, direction))[:6000],
+            }
+        else:
+            scene["generation"] = {
+                "provider": "free",
+                "model_id": "auto",
+                "prompt": ("%s — dress the character in %s exactly as shown in the "
+                           "reference product images; keep the character's face, "
+                           "hair and identity; realistic studio look."
+                           % (scene.get("description") or product_title,
+                              product_title))[:6000],
+            }
     if isinstance(overrides.get("model_media_ids"), list):
         payload["model_media_ids"] = [str(m)[:40] for m in overrides["model_media_ids"][:12]]
     if isinstance(overrides.get("product_media_ids"), list) and overrides["product_media_ids"]:
         payload["product_media_ids"] = [str(m)[:40] for m in overrides["product_media_ids"][:12]]
+    # A new production supersedes the previous one for this recommendation —
+    # otherwise the old project's quality_review state blocks every retry.
+    try:
+        old = genesis.store.find_active_by_source("ads_recommendation", rec_id)
+        if old:
+            genesis.store.update_project(old["id"], {
+                "status": "superseded", "stage": "superseded",
+                "updated_iso": _iso_now(),
+            })
+    except Exception:
+        pass  # superseding is best-effort
     project = genesis.create_project(payload)
+    # The render STARTS HERE — a project without a render would sit forever
+    # in "queued" with no failure and no completion (the exact hang this
+    # closes). Free-tier scenes (Gemini dressing, Veo/Wan video) execute in
+    # the render worker.
+    render = None
+    render_error = None
+    try:
+        from . import genesis_render
+        render = genesis_render.create_render(project)
+    except Exception as exc:
+        render_error = str(exc)[:300]
     # The reference video is now "added and used": the reverse-engineering
     # skill is stored/refreshed in the Vault so the next production reuses it
     # without analyzing the video again.
@@ -819,8 +898,10 @@ def start_production(rec_id, confirmed=False, overrides=None):
     job_entry = {
         "project_id": project["id"],
         "started_iso": _iso_now(),
-        "status": project.get("status"),
+        "status": "rendering" if render else "render_failed",
         "division": project.get("division"),
+        "render_id": (render or {}).get("id"),
+        "error": None if render else render_error,
     }
 
     def _mutate(rec):
@@ -828,6 +909,164 @@ def start_production(rec_id, confirmed=False, overrides=None):
         rec["status"] = "in_production"
     updated = _update(rec_id, _mutate)
     return {"recommendation": updated, "project": project}
+
+
+def sync_production_status(rec_id, render_id, state, error=None, media_id=None):
+    """Mirror a render's terminal state onto the production job entry.
+
+    The card's progress strip reads this — without it a finished/failed
+    render leaves the card spinning on "queued…" forever.
+    """
+    message = error.get("message") if isinstance(error, dict) else (str(error) if error else None)
+
+    def _mutate(rec):
+        jobs = rec.get("production_jobs") or []
+        for job in reversed(jobs):
+            if render_id and job.get("render_id") == render_id:
+                job["status"] = state
+                job["error"] = message
+                job["media_id"] = media_id
+                return
+            if not render_id and not job.get("render_id"):
+                job["status"] = state
+                job["error"] = message
+                job["media_id"] = media_id
+                return
+
+    try:
+        return _update(rec_id, _mutate)
+    except Exception:
+        return None
+
+
+def production_progress(rec_id):
+    """Live production progress for the recommendation's latest project.
+
+    Combines the project's scene readiness with the newest render record
+    (status/stage/detail/provider jobs) so the card can show a real
+    loading indicator instead of silence.
+    """
+    rec = get_recommendation(rec_id)
+    jobs = rec.get("production_jobs") or []
+    entry = jobs[-1] if jobs else None
+    if not entry:
+        return {"active": False, "state": "not_started", "project_id": None}
+    project_id = entry.get("project_id")
+    out = {
+        "recommendation_id": rec_id,
+        "project_id": project_id,
+        "started_iso": entry.get("started_iso"),
+        "state": entry.get("status") or "unknown",
+        "render_id": entry.get("render_id"),
+        "active": False,
+    }
+    if entry.get("error"):
+        # The render never started (e.g. binaries missing) or was cancelled —
+        # say so instead of spinning forever.
+        out["error"] = entry["error"]
+        out["state"] = entry.get("status") or "failed"
+        out["active"] = False
+        return out
+    try:
+        from . import genesis
+        project = genesis.store.get_project(project_id)
+        scenes = project.get("scenes") or []
+        out["scenes_total"] = len(scenes)
+        out["scenes_ready"] = sum(1 for s in scenes if s.get("media_id"))
+    except Exception:
+        pass
+    try:
+        from . import genesis_render
+        from . import genesis_store as store
+        renders = store.list_renders(project_id=project_id, limit=1)
+        render = renders[0] if renders else None
+        if render:
+            error = render.get("error")
+            out.update({
+                "render_id": render.get("id"),
+                "status": render.get("status"),
+                "stage": render.get("stage"),
+                "detail": render.get("detail"),
+                "generation_jobs": len(render.get("provider_jobs") or []),
+                "media_id": render.get("media_id"),
+                "error": (error or {}).get("message") if isinstance(error, dict) else error,
+                "created_iso": render.get("created_iso"),
+                "finished_iso": render.get("finished_at"),
+            })
+            out["active"] = render.get("status") in genesis_render.ACTIVE_STATUSES
+            out["state"] = render.get("status") or out["state"]
+            started = render.get("started_at") or render.get("created_at")
+            if started and not out.get("media_id"):
+                try:
+                    out["elapsed_seconds"] = int(max(0.0, time.time() - float(started)))
+                except (TypeError, ValueError):
+                    pass
+    except Exception:
+        pass
+    if not out.get("render_id") and not out.get("media_id") and not entry.get("render_id"):
+        # Pre-fix production: the project was created but a render never was.
+        out["error"] = ("This production predates the render fix — no render was "
+                        "started. Click Produce again to run it.")
+        out["state"] = "failed"
+        out["active"] = False
+        # Persist once so the card shows the failure instead of re-detecting
+        # it on every poll.
+        sync_production_status(rec_id, None, "failed", out["error"])
+    if out.get("media_id"):
+        out["state"] = "succeeded"
+        out["active"] = False
+    return out
+
+
+def cancel_production(rec_id):
+    """Owner cancel on an in-flight production (the card's Cancel button).
+
+    Idempotent: when the render already reached a terminal state (the card
+    can lag the worker by a poll), the real state is mirrored onto the job
+    entry and reported back instead of a confusing "cannot cancel" error.
+    """
+    rec = get_recommendation(rec_id)
+    jobs = rec.get("production_jobs") or []
+    entry = jobs[-1] if jobs else None
+    if not entry:
+        raise RecommendationError("No production to cancel.", "no_active_production", 409)
+    if entry.get("status") in ("succeeded", "failed", "cancelled", "render_failed"):
+        return {"ok": True, "render_id": entry.get("render_id"),
+                "state": entry.get("status"), "already_finished": True}
+    render_id = entry.get("render_id")
+    if not render_id:
+        raise RecommendationError(
+            "No render is attached to this production — use Produce again.",
+            "no_active_production", 409)
+    try:
+        from . import genesis_render
+        record = genesis_render.cancel_render(render_id)
+    except Exception as exc:
+        raise RecommendationError("Could not cancel: %s" % str(exc)[:200], "cancel_failed", 409)
+    status = (record or {}).get("status")
+    if status in ("complete", "failed", "cancelled"):
+        # The render finished while the card still showed a spinner — mirror
+        # the truth so the card stops "producing" a dead job.
+        error = (record or {}).get("error")
+        message = error.get("message") if isinstance(error, dict) else (error if isinstance(error, str) else None)
+        sync_production_status(
+            rec_id, render_id,
+            "succeeded" if status == "complete" else status,
+            message, (record or {}).get("media_id"))
+        return {"ok": True, "render_id": render_id, "state": status,
+                "already_finished": True}
+    # Immediate feedback; the render worker confirms the terminal state too.
+    sync_production_status(rec_id, render_id, "cancelled", "Cancelled by the owner.", None)
+    try:
+        from . import genesis
+        if entry.get("project_id"):
+            genesis.store.update_project(entry["project_id"], {
+                "status": "cancelled", "stage": "cancelled",
+                "updated_iso": _iso_now(),
+            })
+    except Exception:
+        pass
+    return {"ok": True, "render_id": render_id, "state": "cancelled"}
 
 
 def record_drive_sync(rec_id, sync_result):

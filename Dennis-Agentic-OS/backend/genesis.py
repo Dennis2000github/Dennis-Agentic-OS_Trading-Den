@@ -24,6 +24,7 @@ is.
 from __future__ import annotations
 
 import os
+import re
 
 from . import ads_backlog
 from . import cosmos_common as common
@@ -51,6 +52,10 @@ ADS_ELIGIBLE_STATUSES = ("approved", "ready_for_creation")
 ADS_INTAKE_STATUS = "in_production"
 YOUTUBE_ELIGIBLE_STATUS = "scripted"
 YOUTUBE_INTAKE_STATUS = "in_production"
+# Pre-scripted YouTube topic backlog statuses shown in GENESIS as drafted
+# videos. They are visible for honesty but never eligible for production
+# intake until a script is linked and the topic becomes ``scripted``.
+YOUTUBE_DRAFT_STATUSES = ("idea", "researching", "validated", "approved")
 # Studio projects must be approved before GENESIS takes them over.
 STUDIO_ELIGIBLE_STATUS = "approved"
 STUDIO_INTAKE_STATUS = "in_progress"
@@ -152,6 +157,11 @@ def _clean_settings(value, existing=None):
         data.update(value)
     aspect = _clean_aspect(data.get("aspect_ratio"))
     width, height = ASPECTS[aspect]
+    # Render engine choice for YouTube projects: auto (WebGL first, honest
+    # fallback to the stills pipeline), webgl (WebGL only), stills.
+    engine = str(data.get("render_engine") or "auto").strip().lower()
+    if engine not in ("auto", "webgl", "stills"):
+        engine = "auto"
     settings = {
         "aspect_ratio": aspect,
         "width": common.clamp_int(data.get("width") or width, 240, 4096, width),
@@ -159,6 +169,7 @@ def _clean_settings(value, existing=None):
         "fps": common.clamp_int(data.get("fps") or 30, 1, 120, 30),
         "export_format": "mp4" if str(data.get("export_format") or "mp4").lower() == "mp4" else "mp4",
         "target_platforms": _clean_platforms(data.get("target_platforms")),
+        "render_engine": engine,
     }
     return settings
 
@@ -294,6 +305,7 @@ def overview_counts():
     ready = len(queue()["queue"])
     return {
         "ready_for_production": ready,
+        "drafted_videos": drafts()["total"],
         "assets_preparing": len(assets_preparing),
         "rendering": len(active_renders),
         "failed_total": len(failed_projects) + len(failed_renders) + len(failed_publications),
@@ -325,7 +337,7 @@ def _source_is_active(record):
     return (
         not record.get("deleted_at")
         and not record.get("archived")
-        and record.get("status") not in ("published", "archived")
+        and record.get("status") not in ("published", "archived", "failed", "cancelled", "superseded")
     )
 
 
@@ -385,6 +397,162 @@ def _row_is_active(row, keys):
     return False
 
 
+_STYLE_NAME_CACHE = {}
+
+
+def _style_name(style_skill_id):
+    """Resolve a video-style skill id to its display name (cached)."""
+    if not style_skill_id:
+        return None
+    if style_skill_id in _STYLE_NAME_CACHE:
+        return _STYLE_NAME_CACHE[style_skill_id]
+    name = None
+    try:
+        from . import cosmos_video_templates
+
+        template = cosmos_video_templates.get_template(style_skill_id)
+        name = template.get("title") or template.get("name") or style_skill_id
+    except Exception:
+        name = style_skill_id
+    _STYLE_NAME_CACHE[style_skill_id] = name
+    return name
+
+
+def _script_progress(gen):
+    """Real script-generation progress for a drafted topic (0-70).
+
+    Weights: queued 4, writing 5-70 driven by the SCRIBE stage hook,
+    completed 70. Failures surface with error=True and the stored message.
+    """
+    gen = gen or {}
+    status = gen.get("status")
+    progress = gen.get("progress") if isinstance(gen.get("progress"), dict) else {}
+    if status == "queued":
+        return {"percent": 4, "stage": "script_queued",
+                "detail": "Waiting for the free-first script writer.", "error": False}
+    if status == "running":
+        percent = progress.get("percent")
+        stages_done = progress.get("stages_done")
+        stages_total = progress.get("stages_total")
+        detail = "SCRIBE scriptwriting"
+        if isinstance(stages_done, int) and isinstance(stages_total, int) and stages_total:
+            detail += " — stage %d/%d" % (min(stages_done, stages_total), stages_total)
+        if isinstance(progress.get("stage_id"), str) and progress.get("stage_id"):
+            detail += " (%s)" % progress["stage_id"]
+        try:
+            percent = int(percent)
+        except (TypeError, ValueError):
+            percent = 5
+        return {"percent": max(5, min(70, percent)), "stage": "script_writing",
+                "detail": detail, "error": False}
+    if status == "completed":
+        if gen.get("handoff_error"):
+            return {"percent": 70, "stage": "handoff_failed",
+                    "detail": "Script ready — GENESIS handoff problem: %s" % str(gen.get("handoff_error"))[:160],
+                    "error": True}
+        return {"percent": 70, "stage": "script_ready",
+                "detail": "Script and thumbnail ready — shifted into production.", "error": False}
+    if status == "failed":
+        return {"percent": 0, "stage": "script_failed",
+                "detail": str(gen.get("error") or "Script generation failed.")[:220], "error": True}
+    return {"percent": 0, "stage": "drafted",
+            "detail": "Drafted — automatic script generation starts with free-first models.", "error": False}
+
+
+def _youtube_draft_rows():
+    """Drafted YouTube topic backlog rows for the ACTIVE editorial profile.
+
+    Drafted COSMOS recommendations land in ``youtube_topics`` with status
+    ``idea``. GENESIS exposes them as drafted videos so the handoff is
+    visible and honest, while the production intake gate still requires a
+    linked script and ``scripted`` status. The rows follow the active
+    editorial profile: switching profiles switches the topic set everywhere
+    (each topic synchronizes with its profile).
+    """
+    try:
+        active = youtube_channels.active_channel()
+        channels = [active] if active else []
+    except Exception:
+        channels = []
+    if not channels:
+        try:
+            channels = youtube_channels.list_channels().get("channels") or []
+        except Exception:
+            channels = []
+    active_keys = _active_project_keys()
+    rows = []
+    for channel in channels:
+        channel_id = channel.get("id")
+        if not channel_id:
+            continue
+        try:
+            listed = youtube_topics.list_topics(channel_id)
+        except Exception:
+            continue
+        channel_name = channel.get("name") or channel_id
+        for topic in listed.get("topics") or []:
+            topic_id = topic.get("id")
+            if not topic_id or topic.get("archived") or topic.get("deleted_at"):
+                continue
+            if topic.get("status") not in YOUTUBE_DRAFT_STATUSES:
+                continue
+            if ("youtube_topic", topic_id) in active_keys or ("topic_id", topic_id) in active_keys:
+                continue
+            rows.append({
+                "id": topic_id,
+                "division": "youtube",
+                "source_kind": "youtube_topic",
+                "source_id": topic_id,
+                "title": topic.get("title"),
+                "subtitle": topic.get("pillar") or channel.get("content_niche") or "",
+                "status": topic.get("status"),
+                "origin": "YouTube Topic Backlog",
+                "destination": "YouTube · %s" % channel_name,
+                "channel_id": channel_id,
+                "channel_name": channel_name,
+                "channel_niche": channel.get("content_niche"),
+                "pillar": topic.get("pillar"),
+                "priority": topic.get("priority"),
+                "angle": topic.get("angle"),
+                "audience_question": topic.get("audience_question"),
+                "notes": topic.get("notes"),
+                "score": topic.get("score"),
+                "script_id": topic.get("script_id"),
+                "script_generation": topic.get("script_generation") or {},
+                # Card render inputs: target duration (channel default) and
+                # the chosen video-style skill for this topic.
+                "duration_min": ((channel.get("publishing") or {}).get("default_duration_min")),
+                "style_skill_id": topic.get("style_skill_id") or channel.get("style_template_id") or None,
+                "style_name": _style_name(topic.get("style_skill_id") or channel.get("style_template_id")),
+                "progress": _script_progress(topic.get("script_generation") or {}),
+                "created_iso": topic.get("created_iso"),
+                "updated_iso": topic.get("updated_iso"),
+                "next_step": (
+                    "Generate a script project or link a script to mark this "
+                    "topic Scripted before starting production in GENESIS."
+                ),
+            })
+    rows.sort(key=lambda row: row.get("updated_iso") or row.get("created_iso") or "", reverse=True)
+    return rows
+
+
+def drafts(division=None, query=None):
+    wanted = common.normalize_division(division) if division else None
+    rows = _youtube_draft_rows() if wanted in (None, "youtube") else []
+    if query:
+        text = common.normalize_key(query)
+        rows = [
+            row for row in rows
+            if text in common.normalize_key(
+                "%s %s %s %s %s" % (
+                    row.get("title"), row.get("subtitle"), row.get("channel_name"),
+                    row.get("pillar"), row.get("angle"),
+                )
+            )
+        ]
+    return {"drafts": rows, "total": len(rows)}
+
+
 def _find_related_active(source):
     """Find an active project linked by brief/project/topic identity.
 
@@ -433,53 +601,65 @@ def _ads_queue():
 
 
 def _youtube_queue(channel_id=None):
-    if not channel_id:
+    if channel_id:
         try:
-            channel_id = youtube_channels.active_channel().get("id")
+            channels = [youtube_channels.get_channel(channel_id)]
         except Exception:
-            channel_id = None
-    if not channel_id:
-        return []
-    try:
-        listed = youtube_topics.list_topics(channel_id, status=YOUTUBE_ELIGIBLE_STATUS)
-    except Exception:
-        return []
-    try:
-        channel = youtube_channels.get_channel(channel_id)
-    except Exception:
-        channel = None
-    channel_name = (channel or {}).get("name") or channel_id
-    rows = []
-    for topic in listed.get("topics") or []:
-        script = None
-        if topic.get("script_id"):
+            return []
+    else:
+        try:
+            channels = youtube_channels.list_channels().get("channels") or []
+        except Exception:
+            channels = []
+        if not channels:
             try:
-                script = youtube_scripts.get_script(channel_id, topic["script_id"])
+                active = youtube_channels.active_channel()
+                channels = [active] if active else []
             except Exception:
-                script = None
-        rows.append({
-            "division": "youtube",
-            "source_kind": "youtube_topic",
-            "source_id": topic.get("id"),
-            "title": topic.get("title"),
-            "subtitle": topic.get("pillar") or topic.get("channel_id"),
-            "status": topic.get("status"),
-            "origin": "YouTube Topic Backlog",
-            "destination": "YouTube · %s" % channel_name,
-            "source_label": "Topic Backlog",
-            "pillar": topic.get("pillar"),
-            "priority": topic.get("priority"),
-            "provenance": {
-                "channel_id": topic.get("channel_id"),
-                "topic_id": topic.get("id"),
-                "notes": topic.get("notes"),
-            },
-            "assets": {
-                "script_id": topic.get("script_id"),
-                "script_title": script.get("title") if script else None,
-                "script_sections": len(script.get("sections") or []) if script else 0,
-            },
-        })
+                channels = []
+    rows = []
+    for channel in channels:
+        channel_id = channel.get("id")
+        if not channel_id:
+            continue
+        try:
+            listed = youtube_topics.list_topics(channel_id, status=YOUTUBE_ELIGIBLE_STATUS)
+        except Exception:
+            continue
+        channel_name = channel.get("name") or channel_id
+        for topic in listed.get("topics") or []:
+            script = None
+            if topic.get("script_id"):
+                try:
+                    script = youtube_scripts.get_script(channel_id, topic["script_id"])
+                except Exception:
+                    script = None
+            rows.append({
+                "division": "youtube",
+                "source_kind": "youtube_topic",
+                "source_id": topic.get("id"),
+                "title": topic.get("title"),
+                "subtitle": topic.get("pillar") or topic.get("channel_id"),
+                "status": topic.get("status"),
+                "origin": "YouTube Topic Backlog",
+                "destination": "YouTube · %s" % channel_name,
+                "source_label": "Topic Backlog",
+                "pillar": topic.get("pillar"),
+                "priority": topic.get("priority"),
+                "provenance": {
+                    "channel_id": topic.get("channel_id"),
+                    "topic_id": topic.get("id"),
+                    "notes": topic.get("notes"),
+                },
+                "assets": {
+                    "script_id": topic.get("script_id"),
+                    "script_title": script.get("title") if script else None,
+                    "script_sections": len(script.get("sections") or []) if script else 0,
+                    "thumbnail_concepts": len(
+                        ((script or {}).get("thumbnail_strategy") or {}).get("concepts") or []
+                    ) if script else 0,
+                },
+            })
     return rows
 
 
@@ -565,7 +745,13 @@ def queue(division=None, query=None):
                 )
             )
         ]
-    return {"queue": rows, "total": len(rows)}
+    draft_data = drafts(division=wanted, query=query)
+    return {
+        "queue": rows,
+        "total": len(rows),
+        "drafts": draft_data["drafts"],
+        "draft_total": draft_data["total"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -678,6 +864,12 @@ def _source_youtube_topic(topic_id, channel_id=None):
             "handle": channel.get("handle"),
             "pillars": channel.get("pillars"),
             "publishing": channel.get("publishing"),
+            # Render inputs that follow the profile/topic into production:
+            # the chosen video-style skill, the narration voice and the
+            # target duration (channel default, minutes).
+            "style_skill_id": topic.get("style_skill_id") or channel.get("style_template_id") or None,
+            "voice": channel.get("default_voice") or None,
+            "duration_min": ((channel.get("publishing") or {}).get("default_duration_min")),
         }
     return {
         "record": topic,
@@ -689,6 +881,7 @@ def _source_youtube_topic(topic_id, channel_id=None):
             "description": topic.get("angle"),
             "channel_id": channel_id,
             "channel_title": (channel or {}).get("name") or (channel or {}).get("title"),
+            "style_skill_id": topic.get("style_skill_id") or None,
             "brief_id": None,
             "studio_project_id": topic.get("project_id"),
             "topic_id": topic.get("id"),
@@ -697,6 +890,11 @@ def _source_youtube_topic(topic_id, channel_id=None):
             "agent_id": None,
             "status_at_intake": topic.get("status"),
             "script_id": topic.get("script_id"),
+            # The generated design thumbnail travels with the topic into
+            # production so GENESIS cards show it immediately.
+            "thumbnail_media_id": ((script.get("thumbnail_strategy") or {}).get("thumbnail_image") or {}).get("media_id"),
+            "thumbnail_url": ((script.get("thumbnail_strategy") or {}).get("thumbnail_image") or {}).get("url"),
+            "thumbnail_status": ((script.get("thumbnail_strategy") or {}).get("thumbnail_image") or {}).get("status"),
             "config_snapshot": snapshot,
         },
         "advance": lambda: youtube_topics.set_status(channel_id, topic_id, YOUTUBE_INTAKE_STATUS),
@@ -848,20 +1046,55 @@ def create_project(payload):
 
     scenes = _clean_scenes(payload.get("scenes"))
     if not scenes and division == "youtube":
-        # Seed the timeline from the approved script's real structure.
+        # Seed the timeline from the approved script's real structure. Long
+        # SCRIBE beats are split on sentence boundaries into multiple scenes
+        # instead of failing the handoff on the 2000-char description cap.
+        # Each scene is a styled still visual (generated per scene by the
+        # free image engines under the chosen video style) held on screen for
+        # its narration length — that is what keeps the rendered video in
+        # sync with the voiceover instead of flashing 4-second text frames.
         script = resolved.get("script") or {}
+
+        def _narration_chunks(text, limit=2000, max_chunks=3):
+            text = str(text or "").strip()
+            if len(text) <= limit:
+                return [text] if text else []
+            sentences = re.split(r"(?<=[.!?])\s+", text)
+            chunks, current = [], ""
+            for sentence in sentences:
+                if current and len(current) + len(sentence) + 1 > limit:
+                    chunks.append(current.strip())
+                    current = sentence
+                    if len(chunks) >= max_chunks:
+                        break
+                else:
+                    current = ("%s %s" % (current, sentence)).strip()
+            if current.strip() and len(chunks) < max_chunks:
+                chunks.append(current.strip())
+            return [chunk[:limit] for chunk in chunks if chunk.strip()][:max_chunks]
+
         for section in (script.get("sections") or [])[:SCENE_MAX]:
-            narration = common.clean_text(section.get("narration"), "Narration", 2000)
-            scenes.append({
-                "id": common.clean_text(section.get("id") or common.new_id("scene_"), "Scene id", 40),
-                "title": common.clean_text(section.get("heading"), "Scene title", 160),
-                "description": narration or common.clean_text(section.get("purpose"), "Purpose", 2000),
-                "kind": "video",
-                "media_id": None,
-                "duration_hint": None,
-                "generation": None,
-                "status": "pending_media",
-            })
+            narration = common.clean_text(section.get("narration"), "Narration", 40_000)
+            chunks = _narration_chunks(narration) or [narration[:2000]]
+            base_title = common.clean_text(section.get("heading"), "Scene title", 160) or "Scene"
+            for index, chunk in enumerate(chunks, start=1):
+                words = len(chunk.split())
+                # ~150 spoken words per minute plus a small breathing tail.
+                seconds = max(4.0, round(words / 2.5 + 1.5, 1))
+                scenes.append({
+                    "id": common.clean_text(
+                        (section.get("id") if len(chunks) == 1 else None) or common.new_id("scene_"),
+                        "Scene id", 40),
+                    "title": base_title if len(chunks) == 1 else "%s (part %d)" % (base_title[:145], index),
+                    "description": chunk,
+                    "kind": "image",
+                    "media_id": None,
+                    "duration_hint": seconds,
+                    "generation": None,
+                    "status": "pending_media",
+                })
+            if len(scenes) >= SCENE_MAX:
+                break
 
     snapshot = source.get("config_snapshot") or {}
     platforms = snapshot.get("target_platforms")
@@ -920,7 +1153,10 @@ def create_project(payload):
             "topic_id": source.get("topic_id"),
             "script_id": source.get("script_id"),
             "channel_id": source.get("channel_id"),
-            "created_via": "genesis_intake",
+            "thumbnail_media_id": source.get("thumbnail_media_id"),
+            "thumbnail_url": source.get("thumbnail_url"),
+            "thumbnail_status": source.get("thumbnail_status"),
+            "created_via": payload.get("auto_started") and "script_auto" or "genesis_intake",
         },
         "scenes": scenes,
         "references": {
@@ -1080,7 +1316,7 @@ def reopen_project(project_id):
     project = store.get_project(project_id)
     if project.get("archived"):
         raise common.CosmosError("project_archived", "Archived projects cannot be reopened.", 409)
-    if project.get("status") not in ("quality_review", "awaiting_approval", "approved", "failed"):
+    if project.get("status") not in ("quality_review", "awaiting_approval", "approved", "failed", "superseded"):
         raise common.CosmosError(
             "reopen_not_allowed",
             "Project is %s — it cannot be sent back to production from here." % project.get("status"),

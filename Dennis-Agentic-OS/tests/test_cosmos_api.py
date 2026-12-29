@@ -46,6 +46,10 @@ class CosmosApiTests(unittest.TestCase):
             mock.patch.object(cosmos_api.youtube_channels, "active_channel", return_value=CHANNEL),
             mock.patch.object(cosmos_api.youtube_channels, "list_channels", return_value={"channels": [CHANNEL]}),
             mock.patch.object(cosmos_api.youtube_channels, "get_channel", return_value=CHANNEL),
+            mock.patch.object(
+                cosmos_api.youtube_channels, "activate_channel",
+                return_value={"active_channel_id": "ytch_test"},
+            ),
             mock.patch.object(cosmos_api.youtube_topics, "list_topics", return_value={
                 "counts": {"idea": 2}, "topics": [{"id": "ytt_1", "title": "Tax tips", "status": "idea"}], "total": 1,
             }),
@@ -69,7 +73,7 @@ class CosmosApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(payload["agents"]), 5)
         self.assertEqual(len(payload["config"]["ads_templates"]), 5)
-        self.assertEqual(len(payload["config"]["youtube_templates"]), 5)
+        self.assertEqual(len(payload["config"]["youtube_templates"]), 16)
         self.assertEqual(payload["config"]["active_ads_template_id"], "womens-apparel")
         self.assertEqual(payload["channels"][0]["name"], "Test Channel")
         self.assertEqual(payload["youtube_channel"]["name"], "Live Channel")
@@ -102,7 +106,7 @@ class CosmosApiTests(unittest.TestCase):
     def test_config_bootstrap_endpoint(self):
         status, payload = cosmos_api.handle("GET", "/api/cosmos/config")
         self.assertEqual(status, 200)
-        self.assertEqual(payload["config"]["active_youtube_template_id"], "educational-video")
+        self.assertEqual(payload["config"]["active_youtube_template_id"], "video-vox-editorial-explainer")
         self.assertEqual(payload["channels"][0]["id"], "ytch_test")
 
     def test_execute_requires_division_and_delegates(self):
@@ -126,7 +130,7 @@ class CosmosApiTests(unittest.TestCase):
             status, payload = cosmos_api.handle("POST", "/api/cosmos/recommendations/rec_1/draft")
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
-        draft.assert_called_once_with("rec_1")
+        draft.assert_called_once_with("rec_1", style_skill_id=None)
 
         with mock.patch.object(cosmos_api.cosmos_backlog, "reject", return_value={"rejected": True}):
             status, payload = cosmos_api.handle("POST", "/api/cosmos/recommendations/rec_1/reject", {}, {"note": "no"})
@@ -159,6 +163,14 @@ class CosmosApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(payload["active_youtube_channel_id"], "ytch_test")
+        cosmos_api.youtube_channels.activate_channel.assert_called_once_with("ytch_test")
+
+        status, payload = cosmos_api.handle(
+            "POST", "/api/cosmos/config/active", {},
+            {"domain": "youtube", "template_id": "video-fern-3d-noir-documentary"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["active_youtube_template_id"], "video-fern-3d-noir-documentary")
 
     def test_ads_backlog_routes(self):
         status, payload = cosmos_api.handle("GET", "/api/cosmos/backlog/ads")
@@ -283,6 +295,54 @@ class CosmosApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["recommendation"]["title"], "Floral dress")
         self.assertEqual(payload["execution"]["id"], execution["id"])
+
+    def test_editorial_profile_patch_routes(self):
+        updated = dict(CHANNEL, content_niche="Home coffee brewing")
+        with mock.patch.object(
+            cosmos_api.youtube_channels, "update_channel", return_value=updated,
+        ) as update:
+            status, payload = cosmos_api.handle(
+                "PATCH", "/api/cosmos/config/youtube/channel/ytch_test", {},
+                {"content_niche": "Home coffee brewing", "youtube_account": {"id": "UCLive"}},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["channel"]["content_niche"], "Home coffee brewing")
+        self.assertEqual(update.call_args.args[0], "ytch_test")
+        self.assertEqual(update.call_args.args[1], {"content_niche": "Home coffee brewing"})
+
+        with mock.patch.object(
+            cosmos_api.youtube_channels, "update_channel", return_value=updated,
+        ) as update:
+            status, payload = cosmos_api.handle(
+                "PATCH", "/api/cosmos/config/youtube/channel", {},
+                {"id": "ytch_test", "content_niche": "Niche via id"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(update.call_args.args[0], "ytch_test")
+        self.assertEqual(update.call_args.args[1], {"content_niche": "Niche via id"})
+
+        status, payload = cosmos_api.handle(
+            "PATCH", "/api/cosmos/config/youtube/channel", {}, {"content_niche": "Missing id"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["code"], "channel_required")
+
+    def test_create_editorial_profile_activates_it(self):
+        created = dict(CHANNEL, id="ytch_new", name="Coffee Lab", content_niche="Home coffee")
+        with mock.patch.object(
+            cosmos_api.youtube_channels, "create_channel", return_value=created,
+        ) as create, mock.patch.object(
+            cosmos_api.cosmos_config, "set_active_channel",
+            return_value={"active_youtube_channel_id": "ytch_new"},
+        ) as activate:
+            status, payload = cosmos_api.handle(
+                "POST", "/api/cosmos/config/youtube/channel", {},
+                {"name": "Coffee Lab", "content_niche": "Home coffee"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["channel"]["id"], "ytch_new")
+        create.assert_called_once()
+        activate.assert_called_once_with("ytch_new")
 
     def test_unknown_route_and_method(self):
         status, payload = cosmos_api.handle("GET", "/api/cosmos/nope")

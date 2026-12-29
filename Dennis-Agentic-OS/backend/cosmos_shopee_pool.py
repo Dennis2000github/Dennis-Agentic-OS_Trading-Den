@@ -559,8 +559,12 @@ def _fetch_categories_via_chrome():
     if sync_playwright is None:
         _mark_chrome_unavailable("Playwright is not installed.")
         return [], ["Chrome unavailable (Playwright is not installed)."]
+    # User-facing request: never queue behind a running search (the shared
+    # browser session is serialized) — fall back honestly instead.
+    if not affiliate._browser_lock.acquire(blocking=False):
+        return [], ["The Shopee browser session is busy (a search is in flight) — retry in a moment."]
     try:
-        with affiliate._browser_lock:
+        try:
             with sync_playwright() as pw:
                 kwargs = affiliate._chrome_launch_kwargs(pw)
                 try:
@@ -582,6 +586,8 @@ def _fetch_categories_via_chrome():
                         context.close()
                     except Exception:  # noqa: BLE001
                         pass
+        finally:
+            affiliate._browser_lock.release()
     except Exception as exc:  # noqa: BLE001
         _mark_chrome_unavailable(exc)
         return [], ["Shopee category page failed: %s" % str(exc)[:200]]

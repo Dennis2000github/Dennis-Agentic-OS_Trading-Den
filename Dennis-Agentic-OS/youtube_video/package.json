@@ -1,0 +1,18 @@
+{
+  "name": "cosmos-youtube-video",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Vite + Three.js video production workspace for DENNIS Agent OS COSMOS YouTube Division / GENESIS",
+  "scripts": {
+    "dev": "vite --port 5173 --strictPort",
+    "build": "vite build",
+    "preview": "vite preview --port 4173"
+  },
+  "dependencies": {
+    "three": "0.160.0"
+  },
+  "devDependencies": {
+    "vite": "^5.4.11"
+  }
+}

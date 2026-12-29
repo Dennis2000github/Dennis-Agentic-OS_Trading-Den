@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -60,7 +61,18 @@ HTTP_TIMEOUT = 25
 MAX_PAYLOAD = 4 * 1024 * 1024
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,63}$")
 
+# Connected accounts are read on nearly every status/health call. The live
+# list is paginated over the network (~2-7s), so a short in-memory TTL with
+# single-flight locking keeps boots fast without showing stale forever.
+CONNECTIONS_CACHE_TTL = 60.0
+
 _detect_cache = {"at": 0.0, "data": None}
+_connections_cache = {"at": 0.0, "data": None}
+_connections_lock = threading.Lock()
+# Guards only the refresh-spawn flag; never held across network I/O, so
+# stale-while-revalidate callers return immediately even mid-refresh.
+_connections_refresh_lock = threading.Lock()
+_connections_refreshing = False
 
 
 class ComposioError(Exception):
@@ -142,6 +154,7 @@ def save_keys(consumer_key=None, api_key=None):
         raise ComposioError("Enter a consumer key (ck_...) or a project API key.", "key_missing")
     store["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     _write_store(store)
+    _invalidate_connections_cache()
     return public_keys()
 
 
@@ -151,6 +164,7 @@ def clear_keys():
             os.remove(STORE_FILE)
         except OSError as exc:
             raise ComposioError("Could not remove the stored keys: %s" % exc, "key_clear_failed", 500)
+    _invalidate_connections_cache()
     return public_keys()
 
 
@@ -490,6 +504,12 @@ def _live_connections():
     ]
 
 
+def _invalidate_connections_cache():
+    with _connections_lock:
+        _connections_cache["data"] = None
+        _connections_cache["at"] = 0.0
+
+
 def _cache_mangled(cache):
     """Older cache rows stringified category dicts. Detect and refetch once."""
     toolkits = cache.get("toolkits")
@@ -626,7 +646,9 @@ def toolkit(slug):
         result["tools"] = _live_tools(slug)
         result["source"] = "live"
         try:
-            result["connections"] = [c for c in _live_connections() if c["toolkit"] == slug]
+            result["connections"] = [
+                c for c in connections().get("connections") or [] if c["toolkit"] == slug
+            ]
         except ComposioError:
             result["connections"] = []
     except ComposioError as exc:
@@ -634,13 +656,74 @@ def toolkit(slug):
     return result
 
 
-def connections():
+def _connections_snapshot():
+    data = _connections_cache["data"]
+    if data is None:
+        return None
+    return [dict(row) for row in data]
+
+
+def _fetch_connections_locked():
+    """Fetch the live list while holding ``_connections_lock``."""
+    try:
+        live = _live_connections()
+    except ComposioError as exc:
+        stale = _connections_snapshot()
+        if stale is not None:
+            # Keep serving the last known accounts when the live read fails.
+            return {"connections": stale, "warning": str(exc)}
+        return {"connections": [], "warning": str(exc)}
+    _connections_cache["data"] = [dict(row) for row in live]
+    _connections_cache["at"] = time.time()
+    return {"connections": [dict(row) for row in live], "warning": ""}
+
+
+def _refresh_connections_async():
+    global _connections_refreshing
+    with _connections_refresh_lock:
+        if _connections_refreshing:
+            return
+        _connections_refreshing = True
+
+    def _bg():
+        global _connections_refreshing
+        try:
+            with _connections_lock:
+                if (_connections_cache["data"] is not None
+                        and (time.time() - _connections_cache["at"]) < CONNECTIONS_CACHE_TTL):
+                    return
+                _fetch_connections_locked()
+        except Exception:
+            pass
+        finally:
+            with _connections_refresh_lock:
+                _connections_refreshing = False
+
+    try:
+        threading.Thread(target=_bg, daemon=True, name="composio-connections-refresh").start()
+    except Exception:
+        with _connections_refresh_lock:
+            _connections_refreshing = False
+
+
+def connections(force=False):
     if not keys()["api"]:
         return {"connections": [], "warning": "Add a project API key to list connected accounts."}
-    try:
-        return {"connections": _live_connections(), "warning": ""}
-    except ComposioError as exc:
-        return {"connections": [], "warning": str(exc)}
+    cached = _connections_snapshot()
+    if not force and cached is not None:
+        if (time.time() - _connections_cache["at"]) < CONNECTIONS_CACHE_TTL:
+            return {"connections": cached, "warning": ""}
+        # Stale-while-revalidate: return the last known accounts instantly and
+        # refresh in the background instead of blocking every dashboard boot.
+        _refresh_connections_async()
+        return {"connections": cached, "warning": ""}
+    with _connections_lock:
+        # Single-flight: concurrent callers (registry, YouTube identity,
+        # adapter) wait for one live fetch instead of racing several pages.
+        if (not force and _connections_cache["data"] is not None
+                and (time.time() - _connections_cache["at"]) < CONNECTIONS_CACHE_TTL):
+            return {"connections": _connections_snapshot(), "warning": ""}
+        return _fetch_connections_locked()
 
 
 # ---------------------------------------------------------------------------
@@ -657,6 +740,7 @@ def remove_connection(account_id):
     if not keys()["api"]:
         raise ComposioError("Add a project API key to manage connected accounts.", "not_configured", 409)
     _http_json("/connected_accounts/%s" % account_id, method="DELETE")
+    _invalidate_connections_cache()
     return {"removed": account_id}
 
 
@@ -671,7 +755,7 @@ def purge_expired(statuses=("EXPIRED",)):
             "Only %s accounts can be purged; refusing %s."
             % ("/".join(PURGEABLE_STATUSES), ", ".join(sorted(unknown))),
             "status_not_purgeable")
-    accounts = _live_connections()
+    accounts = connections(force=True).get("connections") or []
     stale = [a for a in accounts if str(a.get("status") or "").upper() in wanted and a.get("id")]
     removed, failed = [], []
     for account in stale:
@@ -680,6 +764,8 @@ def purge_expired(statuses=("EXPIRED",)):
             removed.append({"id": account["id"], "toolkit": account.get("toolkit", "")})
         except ComposioError as exc:
             failed.append({"id": account["id"], "toolkit": account.get("toolkit", ""), "error": str(exc)})
+    if removed:
+        _invalidate_connections_cache()
     return {
         "removed": removed,
         "failed": failed,

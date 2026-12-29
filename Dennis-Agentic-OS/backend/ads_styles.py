@@ -1009,12 +1009,16 @@ def style_from_format(format_record):
 
 
 def resolve_style_or_format(reference):
-    """Resolve a style reference that may be a normal style id OR a
-    ``"format:<format_id>"`` reference produced by manual format selection."""
+    """Resolve a style reference that may be a normal style id, a
+    ``"format:<format_id>"`` reference, or a ``"skill:<slug>"`` reference to
+    a Vault skill created from a Format Library reference video."""
     reference = str(reference or "")
     if reference.startswith("format:"):
         fmt = video_formats.get_format(reference[len("format:"):])
         return style_from_format(fmt)
+    if reference.startswith("skill:") or reference.startswith("ads-reference-"):
+        from . import ads_references
+        return ads_references.skill_as_style(reference)
     return get_style(reference)
 
 

@@ -356,7 +356,13 @@
   // Data
   // ------------------------------------------------------------------
   function refresh() {
-    if (!state.initialized) return;
+    if (!state.initialized) {
+      // Lazy init: app.js calls MemoryGalaxy.refresh() when the view opens.
+      if (!$("memory-galaxy-view")) return;
+      state.initialized = true;
+      bind();
+      resize();
+    }
     api("/api/vault/graph").then(function (data) {
       var nodes = (data && data.nodes) || [];
       var links = (data && data.links) || [];
@@ -457,16 +463,4 @@
     },
   };
 
-  function ready(fn) {
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", fn);
-    else fn();
-  }
-
-  ready(function () {
-    if (!$("memory-galaxy-view")) return;
-    state.initialized = true;
-    bind();
-    resize();
-    refresh();
-  });
 })();
