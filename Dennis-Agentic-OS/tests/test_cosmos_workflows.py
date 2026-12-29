@@ -142,6 +142,36 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(payload["status"] if "status" in payload else "idea", "idea")
         self.assertIn(recommendation["id"], payload["notes"])
 
+    def test_fresh_youtube_recommendation_persists_ready_thumbnail(self):
+        channel = dict(CHANNEL, publishing={"thumbnail_mode": "strategist_style"})
+
+        def ready_thumbnail(item, snapshot, model, agent_id):
+            image = {
+                "status": "generated",
+                "url": "/api/studio/media/med_ready_topic",
+                "media_id": "med_ready_topic",
+            }
+            item["thumbnail_image"] = image
+            item["thumbnail_status"] = "generated"
+            item["image_url"] = image["url"]
+            item["thumbnail_strategy"] = {
+                "skill": "youtube-thumbnail-strategist",
+                "thumbnail_image": image,
+                "concepts": [{"id": "thc_1"}],
+            }
+            return item
+
+        with mock.patch.object(cosmos_config, "_resolve_channel", return_value=channel), \
+                mock.patch.object(engine, "_prepare_youtube_thumbnail", side_effect=ready_thumbnail):
+            execution = self._run("andromeda", "youtube", youtube_items()[:1], "Find one fresh topic")
+
+        self.assertEqual(len(execution["recommendation_ids"]), 1)
+        recommendation = store.get_recommendation(execution["recommendation_ids"][0])
+        payload = recommendation["payload"]
+        self.assertEqual(payload["thumbnail_status"], "generated")
+        self.assertEqual(payload["image_url"], "/api/studio/media/med_ready_topic")
+        self.assertEqual(payload["thumbnail_strategy"]["skill"], "youtube-thumbnail-strategist")
+
     def test_template_edit_does_not_rewrite_historical_execution(self):
         execution = self._run("andromeda", "ads", ads_items(), "Find dresses")
         original_name = store.get_execution(execution["id"])["config_snapshot"]["template"]["name"]

@@ -243,6 +243,16 @@ ok("the GENESIS view survives overview refreshes", () => {
   assert.strictEqual(state.activeAgent, "andromeda");
 });
 
+ok("an intelligence tab remains selected after a later overview merge", () => {
+  const state = Cosmos.emptyState();
+  Cosmos.setActiveAgent(state, "andromeda");
+  state.initialized = true;
+  Cosmos.mergeOverview(state, {
+    agents: [{ id: "andromeda", name: "ANDROMEDA" }]
+  });
+  assert.strictEqual(state.activeAgent, "andromeda");
+});
+
 ok("formatting and status helpers stay deterministic", () => {
   assert.strictEqual(Cosmos.formatDuration(850), "850 ms");
   assert.strictEqual(Cosmos.formatDuration(4200), "4.2 s");

@@ -46,7 +46,10 @@
     shopeeCategoriesLoading: false,
     authToken: null,
     authTokenPromise: null,
-    editorialSuggestion: null
+    editorialSuggestion: null,
+    // Monotonic tab-selection token. Background responses may finish in any
+    // order, but only the latest selected agent may complete its UI refresh.
+    agentSwitchSeq: 0
   };
 
   // Preset feedback templates: selecting one records why the card missed and
@@ -214,6 +217,10 @@
 
   function refresh(options) {
     var opts = options || {};
+    // Apply the deep-link agent only during the first load. Re-reading the
+    // hash on every overview refresh lets a stale GENESIS route win a newer
+    // tab click while the initial request is still in flight.
+    var initialLoad = !S.state.initialized;
     S.state.error = null;
     S.state.notice = null;
     S.state.loading = !S.state.initialized;
@@ -221,7 +228,7 @@
     loadLLMAgents(false); // Workspace agent registry for the division dropdowns
     return api("/api/cosmos/overview").then(function (overview) {
       C.mergeOverview(S.state, overview);
-      if (!opts.keepAgent) {
+      if (!opts.keepAgent && initialLoad) {
         var route = C.parseHash(window.location.hash);
         if (route.agent) C.setActiveAgent(S.state, route.agent);
       }
@@ -257,6 +264,7 @@
 
   function selectAgent(agentId) {
     var id = C.setActiveAgent(S.state, agentId);
+    var switchSeq = ++S.agentSwitchSeq;
     try {
       window.history.replaceState(null, "", C.hashForAgent(id));
     } catch (err) { /* hash is cosmetic */ }
@@ -272,14 +280,18 @@
       return;
     }
     loadAgent(id).catch(function (err) {
+      if (switchSeq !== S.agentSwitchSeq) return;
       S.state.error = err.message || String(err);
     }).then(function () {
+      if (switchSeq !== S.agentSwitchSeq || S.state.activeAgent !== id) return null;
       if (id === "quasar") {
         // QUASAR's YouTube domain hosts the migrated research workflows.
         return fetchResearch().catch(function () { /* shown as empty state */ });
       }
       return null;
-    }).then(render);
+    }).then(function () {
+      if (switchSeq === S.agentSwitchSeq) render();
+    });
   }
 
   function reloadCurrentAgent() {
@@ -667,23 +679,79 @@
     var active = C.activeTemplateId(state, division);
     var template = C.templateById(state, division, active);
     if (division === "youtube") {
-      // Clean editorial identity: profile + niche side by side, video style
-      // underneath, then the controls that switch or edit them.
+      // Switch Profile directly replaces the duplicate Editorial Profile field.
+      // Andromeda owns Thumbnail & Duration configuration; other COSMOS agents
+      // read those saved settings without editing them.
+      var isAndromeda = C.normalizeAgent(agent.id) === "andromeda";
       var profile = C.activeEditorialProfile(state);
       var style = template ? (template.video_style || "") : "";
+      var pub = (profile && profile.publishing) || {};
+      var preferredFormat = pub.preferred_format === "shorts" ? "shorts" : "longform";
+      var longformMin = Number(pub.default_duration_min || (template && template.default_duration_min) || 12);
+      var shortsSec = Number(pub.shorts_duration_sec || 60);
+      var durationPreset = preferredFormat === "shorts" ? (shortsSec + "s") : (longformMin + "m");
+      var durationLabel = preferredFormat === "shorts"
+        ? ("YouTube Shorts · " + shortsSec + "s")
+        : ("Longform · " + longformMin + " min");
+      var thumbMode = pub.thumbnail_mode || "strategist_style";
+      var styleLabel = style || "Selected Video Style";
+      var thumbLabels = {
+        strategist_style: "Thumbnail Strategist · " + styleLabel,
+        strategist_channel: "Thumbnail Strategist · Channel Style",
+        disabled: "Off (No auto-thumbnail)"
+      };
+      var thumbLabel = thumbLabels[thumbMode] || thumbLabels.strategist_style;
+      var shortsPresets = [15, 30, 45, 60];
+      var longformPresets = [5, 8, 10, 12, 15, 20, 30];
+      var hasCustomPreset = (preferredFormat === "shorts" && shortsPresets.indexOf(shortsSec) === -1) ||
+        (preferredFormat === "longform" && longformPresets.indexOf(longformMin) === -1);
+      var durationControl = isAndromeda
+        ? ('<label class="cosmos-field"><span>Duration</span><select data-cosmos-duration>' +
+            '<optgroup label="YouTube Shorts">' +
+            shortsPresets.map(function (sec) {
+              var val = sec + "s";
+              return '<option value="' + attr(val) + '"' + (durationPreset === val ? " selected" : "") + ">Shorts · " + sec + "s</option>";
+            }).join("") +
+            "</optgroup>" +
+            '<optgroup label="Longform">' +
+            longformPresets.map(function (min) {
+              var val = min + "m";
+              return '<option value="' + attr(val) + '"' + (durationPreset === val ? " selected" : "") + ">Longform · " + min + " min</option>";
+            }).join("") +
+            "</optgroup>" +
+            (hasCustomPreset ? '<option value="' + attr(durationPreset) + '" selected>' + esc(durationLabel) + "</option>" : "") +
+            "</select></label>")
+        : ('<label class="cosmos-field"><span>Duration</span><input value="' + attr(durationLabel) + '" readonly></label>');
+      var thumbControl = isAndromeda
+        ? ('<label class="cosmos-field"><span>Thumbnail</span><select data-cosmos-thumbnail>' +
+            '<option value="strategist_style"' + (thumbMode === "strategist_style" ? " selected" : "") + ">" + esc("Thumbnail Strategist · " + styleLabel) + "</option>" +
+            '<option value="strategist_channel"' + (thumbMode === "strategist_channel" ? " selected" : "") + ">Thumbnail Strategist · Channel Style</option>" +
+            '<option value="disabled"' + (thumbMode === "disabled" ? " selected" : "") + ">Off (No auto-thumbnail)</option>" +
+            "</select></label>")
+        : ('<label class="cosmos-field"><span>Thumbnail</span><input value="' + attr(thumbLabel) + '" readonly></label>');
+      var videoStyleControl = isAndromeda
+        ? ('<label class="cosmos-field"><span>Video Style</span><select data-cosmos-config="youtube">' +
+            templates.map(function (tpl) {
+              var selected = tpl.id === active ? " selected" : "";
+              return '<option value="' + attr(tpl.id) + '"' + selected + ">" + esc(tpl.video_style || tpl.name) + "</option>";
+            }).join("") + "</select></label>")
+        : ('<label class="cosmos-field"><span>Video Style</span><input value="' + attr(style || "Not set") + '" readonly></label>');
       return [
         '<section class="cosmos-config">',
-        '  <div class="cosmos-config-grid">',
-        '    <label class="cosmos-field"><span>Editorial Profile</span><input value="' + attr(profile ? profile.name : "") + '" readonly></label>',
-        '    <label class="cosmos-field"><span>Channel Niche</span><input value="' + attr(profile ? (profile.content_niche || "Not set") : "") + '" readonly></label>',
-        '    <label class="cosmos-field"><span>Video Style</span><input value="' + attr(style || "Not set") + '" readonly></label>',
-        "  </div>",
         '  <div class="cosmos-config-grid">',
         '    <label class="cosmos-field"><span>Switch profile</span><select data-cosmos-channel>' +
           (state.config.channels || []).map(function (channel) {
             var selected = channel.id === state.config.activeYoutubeChannelId ? " selected" : "";
             return '<option value="' + attr(channel.id) + '"' + selected + ">" + esc(channel.name) + "</option>";
           }).join("") + "</select></label>",
+        '    <label class="cosmos-field"><span>Channel Niche</span><input value="' + attr(profile ? (profile.content_niche || "Not set") : "") + '" readonly></label>',
+        "    " + videoStyleControl,
+        "  </div>",
+        '  <div class="cosmos-config-grid">',
+        "    " + durationControl,
+        "    " + thumbControl,
+        "  </div>",
+        '  <div class="cosmos-config-grid">',
         '    <button type="button" class="cosmos-btn is-ghost" data-cosmos-profile-new>New profile</button>' +
           (profile ? '<button type="button" class="cosmos-btn is-ghost" data-cosmos-profile-edit="' + attr(profile.id) + '">Edit profile</button>' : "") +
           '<button type="button" class="cosmos-btn is-ghost" data-cosmos-edit-template="youtube">Edit template</button>',
@@ -2037,34 +2105,98 @@
     });
   }
 
-  function draftRecommendation(recommendationId) {
-    api("/api/cosmos/recommendations/" + encodeURIComponent(recommendationId) + "/draft", { method: "POST" })
-      .then(function () {
-        S.state.notice = {
-          tone: "ok", title: "Shipped to GENESIS",
-          body: "The card left this board and entered the GENESIS production queue. An autonomous division refills it immediately."
-        };
-        toast("Drafted — shipped to GENESIS. Refilling the board…");
-        return reloadCurrentAgent();
-      })
-      .then(function () {
-        // Follow the immediate top-up: poll briefly so the owner sees the
-        // replacement card land without a manual refresh.
-        var agentId = S.state.activeAgent;
-        var division = null;
-        ["ads", "youtube"].forEach(function (part) {
-          if (C.divisionState(S.state, agentId, part).recommendations.some(function (item) {
-            return item.id === recommendationId;
-          })) division = part;
-        });
-        if (division && C.autonomyMode(S.state, agentId, division) === "autonomous") {
-          startTopupPoll();
-        }
-      })
-      .catch(function (err) {
-        S.state.notice = { tone: "warn", title: "Draft blocked", body: err.message || String(err) };
-        return reloadCurrentAgent();
+  function submitDraft(recommendationId, payload) {
+    return api("/api/cosmos/recommendations/" + encodeURIComponent(recommendationId) + "/draft", {
+      method: "POST",
+      body: payload || {}
+    }).then(function (data) {
+      var fmt = (data && data.format) || (payload && payload.format) || "";
+      var summary = fmt === "both"
+        ? "Longform & Short extracted and shipped to GENESIS for full video rendering."
+        : fmt === "shorts"
+          ? "Short extracted from topic content and shipped to GENESIS for rendering."
+          : "The card left this board and entered the GENESIS production queue. An autonomous division refills it immediately.";
+      S.state.notice = {
+        tone: "ok",
+        title: "Shipped to GENESIS",
+        body: summary
+      };
+      toast(fmt === "both" ? "Longform & Short shipped to GENESIS!" : "Drafted — rendering on GENESIS…");
+      return reloadCurrentAgent();
+    }).then(function () {
+      if (window.CosmosGenesis && window.CosmosGenesis.state && window.CosmosGenesis.state().overview) {
+        window.CosmosGenesis.refresh();
+      }
+      // Follow the immediate top-up: poll briefly so the owner sees the
+      // replacement card land without a manual refresh.
+      var agentId = S.state.activeAgent;
+      var division = null;
+      ["ads", "youtube"].forEach(function (part) {
+        if (C.divisionState(S.state, agentId, part).recommendations.some(function (item) {
+          return item.id === recommendationId;
+        })) division = part;
       });
+      if (division && C.autonomyMode(S.state, agentId, division) === "autonomous") {
+        startTopupPoll();
+      }
+    }).catch(function (err) {
+      S.state.notice = { tone: "warn", title: "Draft blocked", body: err.message || String(err) };
+      return reloadCurrentAgent();
+    });
+  }
+
+  function draftRecommendation(recommendationId) {
+    var card = findRecommendation(recommendationId);
+    if (!card || card.division !== "youtube") {
+      return submitDraft(recommendationId, {});
+    }
+    var profile = C.activeEditorialProfile(S.state) || {};
+    var pub = profile.publishing || {};
+    var template = C.templateById(S.state, "youtube", C.activeTemplateId(S.state, "youtube"));
+    var styleName = (template && (template.video_style || template.name)) || "Selected Video Style";
+    var longformMin = Number(pub.default_duration_min || (template && template.default_duration_min) || 12);
+    var shortsSec = Number(pub.shorts_duration_sec || 60);
+    var preferred = pub.preferred_format === "shorts" ? "shorts" : "longform";
+    var thumbMode = pub.thumbnail_mode || "strategist_style";
+    var body = [
+      '<p class="cosmos-modal-note">Choose how <b>' + esc(card.title || "this topic") + '</b> should ship to GENESIS. Thumbnail uses <b>youtube-thumbnail-strategist</b> synced to <b>' + esc(styleName) + '</b>.</p>',
+      '<div id="cosmos-modal-error" class="cosmos-error hidden"></div>',
+      '<div class="genesis-provider-picker" data-draft-format-picker>',
+      '  <label class="genesis-provider-option">',
+      '    <input type="radio" name="cosmos-draft-format" value="longform"' + (preferred === "longform" ? " checked" : "") + '>',
+      '    <span class="genesis-provider-copy"><b>Longform video</b><em>16:9 · ' + esc(longformMin) + ' min · Full SCRIBE script + thumbnail</em><small>Renders a complete longform video on GENESIS with 0–100% progress.</small></span>',
+      '  </label>',
+      '  <label class="genesis-provider-option">',
+      '    <input type="radio" name="cosmos-draft-format" value="shorts"' + (preferred === "shorts" ? " checked" : "") + '>',
+      '    <span class="genesis-provider-copy"><b>YouTube Short (extract from longform)</b><em>9:16 · ' + esc(shortsSec) + 's · Extracted hook &amp; core insight</em><small>Extracts a high-retention vertical Short from the topic\'s longform content.</small></span>',
+      '  </label>',
+      '  <label class="genesis-provider-option">',
+      '    <input type="radio" name="cosmos-draft-format" value="both">',
+      '    <span class="genesis-provider-copy"><b>Both (Longform + Short)</b><em>16:9 (' + esc(longformMin) + 'm) + 9:16 (' + esc(shortsSec) + 's)</em><small>Ships the full Longform video and extracts a companion Short from it — both render on GENESIS.</small></span>',
+      '  </label>',
+      '</div>',
+      '<div class="cosmos-field-row" style="margin-top:10px">',
+      '  <label class="cosmos-field"><span>Longform duration (min)</span><input type="number" min="1" max="120" data-draft-longform-min value="' + attr(longformMin) + '"></label>',
+      '  <label class="cosmos-field"><span>Short preset</span><select data-draft-shorts-sec>' +
+        [15, 30, 45, 60].map(function (sec) {
+          return '<option value="' + sec + '"' + (shortsSec === sec ? " selected" : "") + ">" + sec + "s</option>";
+        }).join("") +
+        "</select></label>",
+      "</div>"
+    ].join("\n");
+    openModal("Draft to GENESIS", body, "Draft & Render", function () {
+      var host = $("cosmos-modal-body");
+      var picked = host.querySelector('input[name="cosmos-draft-format"]:checked');
+      var format = picked ? picked.value : "longform";
+      var minEl = host.querySelector("[data-draft-longform-min]");
+      var secEl = host.querySelector("[data-draft-shorts-sec]");
+      return submitDraft(recommendationId, {
+        format: format,
+        duration_min: minEl ? Number(minEl.value || longformMin) : longformMin,
+        duration_sec: secEl ? Number(secEl.value || shortsSec) : shortsSec,
+        thumbnail_mode: thumbMode
+      });
+    });
   }
 
   function startTopupPoll() {
@@ -2212,6 +2344,23 @@
     });
   }
 
+  function saveYoutubeProductionConfig(patch) {
+    api("/api/cosmos/config/youtube/production", {
+      method: "POST", body: patch || {}
+    }).then(function (data) {
+      if (data && data.channel) {
+        S.state.config.channels = (S.state.config.channels || []).map(function (ch) {
+          return ch.id === data.channel.id ? data.channel : ch;
+        });
+      }
+      toast("Andromeda YouTube config saved.");
+      render();
+    }).catch(function (err) {
+      S.state.error = err.message || String(err);
+      render();
+    });
+  }
+
   function setActiveChannel(channelId) {
     api("/api/cosmos/config/active", {
       method: "POST", body: { channel_id: channelId }
@@ -2254,6 +2403,12 @@
         var configSelect = event.target.getAttribute("data-cosmos-config");
         if (configSelect) return setActiveTemplate(configSelect, event.target.value);
         if (event.target.hasAttribute("data-cosmos-channel")) return setActiveChannel(event.target.value);
+        if (event.target.hasAttribute("data-cosmos-duration")) {
+          return saveYoutubeProductionConfig({ duration_preset: event.target.value });
+        }
+        if (event.target.hasAttribute("data-cosmos-thumbnail")) {
+          return saveYoutubeProductionConfig({ thumbnail_mode: event.target.value });
+        }
         // Product category filter (agent-recommended candidate cards).
         if (event.target.id === "cosmos-craft-candcat") {
           S.candidateCategory = event.target.value || "";

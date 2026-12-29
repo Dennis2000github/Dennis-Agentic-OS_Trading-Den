@@ -34,6 +34,8 @@
     busy: {},
     overview: null,
     engine: null,
+    // Division filter: "all" (default, mixed newest first) | "ads" | "youtube"
+    divisionFilter: "all",
     // Publish calendar: 0 = this month, -1 = one month back, …
     calOffset: 0,
     dragId: null,
@@ -164,15 +166,73 @@
     return renders.filter(function (render) { return render.project_id === projectId; })[0] || null;
   }
 
-  function shippedProjects() {
-    // Every topic handed to GENESIS: active production projects, oldest
-    // last. Archived projects are never listed.
-    var projects = (S.overview && S.overview.projects) || [];
-    return projects.filter(function (project) {
+  function productionItems() {
+    // Mix active YouTube drafts (0-70% scripting + thumbnail) and GENESIS
+    // production projects (Ads + YouTube, 70-100% / 0-100% rendering),
+    // sorted newest on top first.
+    var projects = ((S.overview && S.overview.projects) || []).filter(function (project) {
       return project && !project.archived && project.status !== "archived";
-    }).sort(function (a, b) {
-      return String(b.updated_iso || b.created_iso || "").localeCompare(String(a.updated_iso || a.created_iso || ""));
     });
+    var claimedTopicIds = {};
+    projects.forEach(function (project) {
+      var src = project.source || {};
+      var prov = project.provenance || {};
+      if (src.topic_id) claimedTopicIds[src.topic_id] = true;
+      if (prov.topic_id) claimedTopicIds[prov.topic_id] = true;
+      if (src.kind === "youtube_topic" && src.id) claimedTopicIds[src.id] = true;
+    });
+    var items = projects.map(function (project) {
+      return {
+        kind: "project",
+        id: project.id,
+        division: project.division === "ads" ? "ads" : "youtube",
+        title: project.title || "Untitled",
+        sortIso: project.updated_iso || project.created_iso || "",
+        project: project
+      };
+    });
+    var drafts = (S.overview && S.overview.drafts) || [];
+    drafts.forEach(function (draft) {
+      if (!draft || !draft.id || claimedTopicIds[draft.id]) return;
+      items.push({
+        kind: "draft",
+        id: draft.id,
+        division: draft.division === "ads" ? "ads" : "youtube",
+        title: draft.title || "Untitled",
+        sortIso: draft.updated_iso || draft.created_iso || "",
+        draft: draft
+      });
+    });
+    items.sort(function (a, b) {
+      return String(b.sortIso || "").localeCompare(String(a.sortIso || ""));
+    });
+    return items;
+  }
+
+  function combinedProgressForProject(project, activeRender, latestRender) {
+    var isYoutube = project.division !== "ads";
+    if (activeRender) {
+      var raw = Math.max(0, Math.min(100, Number(activeRender.progress_percent || 0)));
+      var pct = isYoutube ? Math.min(99, 70 + Math.round(raw * 0.30)) : raw;
+      return {
+        active: true,
+        percent: pct,
+        label: "Rendering " + pct + "%",
+        error: false
+      };
+    }
+    if (projectRendered(project)) {
+      return { active: false, percent: 100, label: "Complete 100%", error: false, done: true };
+    }
+    if (latestRender && latestRender.status === "failed") {
+      var msg = (latestRender.error && (latestRender.error.message || latestRender.error.code)) || "Render failed";
+      return { active: false, percent: isYoutube ? 70 : 0, label: msg, error: true };
+    }
+    if (project.status === "failed") {
+      return { active: false, percent: isYoutube ? 70 : 0, label: "Render failed", error: true };
+    }
+    var basePct = isYoutube ? 70 : 0;
+    return { active: true, percent: basePct, label: "Rendering " + basePct + "%", error: false };
   }
 
   function thumbnailId(project) {
@@ -253,18 +313,68 @@
       "</b></div></div>";
   }
 
-  // -- Left: shipped topics ------------------------------------------------
+  // -- Left: shipped topics & videos (Ads + YouTube, mixed newest first) ---
   function topicsPanel() {
-    var projects = shippedProjects();
+    var allItems = productionItems();
+    var adsCount = allItems.filter(function (it) { return it.division === "ads"; }).length;
+    var ytCount = allItems.filter(function (it) { return it.division === "youtube"; }).length;
+    var filter = S.divisionFilter || "all";
+    var visible = filter === "all"
+      ? allItems
+      : allItems.filter(function (it) { return it.division === filter; });
     return [
       '<div class="genesis-overview-left">',
       '  <section class="genesis-panel genesis-topics-panel">',
-      '    <h3>Shipped topics <span class="genesis-count">' + esc(projects.length) + "</span></h3>",
-      projects.length
-        ? '<div class="genesis-topic-list">' + projects.map(topicCard).join("") + "</div>"
-        : '<p class="genesis-overview-empty">No topics in production yet.</p>',
+      '    <div class="genesis-topics-head">',
+      '      <h3>Production videos <span class="genesis-count">' + esc(visible.length) + "</span></h3>",
+      '      <div class="genesis-chips" role="tablist" aria-label="Filter by division">',
+      '        <button type="button" class="genesis-chip' + (filter === "all" ? " is-active" : "") + '" data-cg-div="all">All (' + esc(allItems.length) + ")</button>",
+      '        <button type="button" class="genesis-chip' + (filter === "ads" ? " is-active" : "") + '" data-cg-div="ads">Ads (' + esc(adsCount) + ")</button>",
+      '        <button type="button" class="genesis-chip' + (filter === "youtube" ? " is-active" : "") + '" data-cg-div="youtube">YouTube (' + esc(ytCount) + ")</button>",
+      "      </div>",
+      "    </div>",
+      visible.length
+        ? '<div class="genesis-topic-list">' + visible.map(renderProductionCard).join("") + "</div>"
+        : '<p class="genesis-overview-empty">No videos in this division yet.</p>',
       "  </section>",
       "</div>"
+    ].join("\n");
+  }
+
+  function renderProductionCard(item) {
+    if (item.kind === "draft") return draftCard(item.draft);
+    return topicCard(item.project);
+  }
+
+  function draftCard(draft) {
+    var prog = draft.progress || {};
+    var pct = Math.max(0, Math.min(70, Number(prog.percent || 0)));
+    var isErr = !!prog.error;
+    var status = (draft.script_generation && draft.script_generation.status) || "queued";
+    var active = !isErr && (status === "queued" || status === "running");
+    var isShort = draft.format === "shorts";
+    var frame = draft.thumbnail_url
+      ? '<img class="genesis-topic-thumb" src="' + attr(draft.thumbnail_url + (S.token && draft.thumbnail_url.indexOf("token=") === -1 ? "?token=" + encodeURIComponent(S.token) : "")) + '" alt="' + esc(draft.title || "topic") + ' thumbnail">'
+      : '<span class="genesis-topic-placeholder">' + esc(String(draft.title || "?").trim().charAt(0).toUpperCase()) + "</span>";
+    var divBadge = '<span class="genesis-division is-youtube">YouTube</span>' +
+      (isShort ? '<span class="genesis-division is-short">Short</span>' : "");
+    var liveText = isErr ? "Failed" : ("Scripting " + pct + "%");
+    return [
+      '<article class="genesis-topic-card' + (active ? " is-rendering" : "") + '" data-cg-draft="' + attr(draft.id) + '">',
+      '  <div class="genesis-topic-frame">' + frame +
+        '<div class="genesis-topic-progress"><span style="width:' + esc(pct) + '%"></span></div>' +
+        '<span class="genesis-topic-live' + (isErr ? " is-error" : "") + '">' + esc(liveText) + "</span>" +
+        "</div>",
+      '  <div class="genesis-topic-badges">' + divBadge +
+        (draft.duration_sec && isShort ? '<span class="genesis-topic-dur">' + esc(draft.duration_sec) + "s</span>"
+          : (draft.duration_min ? '<span class="genesis-topic-dur">' + esc(draft.duration_min) + "m</span>" : "")) +
+        "</div>",
+      '  <div class="genesis-topic-title">' + esc(draft.title || "Untitled") + "</div>",
+      '  <div class="genesis-progress' + (isErr ? " is-error" : "") + '">',
+      '    <div class="genesis-progress-track"><i style="width:' + esc(pct) + '%"></i></div>',
+      '    <span class="genesis-progress-label">' + esc(prog.detail || ("Progress " + pct + "%")) + "</span>",
+      "  </div>",
+      "</article>"
     ].join("\n");
   }
 
@@ -272,8 +382,13 @@
     var rendering = activeRenderFor(project.id);
     var rendered = projectRendered(project);
     var thumbId = thumbnailId(project);
-    var render = rendering || latestRenderFor(project.id) || {};
-    var classes = "genesis-topic-card" + (rendering ? " is-rendering" : "") + (rendered ? " is-rendered" : "");
+    var latest = latestRenderFor(project.id);
+    var prog = combinedProgressForProject(project, rendering, latest);
+    var division = project.division === "ads" ? "ads" : "youtube";
+    var src = project.source || {};
+    var snap = src.config_snapshot || {};
+    var isShort = division === "youtube" && (src.format === "shorts" || snap.format === "shorts" || ((project.settings || {}).aspect_ratio === "9:16"));
+    var classes = "genesis-topic-card" + (prog.active ? " is-rendering" : "") + (rendered ? " is-rendered" : "");
     var frame;
     if (thumbId) {
       frame = '<img class="genesis-topic-thumb" src="' + attr(mediaUrl(thumbId)) + '" alt="' + esc(project.title || "topic") + ' thumbnail">';
@@ -284,16 +399,23 @@
     } else {
       frame = '<span class="genesis-topic-placeholder">' + esc(String(project.title || "?").trim().charAt(0).toUpperCase()) + "</span>";
     }
-    var progress = rendering
-      ? '<div class="genesis-topic-progress"><span style="width:' + esc(render.progress_percent || 0) + '%"></span></div>'
-      : "";
+    var divBadge = '<span class="genesis-division is-' + attr(division) + '">' + (division === "ads" ? "Ads" : "YouTube") + "</span>" +
+      (isShort ? '<span class="genesis-division is-short">Short</span>' : "");
+    var progressBar = '<div class="genesis-topic-progress"><span style="width:' + esc(prog.percent) + '%"></span></div>';
     return [
       '<article class="' + classes + '" data-cg-topic="' + attr(project.id) + '"' +
         (rendered ? ' draggable="true" data-cg-drag="1" title="Drag onto a calendar day to schedule publishing"' : "") + ">",
-      '  <div class="genesis-topic-frame">' + frame + progress +
-        (rendering ? '<span class="genesis-topic-live">Rendering ' + esc(render.progress_percent || 0) + "%</span>" : "") +
+      '  <div class="genesis-topic-frame">' + frame + progressBar +
+        (prog.active
+          ? '<span class="genesis-topic-live">Rendering ' + esc(prog.percent) + "%</span>"
+          : (rendered ? '<span class="genesis-topic-live is-done">100% Ready</span>' : "")) +
         "</div>",
+      '  <div class="genesis-topic-badges">' + divBadge + "</div>",
       '  <div class="genesis-topic-title">' + esc(project.title || "Untitled") + "</div>",
+      '  <div class="genesis-progress' + (prog.done ? " is-done" : (prog.error ? " is-error" : "")) + '">',
+      '    <div class="genesis-progress-track"><i style="width:' + esc(prog.percent) + '%"></i></div>',
+      '    <span class="genesis-progress-label">' + esc(prog.label) + " (" + esc(prog.percent) + "%)</span>",
+      "  </div>",
       '  <div class="genesis-topic-actions">',
       rendering
         ? '    <button type="button" class="cosmos-btn is-ghost" data-cg-cancel="' + attr(rendering.id) + '">Cancel</button>'
@@ -301,7 +423,7 @@
       '    <button type="button" class="cosmos-btn is-ghost" data-cg-refine="' + attr(project.id) + '">Refine</button>',
       "  </div>",
       "</article>"
-    ].join("\n");
+    ].filter(Boolean).join("\n");
   }
 
   // -- Right: the publish calendar -----------------------------------------
@@ -579,6 +701,8 @@
     host.addEventListener("click", function (event) {
       var button = event.target.closest("button");
       if (!button) return;
+      var divFilter = button.getAttribute("data-cg-div");
+      if (divFilter) { S.divisionFilter = divFilter; repaint(); return; }
       var cal = button.getAttribute("data-cg-cal");
       if (cal) { S.calOffset += Number(cal); repaint(); return; }
       var deleteId = button.getAttribute("data-cg-delete");
@@ -634,8 +758,13 @@
         if (!data) return;
         var active = (data.renders || []).some(function (render) {
           return RENDER_ACTIVE_STATUSES.indexOf(render.status) !== -1;
+        }) || (data.projects || []).some(function (project) {
+          return project && !project.archived && project.status === "in_production" && !project.media_id;
         }) || (data.publications || []).some(function (publication) {
           return publication.status === "publishing";
+        }) || (data.drafts || []).some(function (draft) {
+          var st = (draft.script_generation || {}).status;
+          return st === "queued" || st === "running";
         });
         if (active) refresh();
       }, 4000);

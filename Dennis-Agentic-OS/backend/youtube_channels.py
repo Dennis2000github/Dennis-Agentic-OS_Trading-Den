@@ -506,8 +506,19 @@ def clean_content_cycle(value):
     return cleaned if isinstance(cleaned, dict) else {}
 
 
-def _clean_publishing(value):
-    base = {"schedule": ["mon", "wed", "fri"], "videos_per_week": 3, "default_duration_min": 12}
+def _clean_publishing(value, existing=None):
+    base = {
+        "schedule": ["mon", "wed", "fri"],
+        "videos_per_week": 3,
+        "default_duration_min": 12,
+        "shorts_duration_sec": 60,
+        "preferred_format": "longform",
+        "thumbnail_mode": "strategist_style",
+    }
+    if isinstance(existing, dict):
+        for k, v in existing.items():
+            if v is not None:
+                base[k] = v
     if value is None:
         return base
     if not isinstance(value, dict):
@@ -522,9 +533,25 @@ def _clean_publishing(value):
     for key in ("videos_per_week", "default_duration_min", "duration_range_min", "duration_range_max"):
         if value.get(key) is not None:
             try:
-                base[key] = max(1, min(60, int(value.get(key))))
+                limit = 120 if key == "default_duration_min" else 60
+                base[key] = max(1, min(limit, int(value.get(key))))
             except (TypeError, ValueError):
                 raise ChannelError("invalid_channel", "%s must be a number." % key)
+    if value.get("shorts_duration_sec") is not None:
+        try:
+            base["shorts_duration_sec"] = max(5, min(180, int(value.get("shorts_duration_sec"))))
+        except (TypeError, ValueError):
+            raise ChannelError("invalid_channel", "shorts_duration_sec must be a number.")
+    if value.get("preferred_format") is not None:
+        fmt = str(value.get("preferred_format") or "").strip().lower()
+        if fmt not in ("longform", "shorts"):
+            raise ChannelError("invalid_channel", "preferred_format must be longform or shorts.")
+        base["preferred_format"] = fmt
+    if value.get("thumbnail_mode") is not None:
+        mode = str(value.get("thumbnail_mode") or "").strip().lower()
+        if mode not in ("strategist_style", "strategist_channel", "disabled"):
+            raise ChannelError("invalid_channel", "thumbnail_mode must be strategist_style, strategist_channel, or disabled.")
+        base["thumbnail_mode"] = mode
     return base
 
 
@@ -552,7 +579,7 @@ def update_channel(channel_id, patch):
         if "content_cycle" in patch:
             channel["content_cycle"] = clean_content_cycle(patch.get("content_cycle"))
         if "publishing" in patch:
-            channel["publishing"] = _clean_publishing(patch.get("publishing"))
+            channel["publishing"] = _clean_publishing(patch.get("publishing"), existing=channel.get("publishing"))
         if "archived" in patch:
             channel["archived"] = common.clean_bool(patch.get("archived"))
         stamp = common.now()

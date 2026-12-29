@@ -620,6 +620,59 @@ def update_youtube_channel(channel_id, patch):
         raise common.CosmosError(exc.code, exc.message, exc.status)
 
 
+SHORTS_DURATION_PRESETS_SEC = (15, 30, 45, 60)
+LONGFORM_DURATION_PRESETS_MIN = (5, 8, 10, 12, 15, 20, 30)
+THUMBNAIL_MODES = ("strategist_style", "strategist_channel", "disabled")
+
+
+def set_youtube_production_config(payload, channel_id=None):
+    """Update Andromeda's YouTube duration + thumbnail strategist configuration."""
+    if not isinstance(payload, dict):
+        raise common.CosmosError("invalid_config", "Production config payload must be a JSON object.", 400)
+    channel = _resolve_channel(channel_id)
+    publishing = dict(channel.get("publishing") or {})
+    preset = str(payload.get("duration_preset") or "").strip().lower()
+    if preset:
+        if preset.endswith("s") and preset[:-1].isdigit():
+            sec = common.clamp_int(int(preset[:-1]), 5, 180, 60)
+            publishing["shorts_duration_sec"] = sec
+            publishing["preferred_format"] = "shorts"
+        elif preset.endswith("m") and preset[:-1].isdigit():
+            mins = common.clamp_int(int(preset[:-1]), 1, 120, 12)
+            publishing["default_duration_min"] = mins
+            publishing["preferred_format"] = "longform"
+        else:
+            raise common.CosmosError("invalid_duration", "Unsupported duration preset '%s'." % preset, 400)
+    if payload.get("shorts_duration_sec") is not None:
+        publishing["shorts_duration_sec"] = common.clamp_int(payload.get("shorts_duration_sec"), 5, 180, 60)
+    if payload.get("default_duration_min") is not None:
+        publishing["default_duration_min"] = common.clamp_int(payload.get("default_duration_min"), 1, 120, 12)
+    if payload.get("preferred_format") in ("longform", "shorts"):
+        publishing["preferred_format"] = payload["preferred_format"]
+    if payload.get("thumbnail_mode") is not None:
+        mode = str(payload.get("thumbnail_mode") or "").strip().lower()
+        if mode not in THUMBNAIL_MODES:
+            raise common.CosmosError("invalid_thumbnail_mode", "Unknown thumbnail mode.", 400)
+        publishing["thumbnail_mode"] = mode
+
+    updated = update_youtube_channel(channel["id"], {"publishing": publishing})
+    # Keep the active YouTube template's default_duration_min aligned when longform changes.
+    if publishing.get("default_duration_min") and publishing.get("preferred_format") == "longform":
+        with common.acquire():
+            data = _load_config()
+            active_id = data.get("active_youtube_template_id")
+            tpl = _find_template(data, "youtube", active_id) if active_id else None
+            if tpl:
+                tpl["default_duration_min"] = publishing["default_duration_min"]
+                data["updated_at"] = common.now()
+                data["updated_iso"] = common.iso()
+                common.write_json(common.CONFIG_FILE, data)
+    return {
+        "channel": updated,
+        "publishing": updated.get("publishing") or publishing,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Ads platform registration
 # ---------------------------------------------------------------------------

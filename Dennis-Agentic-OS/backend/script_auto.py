@@ -108,29 +108,45 @@ def _run_item(item):
     def _progress(stage_id, stages_done, stages_total):
         total = int(stages_total or 0)
         done = int(stages_done or 0)
-        percent = 5 + int(65 * done / total) if total else 5
+        percent = 10 + int(60 * done / total) if total else 10
         _set_status(channel_id, topic_id, {
             "progress": {
                 "stage_id": stage_id,
                 "stages_done": done,
                 "stages_total": total,
-                "percent": max(5, min(70, percent)),
+                "percent": max(10, min(70, percent)),
             },
+        })
+
+    def _thumbnail_ready(strategy):
+        img = (strategy or {}).get("thumbnail_image") or {}
+        _set_status(channel_id, topic_id, {
+            "thumbnail_status": img.get("status"),
+            "thumbnail_url": img.get("url"),
+            "progress": {"stage_id": "thumbnail", "stages_done": 1, "stages_total": 16, "percent": 10},
         })
 
     try:
         result = youtube_script_projects.generate_script_project(
             topic_id, PROVIDER_ID, channel_id=channel_id,
-            style_skill_id=style_skill_id, progress_hook=_progress,
+            style_skill_id=style_skill_id,
+            target_duration_min=(topic or {}).get("target_duration_min"),
+            target_duration_sec=(topic or {}).get("target_duration_sec"),
+            target_format=(topic or {}).get("format"),
+            thumbnail_mode=(topic or {}).get("thumbnail_mode"),
+            progress_hook=_progress,
+            thumbnail_hook=_thumbnail_ready,
         )
         script = result.get("script") or {}
         strategy = result.get("thumbnail_strategy") or {}
         # The finished package is shifted straight into the GENESIS production
-        # queue with its generated thumbnail — no manual handoff needed.
+        # queue with its generated thumbnail and starts rendering automatically.
         genesis_project_id = None
+        render_id = None
         handoff_error = None
         try:
             from . import genesis
+            from . import genesis_render
 
             project = genesis.create_project({
                 "source_kind": "youtube_topic",
@@ -139,6 +155,17 @@ def _run_item(item):
                 "auto_started": True,
             })
             genesis_project_id = project.get("id")
+            avail = genesis_render.availability()
+            scenes = project.get("scenes") or []
+            ready_to_render = bool(avail.get("available")) and (
+                bool(avail.get("runner")) or all(s.get("media_id") for s in scenes)
+            )
+            if ready_to_render:
+                try:
+                    render = genesis_render.create_render(project)
+                    render_id = render.get("id")
+                except Exception:
+                    pass  # render errors surface on the project/render record
         except Exception as exc:
             # Handoff problems never undo the completed script; they surface
             # on the topic so the owner can start production manually.
@@ -149,6 +176,7 @@ def _run_item(item):
             "script_id": script.get("id"),
             "project_id": (result.get("project") or {}).get("id"),
             "genesis_project_id": genesis_project_id,
+            "render_id": render_id,
             "handoff_error": handoff_error,
             "model": ((script.get("generation") or {}).get("model")),
             "style_skill_id": ((script.get("generation") or {}).get("style_skill_id")),

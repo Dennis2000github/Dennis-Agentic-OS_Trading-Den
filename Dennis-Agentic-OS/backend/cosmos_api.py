@@ -522,7 +522,11 @@ def _post(parts, body, query):
         recommendation_id = parts[1]
         action = parts[2]
         if action == "draft":
-            result = cosmos_backlog.draft(recommendation_id, style_skill_id=body.get("style_skill_id"))
+            draft_kwargs = {"style_skill_id": body.get("style_skill_id")}
+            for field in ("format", "duration_min", "duration_sec", "thumbnail_mode"):
+                if field in body and body.get(field) is not None:
+                    draft_kwargs[field] = body.get(field)
+            result = cosmos_backlog.draft(recommendation_id, **draft_kwargs)
             recommendation = result.get("recommendation") or {}
             # Keep the autonomous five-card board full: the moment a card is
             # drafted away, an autonomous division refills itself.
@@ -603,6 +607,9 @@ def _post(parts, body, query):
         if body.get("set_active", True):
             cosmos_config.set_active_channel(channel["id"])
         return 200, {"channel": channel}
+
+    if parts and parts[0] == "config" and len(parts) == 3 and parts[1] == "youtube" and parts[2] == "production":
+        return 200, cosmos_config.set_youtube_production_config(body, channel_id=body.get("channel_id"))
 
     if parts and parts[0] == "backlog" and len(parts) >= 2 and parts[1] == "ads":
         if len(parts) == 2:

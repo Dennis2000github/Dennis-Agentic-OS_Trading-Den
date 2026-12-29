@@ -498,6 +498,8 @@ def _youtube_draft_rows():
                 continue
             if ("youtube_topic", topic_id) in active_keys or ("topic_id", topic_id) in active_keys:
                 continue
+            preview_image = ((topic.get("thumbnail_strategy") or {}).get("thumbnail_image") or {})
+            generation = topic.get("script_generation") or {}
             rows.append({
                 "id": topic_id,
                 "division": "youtube",
@@ -518,10 +520,18 @@ def _youtube_draft_rows():
                 "notes": topic.get("notes"),
                 "score": topic.get("score"),
                 "script_id": topic.get("script_id"),
-                "script_generation": topic.get("script_generation") or {},
+                "script_generation": generation,
                 # Card render inputs: target duration (channel default) and
                 # the chosen video-style skill for this topic.
-                "duration_min": ((channel.get("publishing") or {}).get("default_duration_min")),
+                "format": topic.get("format") or "longform",
+                "duration_min": topic.get("target_duration_min") or ((channel.get("publishing") or {}).get("default_duration_min")),
+                "duration_sec": topic.get("target_duration_sec") or ((channel.get("publishing") or {}).get("shorts_duration_sec")),
+                "parent_topic_id": topic.get("parent_topic_id"),
+                # Discovery thumbnails are available before SCRIBE starts. The
+                # script-generation fields take precedence once the worker has
+                # reported its final image.
+                "thumbnail_url": generation.get("thumbnail_url") or preview_image.get("url"),
+                "thumbnail_status": generation.get("thumbnail_status") or preview_image.get("status"),
                 "style_skill_id": topic.get("style_skill_id") or channel.get("style_template_id") or None,
                 "style_name": _style_name(topic.get("style_skill_id") or channel.get("style_template_id")),
                 "progress": _script_progress(topic.get("script_generation") or {}),
@@ -856,6 +866,9 @@ def _source_youtube_topic(topic_id, channel_id=None):
         channel = youtube_channels.get_channel(channel_id)
     except Exception:
         channel = None
+    topic_format = "shorts" if str(topic.get("format") or "").strip().lower() == "shorts" else "longform"
+    duration_min = topic.get("target_duration_min") or ((channel.get("publishing") or {}).get("default_duration_min") if channel else None)
+    duration_sec = topic.get("target_duration_sec") or ((channel.get("publishing") or {}).get("shorts_duration_sec") if channel else None)
     snapshot = None
     if channel:
         snapshot = {
@@ -865,11 +878,15 @@ def _source_youtube_topic(topic_id, channel_id=None):
             "pillars": channel.get("pillars"),
             "publishing": channel.get("publishing"),
             # Render inputs that follow the profile/topic into production:
-            # the chosen video-style skill, the narration voice and the
-            # target duration (channel default, minutes).
+            # the chosen video-style skill, the narration voice, format and
+            # target duration.
             "style_skill_id": topic.get("style_skill_id") or channel.get("style_template_id") or None,
             "voice": channel.get("default_voice") or None,
-            "duration_min": ((channel.get("publishing") or {}).get("default_duration_min")),
+            "format": topic_format,
+            "video_format": "9:16" if topic_format == "shorts" else "16:9",
+            "target_platforms": ["youtube_shorts"] if topic_format == "shorts" else ["youtube"],
+            "duration_min": duration_min,
+            "duration_sec": duration_sec,
         }
     return {
         "record": topic,
@@ -882,6 +899,8 @@ def _source_youtube_topic(topic_id, channel_id=None):
             "channel_id": channel_id,
             "channel_title": (channel or {}).get("name") or (channel or {}).get("title"),
             "style_skill_id": topic.get("style_skill_id") or None,
+            "format": topic_format,
+            "parent_topic_id": topic.get("parent_topic_id"),
             "brief_id": None,
             "studio_project_id": topic.get("project_id"),
             "topic_id": topic.get("id"),
@@ -1122,6 +1141,7 @@ def create_project(payload):
     metadata = _clean_metadata(payload.get("publishing_metadata"), {
         "title": title,
         "description": description,
+        "thumbnail_media_id": source.get("thumbnail_media_id"),
         "sponsored": bool(payload.get("sponsored") or (division == "ads")),
         "affiliate_url": affiliate_url,
     })

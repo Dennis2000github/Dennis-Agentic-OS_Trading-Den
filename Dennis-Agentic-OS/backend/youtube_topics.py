@@ -123,6 +123,16 @@ def _clean_status(value):
     return status
 
 
+def _clamp_int(value, minimum, maximum):
+    if value in (None, ""):
+        return None
+    try:
+        num = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return max(minimum, min(maximum, num))
+
+
 def _style_skill_ids():
     """The 16 verified video-style skill ids (canonical registry)."""
     try:
@@ -198,6 +208,20 @@ def create_topic(channel_id, payload, force=False):
         # Video style chosen for THIS topic at draft time (one of the 16
         # verified video-style skills). None inherits the profile default.
         "style_skill_id": _clean_style_skill(payload.get("style_skill_id")),
+        "format": "shorts" if str(payload.get("format") or "").strip().lower() == "shorts" else "longform",
+        "target_duration_min": _clamp_int(payload.get("target_duration_min"), 1, 120),
+        "target_duration_sec": _clamp_int(payload.get("target_duration_sec"), 5, 7200),
+        "parent_topic_id": common.clean_text(payload.get("parent_topic_id"), "Parent topic", 64) or None,
+        "thumbnail_mode": (
+            str(payload.get("thumbnail_mode")).strip().lower()
+            if str(payload.get("thumbnail_mode") or "").strip().lower()
+            in ("strategist_style", "strategist_channel", "disabled")
+            else None
+        ),
+        # COSMOS topic discovery may provide a completed thumbnail package.
+        # Manual topics leave this empty and follow the normal auto-script
+        # generation path.
+        "thumbnail_strategy": common.public(payload.get("thumbnail_strategy")) if isinstance(payload.get("thumbnail_strategy"), dict) else None,
         "validation_id": validation_id,
         "validation_subject": (validation.get("subject") if validation else None),
         "script_id": None,
@@ -235,7 +259,7 @@ def create_topic(channel_id, payload, force=False):
 _SCRIPT_GENERATION_FIELDS = (
     "status", "queued_iso", "started_iso", "completed_iso", "failed_iso",
     "source", "provider", "script_id", "project_id", "genesis_project_id",
-    "handoff_error", "model",
+    "render_id", "handoff_error", "model",
     "thumbnail_status", "thumbnail_url", "error",
 )
 

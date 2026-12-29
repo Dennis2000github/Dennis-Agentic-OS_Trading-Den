@@ -2285,6 +2285,22 @@ video[data-adsflow-ref-video]:-webkit-full-screen {
 /* ======================================================================
    GENESIS Overview · shipped-topic cards + publish calendar
    ====================================================================== */
+.genesis-topics-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex-wrap: wrap; margin-bottom: 10px;
+}
+.genesis-topics-head h3 { margin: 0; }
+.genesis-topic-badges {
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+.genesis-division.is-short {
+  background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.35);
+}
+.genesis-topic-dur {
+  font: 600 8.5px/1 "JetBrains Mono", monospace; color: #8fa0bb;
+}
+.genesis-topic-live.is-done { background: rgba(16, 185, 129, 0.85); color: #ecfdf5; }
+.genesis-topic-live.is-error { background: rgba(239, 68, 68, 0.85); color: #fef2f2; }
 .genesis-topic-list {
   display: grid; gap: 12px;
   grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));

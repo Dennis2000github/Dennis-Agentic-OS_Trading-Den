@@ -327,6 +327,72 @@ def _normalize_item(division, kind, raw, snapshot):
     return None
 
 
+def _prepare_youtube_thumbnail(item, snapshot, model, agent_id):
+    """Create the pre-draft thumbnail package for one topic recommendation."""
+    from . import youtube_script_projects
+
+    channel = dict(snapshot.get("channel") or {})
+    publishing = channel.get("publishing") or {}
+    # Older test/config snapshots may not carry the channel publishing block
+    # at all. Leave those legacy records on their existing script-auto path;
+    # newly managed profiles always receive this block with a thumbnail mode.
+    if not publishing:
+        return item
+    mode = str(publishing.get("thumbnail_mode") or "strategist_style").strip().lower()
+    if mode not in ("strategist_style", "strategist_channel", "disabled"):
+        mode = "strategist_style"
+    target_format = item.get("suggested_format") or "longform"
+    topic = {
+        "id": common.new_id("ytt_preview_"),
+        "title": item.get("title"),
+        "angle": item.get("description") or item.get("reason") or "",
+        "pillar": item.get("pillar"),
+        "audience_question": item.get("audience_question"),
+        "format": target_format,
+        "thumbnail_mode": mode,
+    }
+    strategy_data, result = youtube_script_projects._scribe_thumbnail_concepts(
+        topic,
+        channel,
+        model or None,
+        agent_id or None,
+        style_skill_id=channel.get("style_template_id") or None,
+        target_format=target_format,
+    )
+    provider = {
+        "id": "scribe",
+        "label": "SCRIBE — YouTube Thumbnail Strategist",
+        "vendor": "DENNIS SCRIBE",
+        "model": (result or {}).get("model") or model or "",
+    }
+    strategy = youtube_script_projects._clean_thumbnail_strategy({
+        "thumbnail_concepts": strategy_data.get("thumbnail_concepts"),
+        "thumbnail_notes": strategy_data.get("thumbnail_notes"),
+    }, provider)
+    strategy = youtube_script_projects._attach_generated_thumbnail(
+        strategy,
+        topic,
+        channel,
+        style_skill_id=channel.get("style_template_id") or None,
+        thumbnail_mode=mode,
+        target_format=target_format,
+    )
+    image = strategy.get("thumbnail_image") or {}
+    if mode != "disabled" and image.get("status") != "generated":
+        error = image.get("error") or "thumbnail image generation failed"
+        raise common.CosmosError(
+            "thumbnail_generation_failed",
+            "The topic was not completed because its thumbnail could not be created: %s" % error,
+            502,
+        )
+    item["thumbnail_strategy"] = strategy
+    strategy["target_format"] = target_format
+    item["thumbnail_image"] = image
+    item["thumbnail_status"] = image.get("status")
+    item["image_url"] = image.get("url")
+    return item
+
+
 # ---------------------------------------------------------------------------
 # Qualification
 # ---------------------------------------------------------------------------
@@ -676,6 +742,25 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
                 "title": item.get("title") or item.get("name") or "Item",
                 "reason": reason,
             })
+
+    # A YouTube topic card is not a complete discovery result until its real
+    # thumbnail exists. Generate this before recommendation persistence so the
+    # search response and board never advertise an unfinished topic.
+    if division == "youtube" and kind == "recommendations":
+        for item in items:
+            if not item.get("qualified"):
+                continue
+            try:
+                _prepare_youtube_thumbnail(item, snapshot, model, provider)
+            except common.CosmosError as exc:
+                item["qualified"] = False
+                item["filter_reason"] = exc.message
+                filtered.append({"title": item.get("title") or "Item", "reason": exc.message})
+            except Exception as exc:  # provider/image failures stay explicit
+                message = "The topic was not completed because its thumbnail could not be created: %s" % str(exc)[:300]
+                item["qualified"] = False
+                item["filter_reason"] = message
+                filtered.append({"title": item.get("title") or "Item", "reason": message})
 
     qualified_items = [item for item in items if item.get("qualified")]
     min_items = expected_items if expected_items else capability_def.get("min_items", 1)

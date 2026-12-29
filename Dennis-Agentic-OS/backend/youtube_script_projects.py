@@ -6,7 +6,8 @@ server-side step:
 
 * creates (or reuses) a YouTube Studio project record for the topic script;
 * asks the selected provider to write the full script and three thumbnail
-  concepts following the ``youtube-thumbnail-strategist`` skill;
+  concepts following the ``youtube-thumbnail-strategist`` skill, reusing the
+  completed thumbnail package created during topic discovery when available;
 * persists the script, attaches it to the topic and Studio project, and
   advances the topic to ``scripted`` so GENESIS can queue it for production.
 
@@ -14,8 +15,8 @@ Provider calls go through ``studio_llm.complete`` using explicit ``agent_id``
 and ``model_id`` overrides, so a failing or unavailable provider reports the
 real error and never falls back to fabricated output. The thumbnail strategist
 produces concepts (headline, visual idea, background, attention strategy,
-image prompt and rubric score) — actual thumbnail images are not generated
-here and concepts are marked ``concept_only`` honestly.
+image prompt and rubric score) and the image pipeline generates the selected
+thumbnail.
 
 The additive ``scribe`` provider (Phase 10) runs SCRIBE's full 16-stage
 workflow through the central free-first framework router instead of a single
@@ -489,6 +490,32 @@ def _parse_claims(text):
     return claims
 
 
+def _resolve_style_context(style_skill_id, channel):
+    """Resolve the selected video-style skill for thumbnail + script alignment."""
+    sid = style_skill_id or (channel or {}).get("style_template_id") or None
+    ctx = {"id": sid, "title": None, "visual_approach": None, "look": None, "palette": None}
+    if not sid:
+        return ctx
+    try:
+        from . import cosmos_video_templates
+
+        tpl = cosmos_video_templates.get_template(sid, include_skill_md=False)
+        ctx["title"] = tpl.get("title") or tpl.get("name") or sid
+        ctx["visual_approach"] = tpl.get("description") or None
+    except Exception:
+        ctx["title"] = sid
+    try:
+        from . import genesis_style_presets
+
+        preset = genesis_style_presets.preset_for(sid)
+        if isinstance(preset, dict):
+            ctx["look"] = preset.get("look")
+            ctx["palette"] = preset.get("palette")
+    except Exception:
+        pass
+    return ctx
+
+
 def _generate_thumbnail_image(concept, topic, channel):
     """Render one approved thumbnail concept as a real 1280x720 image.
 
@@ -501,13 +528,17 @@ def _generate_thumbnail_image(concept, topic, channel):
     from . import studio_free
 
     prompt = common.clean_text(concept.get("image_prompt"), "Thumbnail prompt", 720, required=True)
+    target_format = (channel or {}).get("_target_format") or (topic or {}).get("format") or "longform"
+    aspect = "9:16" if target_format == "shorts" else "16:9"
     parts = [
-        "YouTube thumbnail, 16:9, bold readable composition, high contrast, one focal subject,",
+        "YouTube thumbnail, %s, bold readable composition, high contrast, one focal subject," % aspect,
         "clear space for headline text. Headline idea: %s." % (concept.get("headline") or ""),
         "Visual: %s" % prompt,
         "Background: %s" % (concept.get("background") or ""),
     ]
-    if channel.get("default_visual_style"):
+    if (channel or {}).get("_style_visual_note"):
+        parts.append("Video style direction: %s" % channel["_style_visual_note"])
+    elif (channel or {}).get("default_visual_style"):
         parts.append("Channel visual style: %s" % channel["default_visual_style"])
     full_prompt = " ".join(part for part in parts if part and part.strip())
 
@@ -531,7 +562,7 @@ def _generate_thumbnail_image(concept, topic, channel):
     if data is None:
         try:
             def _pollinations():
-                url = studio_free.pollinations_url(full_prompt, aspect="16:9")
+                url = studio_free.pollinations_url(full_prompt, aspect=aspect)
                 return studio_free._fetch_bytes(url, studio_free._MAX_IMAGE_BYTES)
             _try("pollinations", _pollinations)
         except Exception as exc:
@@ -564,13 +595,32 @@ def _generate_thumbnail_image(concept, topic, channel):
     }
 
 
-def _attach_generated_thumbnail(strategy, topic, channel):
+def _attach_generated_thumbnail(strategy, topic, channel, style_skill_id=None, thumbnail_mode=None, target_format="longform"):
     """Generate the real thumbnail image for the top-scored concept (honest)."""
     concepts = (strategy or {}).get("concepts") or []
     if not concepts:
         return strategy
+    mode = thumbnail_mode or (topic or {}).get("thumbnail_mode") or ((channel or {}).get("publishing") or {}).get("thumbnail_mode") or "strategist_style"
+    if mode == "disabled":
+        strategy["thumbnail_image"] = {
+            "concept_id": concepts[0].get("id"),
+            "status": "disabled",
+            "media_id": None,
+            "url": None,
+            "engine": None,
+            "error": None,
+            "generated_iso": common.iso(),
+        }
+        return strategy
     top = max(range(len(concepts)), key=lambda i: ((concepts[i].get("score") or {}).get("total") or 0))
-    result = _generate_thumbnail_image(concepts[top], topic, channel)
+    effective_channel = dict(channel or {})
+    effective_channel["_target_format"] = target_format
+    if mode == "strategist_style":
+        style_ctx = _resolve_style_context(style_skill_id, channel)
+        style_bits = [bit for bit in (style_ctx.get("title"), style_ctx.get("look")) if bit]
+        if style_bits:
+            effective_channel["_style_visual_note"] = " — ".join(style_bits)
+    result = _generate_thumbnail_image(concepts[top], topic, effective_channel)
     concepts[top].update(result)
     strategy["thumbnail_image"] = {
         "concept_id": concepts[top].get("id"),
@@ -579,12 +629,14 @@ def _attach_generated_thumbnail(strategy, topic, channel):
         "url": result.get("image_url"),
         "engine": result.get("image_engine"),
         "error": result.get("image_error"),
+        "style_skill_id": style_skill_id or (channel or {}).get("style_template_id") or None,
+        "mode": mode,
         "generated_iso": common.iso(),
     }
     return strategy
 
 
-def _scribe_thumbnail_concepts(topic, channel, model, agent_id):
+def _scribe_thumbnail_concepts(topic, channel, model, agent_id, style_skill_id=None, target_format="longform"):
     """Router completion for thumbnail concepts (strategist skill rules).
 
     One repair attempt follows a malformed response — truncated or verbose
@@ -592,12 +644,21 @@ def _scribe_thumbnail_concepts(topic, channel, model, agent_id):
     """
     from . import framework_router
 
+    style_ctx = _resolve_style_context(style_skill_id, channel)
+    style_line = ""
+    if style_ctx.get("title"):
+        style_line = "Selected video style: %s%s." % (
+            style_ctx["title"],
+            (" (%s)" % style_ctx["look"]) if style_ctx.get("look") else "",
+        )
+    aspect_note = "9:16 vertical Shorts cover" if target_format == "shorts" else "16:9 YouTube landscape thumbnail"
     base_prompt = [
-        "Generate exactly three YouTube thumbnail concepts for this topic.",
+        "Generate exactly three %s concepts using the youtube-thumbnail-strategist skill." % aspect_note,
         "Topic: %s" % (topic.get("title") or "untitled"),
         "Angle: %s" % (topic.get("angle") or "unspecified"),
         "Channel niche: %s" % (channel.get("content_niche") or "unspecified"),
         "Audience: %s" % (channel.get("target_audience") or "unspecified"),
+        style_line,
         "",
         _THUMBNAIL_INSTRUCTIONS,
         "",
@@ -607,7 +668,7 @@ def _scribe_thumbnail_concepts(topic, channel, model, agent_id):
         "token budget — truncation makes the whole response unusable.",
         "No competitor thumbnails were supplied; mark competitive analysis as unavailable.",
     ]
-    messages = [{"role": "user", "content": "\n".join(base_prompt)}]
+    messages = [{"role": "user", "content": "\n".join(line for line in base_prompt if line is not None)}]
     result = None
     data = None
     for attempt_index in range(2):
@@ -641,18 +702,198 @@ def _scribe_thumbnail_concepts(topic, channel, model, agent_id):
     return data, result
 
 
-def _generate_with_scribe(topic, channel, provider, target_duration_min=None, style_skill_id=None, progress_hook=None):
+def _parent_longform_script(channel_id, topic):
+    parent_id = (topic or {}).get("parent_topic_id")
+    if not parent_id:
+        return None
+    try:
+        parent = topics.get_topic(channel_id, parent_id)
+        script_id = parent.get("script_id")
+        if script_id:
+            return scripts.get_script(channel_id, script_id)
+    except Exception:
+        return None
+    return None
+
+
+def _extract_short_from_longform_script(
+    topic,
+    channel,
+    longform_script,
+    target_duration_sec,
+    provider,
+    *,
+    style_skill_id=None,
+    prebuilt_strategy=None,
+    progress_hook=None,
+):
+    """Extract a high-retention YouTube Short from an existing longform script."""
+    from . import framework_router
+
+    if callable(progress_hook):
+        progress_hook("shorts_extract", 6, 16)
+    seconds = int(target_duration_sec or 60)
+    target_words = max(25, int(round(seconds * 2.5)))
+    long_sections = longform_script.get("sections") or []
+    source_excerpt = "\n\n".join(
+        "## %s\n%s" % (s.get("heading") or "Beat", s.get("narration") or "")
+        for s in long_sections[:10]
+    )[:12000]
+    style_ctx = _resolve_style_context(style_skill_id, channel)
+    prompt = "\n".join([
+        "Extract ONE tight %d-second YouTube Short (~%d words total across all narration) from this longform script."
+        % (seconds, target_words),
+        "Preserve only verified facts and claims from the longform source; do not invent statistics or citations.",
+        "Video style: %s" % (style_ctx.get("title") or "match longform style"),
+        "Title: %s" % (topic.get("title") or longform_script.get("title") or "Short"),
+        "",
+        "LONGFORM SCRIPT:",
+        source_excerpt,
+        "",
+        "Respond with ONLY a valid JSON object (no markdown fences) containing:",
+        "- hook: 1-sentence scroll-stopping opening",
+        "- sections: array of 3-5 objects {heading, narration, on_screen_text (array), animation_notes}",
+        "  (keep total spoken words across all sections close to %d words so it fits %ds)" % (target_words, seconds),
+        "- description: short YouTube Shorts description",
+        "- fact_check_claims: array of {claim, source_label} copied from the longform script",
+    ])
+    result = framework_router.complete(
+        task="scribe.shorts_extract",
+        role="scribe",
+        intelligence="scribe",
+        division="youtube",
+        messages=[{"role": "user", "content": prompt}],
+        requested_model=provider.get("model") or None,
+        requested_agent_id=provider.get("agent_id") or None,
+        temperature=0.5,
+        max_tokens=3000,
+    )
+    if callable(progress_hook):
+        progress_hook("shorts_extract", 12, 16)
+    extracted = scripts._extract_json(result.get("content")) or {}
+    raw_sections = extracted.get("sections") if isinstance(extracted.get("sections"), list) else []
+    sections = []
+    for index, sec in enumerate(raw_sections[:8]):
+        if not isinstance(sec, dict):
+            continue
+        narration = str(sec.get("narration") or "").strip()
+        if not narration:
+            continue
+        sections.append({
+            "heading": str(sec.get("heading") or ("Beat %d" % (index + 1)))[:120],
+            "narration": narration[:4000],
+            "on_screen_text": sec.get("on_screen_text") if isinstance(sec.get("on_screen_text"), list) else [],
+            "animation_notes": str(sec.get("animation_notes") or "")[:1000] or None,
+        })
+    if not sections:
+        # Deterministic fallback extraction from the longform hook + first two beats
+        # capped to the target Shorts word budget if model JSON parsing failed.
+        words_left = target_words
+        for idx, sec in enumerate(long_sections[:4]):
+            words = str(sec.get("narration") or "").split()
+            if not words or words_left <= 0:
+                continue
+            chunk = " ".join(words[:words_left])
+            words_left -= len(chunk.split())
+            sections.append({
+                "heading": str(sec.get("heading") or ("Beat %d" % (idx + 1)))[:120],
+                "narration": chunk,
+            })
+    if not sections:
+        raise ScriptProjectError("shorts_extract_failed", "Could not extract Shorts beats from the longform script.")
+
+    if prebuilt_strategy is not None:
+        strategy_concepts = prebuilt_strategy.get("concepts") or []
+        strategy_notes = prebuilt_strategy.get("notes")
+        strategy_result = {}
+    else:
+        strategy_data, strategy_result = _scribe_thumbnail_concepts(
+            topic, channel, result.get("model") or provider.get("model"),
+            result.get("agent_id") or provider.get("agent_id"),
+            style_skill_id=style_skill_id, target_format="shorts",
+        )
+        strategy_concepts = strategy_data.get("thumbnail_concepts")
+        strategy_notes = strategy_data.get("thumbnail_notes")
+    if callable(progress_hook):
+        progress_hook("thumbnail_concepts", 16, 16)
+    data = {
+        "title": topic.get("title"),
+        "alt_titles": [],
+        "thumbnail_concept": None,
+        "thumbnail_text": None,
+        "hook": str(extracted.get("hook") or longform_script.get("hook") or "")[:1200] or None,
+        "sections": sections,
+        "citations": list(longform_script.get("citations") or []),
+        "description": str(extracted.get("description") or longform_script.get("description") or "")[:5000] or None,
+        "chapters": None,
+        "fact_check_claims": extracted.get("fact_check_claims") or (longform_script.get("fact_check") or {}).get("items") or [],
+        "disclaimer": longform_script.get("disclaimer"),
+        "thumbnail_concepts": strategy_concepts,
+        "thumbnail_notes": strategy_notes,
+    }
+    generation = {
+        "provider": "scribe",
+        "provider_label": provider["label"],
+        "vendor": provider.get("vendor"),
+        "agent_id": result.get("agent_id") or strategy_result.get("agent_id") or provider.get("agent_id"),
+        "model": result.get("model") or strategy_result.get("model") or provider.get("model"),
+        "usage": result.get("usage") or {},
+        "generated_iso": common.iso(),
+        "parsed": True,
+        "workflow": "scribe_shorts_from_longform",
+        "source_longform_script_id": longform_script.get("id"),
+        "target_duration_sec": seconds,
+        "style_skill_id": style_skill_id or channel.get("style_template_id") or None,
+    }
+    plan = {
+        "topic_id": topic["id"],
+        "subject": topic.get("title"),
+        "angle": topic.get("angle"),
+        "pillar": topic.get("pillar"),
+        "audience_question": topic.get("audience_question"),
+        "duration": max(1, int(round(seconds / 60.0))),
+        "target_duration_sec": seconds,
+        "format": "shorts",
+        "messages": [],
+    }
+    return data, generation, plan
+
+
+def _generate_with_scribe(
+    topic,
+    channel,
+    provider,
+    target_duration_min=None,
+    *,
+    target_format="longform",
+    target_duration_sec=None,
+    style_skill_id=None,
+    prebuilt_strategy=None,
+    progress_hook=None,
+):
     """Run the full SCRIBE workflow and map its artifacts to the script JSON."""
     from . import scribe as scribe_service
 
     wpm = channels.seed().get("narration_wpm") or 150
+    is_shorts = target_format == "shorts"
+    seconds = int(target_duration_sec or (channel.get("publishing") or {}).get("shorts_duration_sec") or 60)
     minutes = target_duration_min or (channel.get("publishing") or {}).get("default_duration_min") or 12
-    brief_lines = [
-        "Write one complete long-form YouTube script.",
-        "Subject: %s" % (topic.get("title") or "untitled"),
-        "Content pillar: %s" % (topic.get("pillar") or "unspecified"),
-        "Target narration duration: about %s minutes (%d words at %d wpm)." % (minutes, int(minutes) * int(wpm), int(wpm)),
-    ]
+    if is_shorts:
+        target_words = max(25, int(round(seconds * 2.5)))
+        brief_lines = [
+            "First distill the longform angle and key evidence for this topic, then extract ONE punchy %d-second YouTube Short script (~%d words total at %d wpm)."
+            % (seconds, target_words, int(wpm)),
+            "Subject: %s" % (topic.get("title") or "untitled"),
+            "Content pillar: %s" % (topic.get("pillar") or "unspecified"),
+            "Format: Vertical 9:16 YouTube Shorts (%d seconds max, high-retention hook in the first 3 seconds)." % seconds,
+        ]
+    else:
+        brief_lines = [
+            "Write one complete long-form YouTube script.",
+            "Subject: %s" % (topic.get("title") or "untitled"),
+            "Content pillar: %s" % (topic.get("pillar") or "unspecified"),
+            "Target narration duration: about %s minutes (%d words at %d wpm)." % (minutes, int(minutes) * int(wpm), int(wpm)),
+        ]
     if topic.get("angle"):
         brief_lines.append("Educational angle: %s" % topic["angle"])
     if topic.get("audience_question"):
@@ -726,11 +967,17 @@ def _generate_with_scribe(topic, channel, provider, target_duration_min=None, st
         "disclaimer": _artifact_section(compliance_text, "Disclosures")[:2000] or None,
     }
 
-    strategy_data, strategy_result = _scribe_thumbnail_concepts(
-        topic, channel, stage_model, provider.get("agent_id")
-    )
-    data["thumbnail_concepts"] = strategy_data.get("thumbnail_concepts")
-    data["thumbnail_notes"] = strategy_data.get("thumbnail_notes")
+    if prebuilt_strategy is not None:
+        data["thumbnail_concepts"] = prebuilt_strategy.get("concepts")
+        data["thumbnail_notes"] = prebuilt_strategy.get("notes")
+        strategy_result = {}
+    else:
+        strategy_data, strategy_result = _scribe_thumbnail_concepts(
+            topic, channel, stage_model, provider.get("agent_id"),
+            style_skill_id=style_skill_id, target_format=target_format,
+        )
+        data["thumbnail_concepts"] = strategy_data.get("thumbnail_concepts")
+        data["thumbnail_notes"] = strategy_data.get("thumbnail_notes")
 
     generation = {
         "provider": "scribe",
@@ -780,8 +1027,12 @@ def generate_script_project(
     channel_id=None,
     model=None,
     target_duration_min=None,
+    target_duration_sec=None,
+    target_format=None,
+    thumbnail_mode=None,
     style_skill_id=None,
     progress_hook=None,
+    thumbnail_hook=None,
 ):
     if channel_id:
         channel = channels.get_channel(channel_id)
@@ -809,12 +1060,61 @@ def generate_script_project(
     # The topic's own chosen video style wins; the profile default is the
     # fallback (applied inside _generate_with_scribe).
     style_skill_id = style_skill_id or topic.get("style_skill_id") or None
+    eff_format = str(target_format or topic.get("format") or "longform").strip().lower()
+    if eff_format not in ("longform", "shorts"):
+        eff_format = "longform"
+    eff_min = target_duration_min if target_duration_min is not None else topic.get("target_duration_min")
+    eff_sec = target_duration_sec if target_duration_sec is not None else topic.get("target_duration_sec")
+    eff_thumb_mode = thumbnail_mode or topic.get("thumbnail_mode")
+    # COSMOS discovery creates the image before the topic is drafted. Reuse it
+    # so drafting does not silently replace the card's thumbnail with a second
+    # generation. Manual topics still build their strategy in this function.
+    prebuilt_strategy = topic.get("thumbnail_strategy") if isinstance(topic.get("thumbnail_strategy"), dict) else None
+    if prebuilt_strategy is not None:
+        prebuilt_image = prebuilt_strategy.get("thumbnail_image") or {}
+        built_mode = prebuilt_image.get("mode")
+        built_format = prebuilt_strategy.get("target_format")
+        if (eff_thumb_mode and built_mode and eff_thumb_mode != built_mode) or (built_format and built_format != eff_format):
+            prebuilt_strategy = None
     if provider.get("kind") == "workflow":
-        data, generation, plan = _generate_with_scribe(
-            topic, channel, provider, target_duration_min,
-            style_skill_id=style_skill_id, progress_hook=progress_hook)
+        if prebuilt_strategy is None:
+            # Manual topic path: the thumbnail step still runs before script
+            # generation, preserving the same package-first contract.
+            strategy_data, _ = _scribe_thumbnail_concepts(
+                topic, channel, provider.get("model") or None, provider.get("agent_id"),
+                style_skill_id=style_skill_id, target_format=eff_format,
+            )
+            prebuilt_strategy = _clean_thumbnail_strategy({
+                "thumbnail_concepts": strategy_data.get("thumbnail_concepts"),
+                "thumbnail_notes": strategy_data.get("thumbnail_notes"),
+            }, provider)
+            prebuilt_strategy = _attach_generated_thumbnail(
+                prebuilt_strategy, topic, channel,
+                style_skill_id=style_skill_id,
+                thumbnail_mode=eff_thumb_mode,
+                target_format=eff_format,
+            )
+        if callable(thumbnail_hook):
+            try:
+                thumbnail_hook(prebuilt_strategy)
+            except Exception:
+                pass
+        parent_script = _parent_longform_script(channel["id"], topic) if eff_format == "shorts" else None
+        if eff_format == "shorts" and parent_script:
+            data, generation, plan = _extract_short_from_longform_script(
+                topic, channel, parent_script,
+                eff_sec or (channel.get("publishing") or {}).get("shorts_duration_sec") or 60,
+                provider, style_skill_id=style_skill_id,
+                prebuilt_strategy=prebuilt_strategy, progress_hook=progress_hook,
+            )
+        else:
+            data, generation, plan = _generate_with_scribe(
+                topic, channel, provider, eff_min,
+                target_format=eff_format, target_duration_sec=eff_sec,
+                style_skill_id=style_skill_id,
+                prebuilt_strategy=prebuilt_strategy, progress_hook=progress_hook)
     else:
-        plan = _build_plan(channel, topic, target_duration_min=target_duration_min)
+        plan = _build_plan(channel, topic, target_duration_min=eff_min)
         result = studio_llm.complete(
             plan["messages"],
             model_id=provider["model"],
@@ -838,11 +1138,16 @@ def generate_script_project(
             "generated_iso": common.iso(),
             "parsed": True,
         }
-    strategy = _clean_thumbnail_strategy(data, provider)
-    # The thumbnail strategist skill produced the concepts; render the top
-    # concept as a real 1280x720 image via the free image engines (honest
-    # concept_only fallback when generation fails).
-    strategy = _attach_generated_thumbnail(strategy, topic, channel)
+    if prebuilt_strategy is not None:
+        strategy = prebuilt_strategy
+    else:
+        strategy = _clean_thumbnail_strategy(data, provider)
+        strategy = _attach_generated_thumbnail(
+            strategy, topic, channel,
+            style_skill_id=style_skill_id,
+            thumbnail_mode=eff_thumb_mode,
+            target_format=eff_format,
+        )
     if strategy.get("thumbnail_image"):
         generation["thumbnail_image"] = strategy["thumbnail_image"]
     project, created, previous = _prepare_project(topic, channel["id"], provider, strategy)
