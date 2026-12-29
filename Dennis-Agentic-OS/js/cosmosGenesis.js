@@ -275,7 +275,16 @@
     if (!S.overview && !S.loading) refresh();
   }
 
+  function isActiveView() {
+    // GENESIS and the intelligence dashboards share one DOM host. A delayed
+    // GENESIS request must never repaint that host after the owner switches
+    // back to Andromeda (or another intelligence tab).
+    return !window.Cosmos || !window.Cosmos.state ||
+      window.Cosmos.state().activeAgent === C.GENESIS_ID;
+  }
+
   function repaint() {
+    if (!isActiveView()) return;
     var host = $("cosmos-agent");
     if (!host) return;
     host.innerHTML = shell();
