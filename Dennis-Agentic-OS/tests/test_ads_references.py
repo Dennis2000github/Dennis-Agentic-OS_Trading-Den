@@ -231,6 +231,253 @@ class ReferenceProductionTests(unittest.TestCase):
         self.assertIn("Note:", payload["creative_direction"])
 
 
+class ReferenceMotionPassTests(unittest.TestCase):
+    """The visual motion pass: a reference with a captured motion timeline
+    (the actual fix for 'motion control not applied' — scene timestamps alone
+    give production nothing to mirror)."""
+
+    TIMELINE = [
+        {"start": 0.0, "end": 2.5, "action": "Holds the blouse toward the camera",
+         "intent": "present product", "product_interaction": True, "confidence": 0.9},
+        {"start": 2.5, "end": 5.0, "action": "Spreads the blouse to display it fully",
+         "intent": "display full product", "product_interaction": True, "confidence": 0.9},
+        {"start": 5.0, "end": 10.0, "action": "Puts on the blouse and turns",
+         "intent": "wear transition", "product_interaction": True, "confidence": 0.85},
+    ]
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        store_path = os.path.join(self.dir.name, "ads_references.json")
+        skills_root = os.path.join(self.dir.name, "vault", "Skills")
+        for patcher in (
+            _tmp_patch(ads_references, "REFERENCES_FILE", store_path),
+            _tmp_patch(ads_references, "_skills_root", lambda: skills_root),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.skills_root = skills_root
+        self.addCleanup(self.dir.cleanup)
+        self.ref = ads_references.create_reference({
+            "source_type": "link", "url": "https://youtu.be/motion1",
+            "format_id": "mirror-selfie-showcase", "name": "Motion ref"})
+
+    def _deconstruction(self, quality="visual"):
+        return {
+            "summary": "Presents a blouse, displays it, wears it.",
+            "confidence": 0.85 if quality == "visual" else 0.3,
+            "vision_quality": quality,
+            "camera": {"framing": "medium shot", "angle": "eye level",
+                       "movement": "slow push-in", "zoom": None, "confidence": 0.8},
+            "environment": {"background": "studio wall", "lighting": "soft daylight",
+                            "confidence": 0.85},
+            "timeline": self.TIMELINE if quality == "visual" else [
+                {"start": 0.0, "end": 10.0, "action": "Scene beat 1 (structure only)",
+                 "intent": "opening", "product_interaction": False, "confidence": 0.3}],
+        }
+
+    def _mock_download(self):
+        """A link reference's download pipeline, reduced to local fakes."""
+        fake_video = os.path.join(self.dir.name, "fake.mp4")
+        open(fake_video, "wb").write(b"\x00\x00\x00\x18ftypmp42isom")
+        patchers = [
+            mock.patch.object(ads_references.skill_media, "download_section",
+                              return_value=(fake_video, "")),
+            mock.patch.object(ads_references.skill_media, "stream_info",
+                              return_value={"video_codec": "h264", "audio_codec": "aac",
+                                            "width": 720, "height": 1280}),
+            mock.patch.object(ads_references.skill_media, "probe",
+                              return_value={"duration_seconds": 10.0, "width": 720,
+                                            "height": 1280, "fps": 30.0}),
+            mock.patch.object(ads_references.skill_media, "video_title",
+                              return_value=("Mocked title", "")),
+            mock.patch("backend.studio_media.add_bytes",
+                       return_value={"id": "med_fake"}),
+            mock.patch("backend.studio_media.open_path",
+                       return_value=(fake_video, {"id": "med_fake"})),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return fake_video
+
+    def test_analyze_stores_visual_motion_timeline(self):
+        self._mock_download()
+        with mock.patch("backend.ads_motion_dna.deconstruct_video",
+                        return_value=(self._deconstruction("visual"), None)):
+            ads_references._analyze(self.ref["id"])
+        ref = ads_references.get_reference(self.ref["id"])
+        analysis = ref["analysis"]
+        self.assertEqual(analysis["quality"], "visual")
+        self.assertEqual(len(analysis["timeline"]), 3)
+        self.assertEqual(analysis["timeline"][0]["action"],
+                         "Holds the blouse toward the camera")
+        self.assertEqual(analysis["camera"]["movement"], "slow push-in")
+        self.assertIsNone(analysis.get("vision_note"))
+        # The Vault skill carries the per-beat actions — the recipe IS motion now.
+        content = open(os.path.join(self.skills_root, ref["skill_slug"], "SKILL.md"),
+                       encoding="utf-8").read()
+        self.assertIn("Motion timeline", content)
+        self.assertIn("Holds the blouse toward the camera", content)
+        self.assertIn("slow push-in", content)
+
+    def test_vision_failure_degrades_to_structural_honestly(self):
+        self._mock_download()
+        with mock.patch("backend.ads_motion_dna.deconstruct_video",
+                        side_effect=Exception("GEMINI_API_KEY is not configured.")):
+            ads_references._analyze(self.ref["id"])
+        ref = ads_references.get_reference(self.ref["id"])
+        self.assertEqual(ref["status"], "ready")  # the attach still succeeds
+        self.assertEqual(ref["analysis"]["quality"], "structural")
+        self.assertIn("GEMINI_API_KEY", ref["analysis"]["vision_note"])
+
+    def test_reanalyze_upgrades_structural_reference(self):
+        self._mock_download()
+        # A legacy structural reference...
+        ads_references._update(self.ref["id"], lambda r: r.update({
+            "media_id": "med_local", "status": "ready",
+            "analysis": {"quality": "structural", "scenes": [{"start": 0}]}}))
+        with mock.patch("backend.ads_motion_dna.deconstruct_video",
+                        return_value=(self._deconstruction("visual"), None)) as decon:
+            ads_references._analyze(self.ref["id"])
+        decon.assert_called_once()
+        ref = ads_references.get_reference(self.ref["id"])
+        self.assertEqual(ref["analysis"]["quality"], "visual")
+
+    def test_reanalyze_endpoint_returns_202_and_prepares(self):
+        ads_references._update(self.ref["id"], lambda r: r.update({
+            "media_id": "med_local", "status": "ready",
+            "analysis": {"quality": "structural", "scenes": [{"start": 0}]}}))
+        with mock.patch.object(ads_references, "_analyze", lambda ref_id: None):
+            from backend import ads_studio_api
+            status, payload = ads_studio_api.handle(
+                "POST", "/api/studio/ads/references/%s/reanalyze" % self.ref["id"], {}, {})
+        self.assertEqual(status, 202)
+        self.assertEqual(payload["status"], "preparing")
+
+    def test_reanalyze_without_local_media_fails_cleanly(self):
+        with self.assertRaises(ads_references.ReferenceError) as ctx:
+            ads_references.reanalyze_motion(self.ref["id"])
+        self.assertEqual(ctx.exception.code, "no_local_media")
+
+
+class ReferenceBeatProductionTests(unittest.TestCase):
+    """Format mode with a captured motion timeline mirrors the reference
+    BEAT BY BEAT — per-beat scenes whose prompts lead with the reference's
+    actions instead of a style blob."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        store_path = os.path.join(self.dir.name, "ads_references.json")
+        skills_root = os.path.join(self.dir.name, "vault", "Skills")
+        for patcher in (
+            _tmp_patch(ads_references, "REFERENCES_FILE", store_path),
+            _tmp_patch(ads_references, "_skills_root", lambda: skills_root),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(self.dir.cleanup)
+        self.ref = ads_references.create_reference({
+            "source_type": "link", "url": "https://youtu.be/beats1",
+            "format_id": "mirror-selfie-showcase", "name": "Beat ref"})
+        ads_references._update(self.ref["id"], lambda r: r.update({
+            "status": "ready", "duration": 10.0, "scene_count": 3,
+            "aspect_ratio": "9:16",
+            "analysis": {
+                "quality": "visual", "confidence": 0.85,
+                "scenes": [{"start": 0}, {"start": 5.0}],
+                "timeline": [
+                    {"start": 0.0, "end": 3.0, "action": "Holds the blouse toward the camera",
+                     "intent": "present product", "product_interaction": True, "confidence": 0.9},
+                    {"start": 3.0, "end": 6.5, "action": "Spreads the blouse to display it fully",
+                     "intent": "display full product", "product_interaction": True, "confidence": 0.9},
+                    {"start": 6.5, "end": 10.0, "action": "Puts on the blouse",
+                     "intent": "wear transition", "product_interaction": True, "confidence": 0.85},
+                ],
+                "camera": {"framing": "medium shot", "angle": "eye level",
+                           "movement": "slow push-in", "zoom": None, "confidence": 0.8},
+            }}))
+
+    def _rec(self):
+        return {
+            "id": "rec_beats", "subject_mode": "faceless", "character": {},
+            "reference_selection": {
+                "reference_id": self.ref["id"], "format_id": self.ref["format_id"],
+                "reference_name": "Beat ref", "fallback_notes": [],
+            },
+            "creative_brief": {"hook": "Hook", "cta": "Buy", "aspect_ratio": "9:16",
+                               "platforms": ["tiktok"], "video_instructions": "style text"},
+            "style": {"style_name": "Mirror Shot", "style_version": 1},
+            "product": {"title": "Denim Jeans", "affiliate_url": "https://shopee.ph/x"},
+            "original_images": [{"media_id": "med1"}], "crafted_images": [],
+        }
+
+    def test_production_payload_builds_per_beat_scenes(self):
+        rec = self._rec()
+        with mock.patch.object(ads_recommendations, "get_recommendation", return_value=rec):
+            payload = ads_recommendations.build_production_payload("rec_beats")
+        video_scenes = [s for s in payload["scenes"] if s["kind"] == "video"]
+        self.assertEqual(len(video_scenes), 3)  # one scene per timeline beat
+        first = video_scenes[0]
+        # The prompt LEADS with the captured action — motion control is the point.
+        self.assertTrue(first["motion_prompt"].startswith("MOTION CONTROL"))
+        self.assertIn("Holds the blouse toward the camera", first["motion_prompt"])
+        self.assertIn("Denim Jeans", first["motion_prompt"])
+        self.assertIn("slow push-in", first["motion_prompt"])
+        # Beat pacing: the hint mirrors the beat's own length, clamped.
+        self.assertEqual(first["duration_hint"], 3.0)
+        self.assertEqual(video_scenes[1]["duration_hint"], 3.5)
+        # Review context reports the motion state for the owner.
+        review_ref = payload["review_context"]["reference"]
+        self.assertTrue(review_ref["motion_captured"])
+        self.assertEqual(len(review_ref["timeline"]), 3)
+
+    def test_structural_reference_keeps_single_showcase(self):
+        ads_references._update(self.ref["id"], lambda r: r["analysis"].update({
+            "quality": "structural", "timeline": []}))
+        rec = self._rec()
+        with mock.patch.object(ads_recommendations, "get_recommendation", return_value=rec):
+            payload = ads_recommendations.build_production_payload("rec_beats")
+        video_scenes = [s for s in payload["scenes"] if s["kind"] == "video"]
+        self.assertEqual(len(video_scenes), 1)
+        self.assertNotIn("motion_prompt", video_scenes[0])
+        self.assertFalse(payload["review_context"]["reference"]["motion_captured"])
+
+    def test_start_production_uses_motion_prompt_for_beats(self):
+        rec = self._rec()
+        created = {}
+        with mock.patch.object(ads_recommendations, "_read_store", return_value={
+                "schema_version": 1, "recommendations": [rec]}), \
+             mock.patch.object(ads_recommendations, "_write_store", lambda store: None), \
+             mock.patch.object(ads_recommendations, "get_recommendation", return_value=rec), \
+             mock.patch("backend.genesis.create_project",
+                        side_effect=lambda p: (created.update(payload=p),
+                                               {"id": "gp_beats", "scenes": p["scenes"]})[1]), \
+             mock.patch("backend.genesis.store.find_active_by_source", return_value=None), \
+             mock.patch("backend.genesis.store.update_project"), \
+             mock.patch("backend.genesis_render.create_render",
+                        return_value={"id": "rnd_beats"}):
+            result = ads_recommendations.start_production("rec_beats", confirmed=True)
+        project_payload = created["payload"]
+        beat_scenes = [s for s in project_payload["scenes"]
+                       if s.get("motion_prompt")]
+        self.assertTrue(beat_scenes)
+        for scene in beat_scenes:
+            generation = scene["generation"]
+            # The generation prompt IS the motion prompt — not the style blob —
+            # and each scene carries its own beat's action.
+            self.assertTrue(generation["prompt"].startswith("MOTION CONTROL"))
+            self.assertIn(scene["description"].split(".")[0][:40],
+                          generation["prompt"])
+        self.assertIn("Holds the blouse toward the camera",
+                      beat_scenes[0]["generation"]["prompt"])
+        self.assertIn("Puts on the blouse",
+                      beat_scenes[-1]["generation"]["prompt"])
+        # Materials: without a configured reference-driven engine the beats
+        # stay prompt-only; the reference video never disappears from the
+        # compiled direction.
+        self.assertTrue(beat_scenes[0]["motion_prompt"].startswith("MOTION CONTROL"))
+
+
 class ReferenceSkillStyleTests(unittest.TestCase):
     """Target duration, audio-only detection, and the Vault-skill → Ads Style
     bridge (skills survive deleting the reference video)."""

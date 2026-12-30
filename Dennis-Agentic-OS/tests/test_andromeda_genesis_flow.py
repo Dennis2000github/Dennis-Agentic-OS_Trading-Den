@@ -196,6 +196,8 @@ class AndromedaGenesisFlowTests(unittest.TestCase):
                 "title": "Why grinder alignment transforms espresso",
                 "description": "Longform deep dive on burr alignment and extraction.",
                 "pillar": "Espresso",
+                "thumbnail_status": "generated",
+                "image_url": "/api/studio/media/med_thumb1",
             },
             [],
             90,
@@ -289,7 +291,43 @@ class AndromedaGenesisFlowTests(unittest.TestCase):
         self.assertIn('data-cg-div="ads"', gen)
         self.assertIn('data-cg-div="youtube"', gen)
         self.assertIn("combinedProgressForProject", gen)
-        self.assertNotIn("data-cg-render", gen)
+        self.assertIn("data-cg-render", gen)
+        # GENESIS never fakes an active render when none exists (the old
+        # cancelled-project card claimed "Rendering 70%" forever).
+        self.assertNotIn("basePct = isYoutube ? 70 : 0", gen)
+        self.assertIn("Render cancelled", gen)
+        self.assertIn("is-cancelled", gen)
+        # Per-topic YouTube video style controls exist on recommendation cards
+        # and the draft modal, and global switching syncs them.
+        self.assertIn("data-cosmos-rec-style", dash)
+        self.assertIn("data-draft-style", dash)
+        self.assertIn('+ "/style"', dash)
+        self.assertIn("syncYoutubeRecommendationStyles", dash)
+        # Per-topic YouTube duration mirrors the style concept: a per-card
+        # select, a global switch that syncs every active card, and a draft
+        # modal that leads with the card's own duration.
+        self.assertIn("data-cosmos-rec-duration", dash)
+        self.assertIn('+ "/duration"', dash)
+        self.assertIn("syncYoutubeRecommendationDurations", dash)
+        self.assertIn("youtubeDurationOptions", dash)
+        with open(os.path.join(root, "js", "cosmosState.js"), encoding="utf-8") as fh:
+            state_js = fh.read()
+        self.assertIn("recommendationDuration", state_js)
+        self.assertIn("applyRecommendationDuration", state_js)
+        # The Ads division carries the same concept: a global Ads Duration
+        # (10s default) in the craft panel and per-card Duration selects.
+        # The Ads Style selects were removed by owner request — style is
+        # configured in the Details modal (Format | Style + Change Ads Style).
+        with open(os.path.join(root, "js", "cosmosAdsCraft.js"), encoding="utf-8") as fh:
+            craft = fh.read()
+        self.assertIn('id="cosmos-craft-duration"', craft)
+        self.assertNotIn('id="cosmos-craft-style"', craft)
+        self.assertIn("data-adsflow-rec-duration", craft)
+        self.assertNotIn("data-adsflow-rec-styleselect", craft)
+        self.assertIn("data-cosmos-cand-duration", dash)
+        self.assertNotIn("data-cosmos-cand-style", dash)
+        self.assertIn("setCandidateCreative", craft)
+        self.assertIn("setCandidateCreative", dash)
 
 
 if __name__ == "__main__":

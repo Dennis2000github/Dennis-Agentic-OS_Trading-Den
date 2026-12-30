@@ -47,6 +47,78 @@ SUBJECT_MODES = ("faceless", "character")
 # ---------------------------------------------------------------------------
 DEFAULT_STYLES = [
     {
+        "id": "zack-d-3d-animation",
+        "name": "Zack D. Films 3D Animation",
+        "group": "Proven styles",
+        "summary": "Stylized 3D animated product story — clean cutaway, physics-driven motion, ultra-tight hook. The default animation style; the video model stays switchable.",
+        "platform": "TikTok, Reels, Shorts",
+        "source": "curated",
+        "default": True,
+        "best_for": ["gadgets", "electronics", "beauty", "skincare", "grooming",
+                     "home", "kitchen", "tools", "toys", "any product needing a visual 'how it works' story"],
+        "keywords": ["animation", "3d", "explainer", "cutaway", "physics", "stylized",
+                     "how it works", "zack d", "what happens if"],
+        "format_id": "hero-reveal",
+        "subformat_id": "product-story",
+        "visual_aesthetic": (
+            "Clean stylized 3D render world: soft studio backdrop, matte PBR materials, "
+            "subtle depth of field, candy-clean color grade, no photorealism attempt."
+        ),
+        "presentation_style": (
+            "Third-person product story: the product is the protagonist — cutaways, "
+            "exploded views and one physics moment; presenter optional (faceless-safe)."
+        ),
+        "camera_direction": (
+            "One deliberate camera move per beat: slow push-in on the hook, orbital "
+            "move around the product, macro pass on the detail, settle on the payoff. "
+            "No handheld shake — every move motivated."
+        ),
+        "subject_direction": (
+            "Beat 1 hook: the product enters frame with its boldest feature visible. "
+            "Beat 2: cutaway/exploded view showing what makes it work. "
+            "Beat 3: the satisfying physics moment (snap, click, pour, glow). "
+            "Beat 4: final hero pose, product centered, logo-clean."
+        ),
+        "scene_design": "Infinite soft-gradient studio backdrop; one accent prop max; room for text overlays.",
+        "lighting": "Three-point studio with a strong key and cool rim; soft contact shadows under the product.",
+        "editing_direction": "Cuts on motion, every 1.5-2.5s; no dead frames; final hero hold 1-1.5s.",
+        "story_structure": "Hook (what is it?) -> cutaway (how it works) -> physics moment (why it feels good) -> hero payoff.",
+        "hook": "Open on the product mid-action with its most surprising feature already visible — first frame is the thumbnail.",
+        "product_presentation": (
+            "Product geometry, color, material and proportions copied exactly from the "
+            "supplied images; exploded/cutaway views invent no internal parts that the "
+            "images cannot support."
+        ),
+        "cta": "End card: product hero + 'linked below' pin.",
+        "audio_direction": "Punchy whoosh + soft impacts on transitions; no dialogue needed.",
+        "image_instructions": (
+            "Stylized 3D render of the product on a soft studio backdrop: matte PBR "
+            "materials, three-point lighting with cool rim, subtle depth of field, "
+            "candy-clean color grade. Product shape, color and proportions exactly as "
+            "the supplied reference images."
+        ),
+        "video_instructions": (
+            "Stylized 3D animated product story, 9:16 vertical: slow push-in onto the "
+            "product as its boldest feature is already in view (hook), a clean cutaway "
+            "or exploded beat showing how it works (only parts the reference images "
+            "support), one satisfying physics moment (snap/click/pour), then a centered "
+            "hero payoff. Smooth motivated camera moves, cuts on motion, no text "
+            "subtitles, no dialogue."
+        ),
+        "duration_hint": "10-20s",
+        "aspect_ratio": "9:16",
+        "platforms": ["tiktok", "reels", "shorts"],
+        "subject_modes": ["faceless", "character"],
+        "required_references": ["product image"],
+        "prompt": (
+            "Stylized 3D animated product story in a soft studio world: slow push-in "
+            "onto the product with its boldest feature visible, a clean cutaway beat "
+            "showing how it works, one satisfying physics moment, then a centered hero "
+            "payoff. Matte PBR materials, three-point lighting, candy-clean grade, 9:16 "
+            "vertical, no dialogue."
+        ),
+    },
+    {
         "id": "mirror-shot",
         "name": "Mirror Shot",
         "group": "Proven styles",
@@ -855,7 +927,11 @@ def get_default():
                 return style
         except StyleError:
             pass
-    # Fallback: first curated enabled style.
+    # Fallback: the curated style flagged as the catalog default (the Zack D.
+    # Films 3D animation direction), then the first curated enabled style.
+    for style in list_styles():
+        if style.get("default") and style["source"] == "curated":
+            return style
     for style in list_styles():
         if style["source"] == "curated":
             return style

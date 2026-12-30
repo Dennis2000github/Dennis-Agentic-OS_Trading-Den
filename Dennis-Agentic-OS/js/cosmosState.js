@@ -256,6 +256,134 @@
     return found;
   }
 
+  /* A recommended YouTube topic always renders with its own video style.
+     Cards created before per-topic styles existed fall back to the active
+     global Video Style so no card shows a stale or missing selection. */
+  function recommendationStyleId(state, item) {
+    var candidate = item && item.style_skill_id;
+    if (candidate && templateById(state, "youtube", candidate)) return candidate;
+    return activeTemplateId(state, "youtube");
+  }
+
+  function recommendationStyleLabel(state, styleSkillId) {
+    var template = templateById(state, "youtube", styleSkillId);
+    return template ? (template.video_style || template.name || "") : "";
+  }
+
+  function applyRecommendationStyle(state, recommendationId, styleSkillId, styleLabel) {
+    var wantedId = String(recommendationId || "");
+    var label = styleLabel !== undefined ? styleLabel : recommendationStyleLabel(state, styleSkillId);
+    var changed = null;
+    var agents = (state && state.byAgent) || {};
+    Object.keys(agents).forEach(function (agentId) {
+      ["ads", "youtube"].forEach(function (division) {
+        var local = agents[agentId] && agents[agentId][division];
+        var items = (local && local.recommendations) || [];
+        items.forEach(function (item) {
+          if (!item || item.id !== wantedId) return;
+          item.style_skill_id = styleSkillId;
+          if (label) {
+            item.payload = item.payload || {};
+            item.payload.video_style = label;
+          }
+          changed = item;
+        });
+      });
+    });
+    return changed;
+  }
+
+  /* Global Video Style switch → every active recommended YouTube topic
+     follows it in loaded state (the backend persists the same sync). */
+  function syncYoutubeRecommendationStyles(state, templateId, styleLabel) {
+    if (!state || !templateId || !templateById(state, "youtube", templateId)) return 0;
+    var label = styleLabel !== undefined ? styleLabel : recommendationStyleLabel(state, templateId);
+    var count = 0;
+    var agents = (state.byAgent) || {};
+    Object.keys(agents).forEach(function (agentId) {
+      var local = agents[agentId] && agents[agentId].youtube;
+      var items = (local && local.recommendations) || [];
+      items.forEach(function (item) {
+        if (!item || item.division !== "youtube") return;
+        if (item.status !== "proposed" || item.archived) return;
+        item.style_skill_id = templateId;
+        if (label) {
+          item.payload = item.payload || {};
+          item.payload.video_style = label;
+        }
+        count += 1;
+      });
+    });
+    return count;
+  }
+
+  /* A recommended YouTube topic always renders with its own duration too.
+     Cards created before per-topic durations existed fall back to the active
+     global Duration config so no card shows a stale or missing selection.
+     A shorts preset stores seconds; a longform preset stores minutes —
+     exactly one axis is set at a time. */
+  function recommendationDuration(state, item) {
+    var mins = item && item.target_duration_min ? Number(item.target_duration_min) : null;
+    var secs = item && item.target_duration_sec ? Number(item.target_duration_sec) : null;
+    if (mins || secs) return { min: mins, sec: secs };
+    var profile = activeEditorialProfile(state);
+    var publishing = (profile && profile.publishing) || {};
+    if (publishing.preferred_format === "shorts") {
+      return { min: null, sec: Number(publishing.shorts_duration_sec || 60) };
+    }
+    return { min: Number(publishing.default_duration_min || 12), sec: null };
+  }
+
+  function recommendationDurationPreset(duration) {
+    if (!duration) return "";
+    if (duration.sec) return duration.sec + "s";
+    if (duration.min) return duration.min + "m";
+    return "";
+  }
+
+  function applyRecommendationDuration(state, recommendationId, durationMin, durationSec) {
+    var wantedId = String(recommendationId || "");
+    var mins = durationMin ? Number(durationMin) : null;
+    var secs = durationSec ? Number(durationSec) : null;
+    var changed = null;
+    var agents = (state && state.byAgent) || {};
+    Object.keys(agents).forEach(function (agentId) {
+      ["ads", "youtube"].forEach(function (division) {
+        var local = agents[agentId] && agents[agentId][division];
+        var items = (local && local.recommendations) || [];
+        items.forEach(function (item) {
+          if (!item || item.id !== wantedId) return;
+          item.target_duration_min = mins;
+          item.target_duration_sec = secs;
+          changed = item;
+        });
+      });
+    });
+    return changed;
+  }
+
+  /* Global Duration switch → every active recommended YouTube topic follows
+     it in loaded state (the backend persists the same sync). */
+  function syncYoutubeRecommendationDurations(state, durationMin, durationSec) {
+    var mins = durationMin ? Number(durationMin) : null;
+    var secs = durationSec ? Number(durationSec) : null;
+    if (!state || (!mins && !secs)) return 0;
+    var count = 0;
+    var agents = (state.byAgent) || {};
+    Object.keys(agents).forEach(function (agentId) {
+      var local = agents[agentId] && agents[agentId].youtube;
+      var items = (local && local.recommendations) || [];
+      items.forEach(function (item) {
+        if (!item || item.division !== "youtube") return;
+        if (item.status !== "proposed" || item.archived) return;
+        item.target_duration_min = mins;
+        item.target_duration_sec = secs;
+        count += 1;
+      });
+    });
+    return count;
+  }
+
   function agentById(state, agentId) {
     if (!state) return null;
     return agentState(state, agentId).detail || null;
@@ -522,6 +650,14 @@
     templatesFor: templatesFor,
     activeTemplateId: activeTemplateId,
     templateById: templateById,
+    recommendationStyleId: recommendationStyleId,
+    recommendationStyleLabel: recommendationStyleLabel,
+    applyRecommendationStyle: applyRecommendationStyle,
+    syncYoutubeRecommendationStyles: syncYoutubeRecommendationStyles,
+    recommendationDuration: recommendationDuration,
+    recommendationDurationPreset: recommendationDurationPreset,
+    applyRecommendationDuration: applyRecommendationDuration,
+    syncYoutubeRecommendationDurations: syncYoutubeRecommendationDurations,
     agentById: agentById,
     agentName: agentName,
     recommendationActions: recommendationActions,

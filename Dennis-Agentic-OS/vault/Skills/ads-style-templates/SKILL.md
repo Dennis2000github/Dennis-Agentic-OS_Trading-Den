@@ -45,6 +45,17 @@ builds on.
 
 ## Style catalog
 
+### Zack D. Films 3D Animation (`zack-d-3d-animation` v1)
+Stylized 3D animated product story — clean cutaway, physics-driven motion, ultra-tight hook. The default animation style; the video model stays switchable.
+
+- Format: `hero-reveal`
+- Platforms: TikTok, Reels, Shorts
+- Subject modes: faceless, character
+- Best for: gadgets, electronics, beauty, skincare, grooming, home, kitchen, tools
+- Hook: Open on the product mid-action with its most surprising feature already visible — first frame is the thumbnail.
+- Image instructions: Stylized 3D render of the product on a soft studio backdrop: matte PBR materials, three-point lighting with cool rim, subtle depth of field, candy-clean color grade. Product shape, color and proportions exactly as the supplied reference images.
+- Video instructions: Stylized 3D animated product story, 9:16 vertical: slow push-in onto the product as its boldest feature is already in view (hook), a clean cutaway or exploded beat showing how it works (only parts the reference images support), one satisfying physics moment (snap/click/pour), then a centered hero payoff. Smooth motivated camera moves, cuts on motion, no text subtitles, no dialogue.
+
 ### Mirror Shot (`mirror-shot` v1)
 Full-body try-on filmed through a mirror; outfit flip and pose transitions.
 

@@ -12,13 +12,21 @@ description: "Reverse-engineered structure of the reference video for the Outfit
 - Format: Outfit Transition (`outfit-transition`)
 - Subject-mode requirement: faceless / character
 - Audio: Sound on — mirror the reference's sound design; never carry third-party music into production unless the owner owns it.
-- Reverse engineering: structural analysis (probe + scene detection); no frame-by-frame vision pass yet — owner feedback refines this recipe.
+- Reverse engineering: visual analysis (probe + scene detection + keyframe vision pass — the motion timeline below is the mirror source).
 
 ## Captured structure
 - Duration: 11.04
 - Aspect: 9:16
 - Clip to mirror: first ~15.0s of the structure (AI video generator range).
-- Beats: 2 scene beat(s): 1. 0.0s → 2. 10.9s.
+- Beats: 4 action beat(s): 0.0-2.5s Woman turns around in casual heart-print shirt and pink pants → 2.5-5.5s Woman picks up and handles the black chain handbag → 5.5-8.5s Transition to red evening dress while holding the handbag → 8.5-11.0s Model walks forward and poses for the final look close-up.
+- Camera: medium shot to full body shot, with close-ups eye-level slightly handheld or static framing capturing the model's rotation and walk none (confidence 0.9)
+- Setting: indoor room featuring white walls, a photo collage frame, a guitar on a stand, and a doorway · warm indoor ambient lighting
+
+## Motion timeline (per-beat actions to mirror)
+- [0.0-2.5s] Woman turns around in casual heart-print shirt and pink pants (intent: display initial casual outfit)
+- [2.5-5.5s] Woman picks up and handles the black chain handbag (intent: introduce product, product interaction)
+- [5.5-8.5s] Transition to red evening dress while holding the handbag (intent: showcase alternative evening look, product interaction)
+- [8.5-11.0s] Model walks forward and poses for the final look close-up (intent: showcase final look, product interaction)
 
 ## Production rules
 - Reuse this recipe for every product produced with this reference — never re-download or re-analyze the source video.

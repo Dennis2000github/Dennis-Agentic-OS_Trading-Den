@@ -196,11 +196,35 @@ def find_active_recommendation(dedupe_key):
     return None
 
 
+def _snapshot_youtube_durations(config_snapshot):
+    """Duration defaults captured from the execution snapshot's publishing
+    config: a shorts preset stores seconds, a longform preset stores minutes
+    (the same shape the topic backlog and the global Duration select use)."""
+    channel = (config_snapshot or {}).get("channel") or {}
+    publishing = channel.get("publishing") or {}
+    if publishing.get("preferred_format") == "shorts":
+        return None, common.clamp_int(publishing.get("shorts_duration_sec"), 5, 180, 60)
+    template = (config_snapshot or {}).get("template") or {}
+    mins = publishing.get("default_duration_min") or template.get("default_duration_min")
+    return common.clamp_int(mins, 1, 120, 12), None
+
+
 def create_recommendation(agent_id, division, execution_id, capability, template_id,
                           config_snapshot, title, summary, payload, sources,
                           relevance_score, opportunity=None, competition=None,
-                          evidence_status="hypothesis", dedupe_key=None):
+                          evidence_status="hypothesis", dedupe_key=None,
+                          style_skill_id=None,
+                          target_duration_min=None, target_duration_sec=None):
     stamp = common.now()
+    if style_skill_id is None and division == "youtube":
+        # Default every recommended topic to the active video style captured
+        # in the execution snapshot. Older records without the field fall
+        # back to the active global style at read/draft time.
+        style_skill_id = (config_snapshot or {}).get("template_id") or None
+    if division == "youtube" and target_duration_min is None and target_duration_sec is None:
+        # Every recommended topic owns its duration too: discovery starts it
+        # at the active global Duration captured in the snapshot.
+        target_duration_min, target_duration_sec = _snapshot_youtube_durations(config_snapshot)
     record = {
         "id": common.new_id("rec_"),
         "agent_id": agent_id,
@@ -208,6 +232,9 @@ def create_recommendation(agent_id, division, execution_id, capability, template
         "execution_id": execution_id,
         "capability": capability,
         "template_id": template_id,
+        "style_skill_id": style_skill_id or None,
+        "target_duration_min": int(target_duration_min) if target_duration_min else None,
+        "target_duration_sec": int(target_duration_sec) if target_duration_sec else None,
         "config_snapshot": copy.deepcopy(config_snapshot),
         "title": common.clean_text(title, "Title", 300, required=True),
         "summary": common.clean_text(summary, "Summary", 2000),
@@ -285,6 +312,117 @@ def get_recommendation(recommendation_id):
         if item.get("id") == str(recommendation_id or ""):
             return copy.deepcopy(item)
     raise common.CosmosError("recommendation_not_found", "Recommendation not found.", 404)
+
+
+def update_recommendation_payload(recommendation_id, payload):
+    """Persist generated packaging metadata without changing owner status."""
+    if not isinstance(payload, dict):
+        raise common.CosmosError("invalid_recommendation", "Recommendation payload must be an object.", 400)
+
+    def mutate(item):
+        item["payload"] = common.public(payload)
+
+    return _update(recommendation_id, mutate)
+
+
+def set_recommendation_style(recommendation_id, style_skill_id, style_label=None):
+    """Set the per-topic video style chosen for one recommendation card."""
+    def mutate(item):
+        item["style_skill_id"] = style_skill_id or None
+        if style_skill_id and style_label:
+            payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+            payload["video_style"] = style_label
+            item["payload"] = payload
+
+    return _update(recommendation_id, mutate)
+
+
+def sync_recommendation_styles(division, style_skill_id, style_label=None,
+                               statuses=("proposed",)):
+    """Apply the global video style to every active recommendation in a division.
+
+    Called when the owner switches the global Video Style config so all live
+    recommended topics stay synchronized. Drafted/rejected/archived records
+    keep the style they shipped with.
+    """
+    if not style_skill_id:
+        return []
+    wanted_statuses = set(statuses or ())
+    updated_ids = []
+    with common.acquire():
+        items = _load_recommendations()
+        for item in items:
+            if item.get("division") != division:
+                continue
+            if item.get("archived"):
+                continue
+            if (item.get("status") or "proposed") not in wanted_statuses:
+                continue
+            item["style_skill_id"] = style_skill_id
+            if style_label:
+                payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+                payload["video_style"] = style_label
+                item["payload"] = payload
+            item["updated_at"] = common.now()
+            item["updated_iso"] = common.iso(item["updated_at"])
+            updated_ids.append(item.get("id"))
+        if updated_ids:
+            _save_recommendations(items)
+    return updated_ids
+
+
+def set_recommendation_duration(recommendation_id, duration_min=None, duration_sec=None):
+    """Set the per-topic duration chosen for one recommendation card.
+
+    Exactly one axis is stored at a time — a shorts preset stores seconds and
+    clears minutes; a longform preset stores minutes and clears seconds (the
+    same semantics as the global Duration preset select).
+    """
+    mins = int(duration_min) if duration_min else None
+    secs = int(duration_sec) if duration_sec else None
+    if mins:
+        secs = None
+    elif secs:
+        mins = None
+
+    def mutate(item):
+        item["target_duration_min"] = mins
+        item["target_duration_sec"] = secs
+
+    return _update(recommendation_id, mutate)
+
+
+def sync_recommendation_durations(division, duration_min=None, duration_sec=None,
+                                  statuses=("proposed",)):
+    """Apply the global Duration config to every active recommendation in a
+    division. Called when the owner switches the global Duration so all live
+    recommended topics stay synchronized; drafted/rejected/archived records
+    keep the duration they shipped with."""
+    mins = int(duration_min) if duration_min else None
+    secs = int(duration_sec) if duration_sec else None
+    if mins:
+        secs = None
+    if not mins and not secs:
+        return []
+    wanted_statuses = set(statuses or ())
+    updated_ids = []
+    with common.acquire():
+        items = _load_recommendations()
+        for item in items:
+            if item.get("division") != division:
+                continue
+            if item.get("archived"):
+                continue
+            if (item.get("status") or "proposed") not in wanted_statuses:
+                continue
+            item["target_duration_min"] = mins
+            item["target_duration_sec"] = secs
+            item["updated_at"] = common.now()
+            item["updated_iso"] = common.iso(item["updated_at"])
+            updated_ids.append(item.get("id"))
+        if updated_ids:
+            _save_recommendations(items)
+    return updated_ids
 
 
 def _update(recommendation_id, mutate):

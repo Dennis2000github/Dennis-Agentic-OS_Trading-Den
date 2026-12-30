@@ -33,6 +33,7 @@ from . import genesis_store as store
 from . import studio_media
 from . import studio_workspaces
 from . import youtube_channels
+from . import youtube_production
 from . import youtube_scripts
 from . import youtube_topics
 
@@ -137,6 +138,18 @@ def _clean_scene(value):
             "model_id": common.clean_text(generation.get("model_id"), "Generation model", 120),
             "prompt": common.clean_text(generation.get("prompt"), "Generation prompt", 8000),
         }
+        # Reference materials ride in params (image_urls / video_urls /
+        # audio_urls — local studio media, materialized to provider URLs at
+        # render time). Stripping them would turn a reference-driven
+        # generation into a prompt-only one, so they pass through verbatim.
+        params = generation.get("params")
+        if isinstance(params, dict) and params:
+            scene["generation"]["params"] = params
+        # The compiled motion prompt is kept for provenance/inspection (the
+        # render worker reads generation.prompt, not this field).
+        if value.get("motion_prompt"):
+            scene["motion_prompt"] = common.clean_text(
+                value.get("motion_prompt"), "Motion prompt", 4000)
         scene["status"] = "pending_media"
     return scene
 
@@ -524,6 +537,7 @@ def _youtube_draft_rows():
                 # Card render inputs: target duration (channel default) and
                 # the chosen video-style skill for this topic.
                 "format": topic.get("format") or "longform",
+                "aspect_ratio": topic.get("aspect_ratio") or ("9:16" if topic.get("format") == "shorts" else "16:9"),
                 "duration_min": topic.get("target_duration_min") or ((channel.get("publishing") or {}).get("default_duration_min")),
                 "duration_sec": topic.get("target_duration_sec") or ((channel.get("publishing") or {}).get("shorts_duration_sec")),
                 "parent_topic_id": topic.get("parent_topic_id"),
@@ -809,6 +823,47 @@ def _source_ads_recommendation(rec_id):
     }
 
 
+def _source_ads_motion_dna(project_id):
+    """Intake source: a compiled MOTION DNA reconstruction package.
+
+    MOTION DNA tracks its own production jobs on the project record, so the
+    advance hook is an honest no-op (same contract as recommendations)."""
+    from . import ads_motion_dna
+    project = ads_motion_dna.get_project(project_id)
+    package = project.get("package") or {}
+    if not package:
+        raise common.CosmosError(
+            "not_eligible",
+            "The MOTION DNA project has no compiled reconstruction package.", 409)
+    mapping = project.get("mapping") or {}
+    record = dict(project)
+    record["title"] = project.get("name") or "Motion DNA reconstruction"
+    return {
+        "record": record,
+        "source": {
+            "kind": "ads_motion_dna",
+            "id": project.get("id"),
+            "title": record["title"],
+            "description": ((package.get("1_reference_summary") or {}).get("summary")
+                            or (mapping.get("product") or {}).get("name") or ""),
+            "channel_id": None,
+            "brief_id": None,
+            "studio_project_id": None,
+            "topic_id": None,
+            "recommendation_id": project.get("recommendation_id"),
+            "execution_id": None,
+            "agent_id": None,
+            "status_at_intake": project.get("status"),
+            "config_snapshot": {
+                "package_version": package.get("version"),
+                "subject_mode": mapping.get("subject_mode"),
+                "reference": project.get("reference"),
+            },
+        },
+        "advance": lambda: None,
+    }
+
+
 def _source_ads_product(product_id):
     product = ads_backlog.get_product(product_id)
     if product.get("archived") or product.get("deleted_at"):
@@ -881,9 +936,10 @@ def _source_youtube_topic(topic_id, channel_id=None):
             # the chosen video-style skill, the narration voice, format and
             # target duration.
             "style_skill_id": topic.get("style_skill_id") or channel.get("style_template_id") or None,
-            "voice": channel.get("default_voice") or None,
+            "voice": youtube_production.resolve_edge_voice(channel.get("default_voice")),
             "format": topic_format,
-            "video_format": "9:16" if topic_format == "shorts" else "16:9",
+            "aspect_ratio": topic.get("aspect_ratio") or ("9:16" if topic_format == "shorts" else "16:9"),
+            "video_format": topic.get("aspect_ratio") or ("9:16" if topic_format == "shorts" else "16:9"),
             "target_platforms": ["youtube_shorts"] if topic_format == "shorts" else ["youtube"],
             "duration_min": duration_min,
             "duration_sec": duration_sec,
@@ -1002,12 +1058,12 @@ def create_project(payload):
     source_id = common.clean_text(payload.get("source_id"), "Source id", 80, required=True)
     if source_kind not in (
         "ads_product", "ads_project", "youtube_topic", "youtube_project",
-        "ads_recommendation",
+        "ads_recommendation", "ads_motion_dna",
     ):
         raise common.CosmosError(
             "invalid_field",
-            "Source kind must be ads_product, ads_project, youtube_topic, youtube_project "
-            "or ads_recommendation.",
+            "Source kind must be ads_product, ads_project, youtube_topic, youtube_project, "
+            "ads_recommendation or ads_motion_dna.",
         )
     existing = store.find_active_by_source(source_kind, source_id)
     if existing:
@@ -1032,6 +1088,8 @@ def create_project(payload):
         resolved = _source_ads_product(source_id)
     elif source_kind == "ads_recommendation":
         resolved = _source_ads_recommendation(source_id)
+    elif source_kind == "ads_motion_dna":
+        resolved = _source_ads_motion_dna(source_id)
     elif source_kind == "youtube_topic":
         resolved = _source_youtube_topic(source_id, payload.get("channel_id"))
     else:
@@ -1093,7 +1151,9 @@ def create_project(payload):
             return [chunk[:limit] for chunk in chunks if chunk.strip()][:max_chunks]
 
         for section in (script.get("sections") or [])[:SCENE_MAX]:
-            narration = common.clean_text(section.get("narration"), "Narration", 40_000)
+            narration = youtube_scripts.clean_narration(section.get("narration"))
+            if not narration:
+                continue
             chunks = _narration_chunks(narration) or [narration[:2000]]
             base_title = common.clean_text(section.get("heading"), "Scene title", 160) or "Scene"
             for index, chunk in enumerate(chunks, start=1):
@@ -1179,6 +1239,8 @@ def create_project(payload):
             "created_via": payload.get("auto_started") and "script_auto" or "genesis_intake",
         },
         "scenes": scenes,
+        "review_context": payload.get("review_context")
+        if isinstance(payload.get("review_context"), dict) else None,
         "references": {
             "model_media_ids": _clean_media_id_list(payload.get("model_media_ids"), "Model references"),
             "product_media_ids": _clean_media_id_list(payload.get("product_media_ids"), "Product references"),

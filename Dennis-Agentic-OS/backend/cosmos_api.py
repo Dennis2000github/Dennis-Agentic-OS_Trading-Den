@@ -523,7 +523,7 @@ def _post(parts, body, query):
         action = parts[2]
         if action == "draft":
             draft_kwargs = {"style_skill_id": body.get("style_skill_id")}
-            for field in ("format", "duration_min", "duration_sec", "thumbnail_mode"):
+            for field in ("format", "duration_min", "duration_sec", "aspect_ratio", "thumbnail_mode"):
                 if field in body and body.get(field) is not None:
                     draft_kwargs[field] = body.get(field)
             result = cosmos_backlog.draft(recommendation_id, **draft_kwargs)
@@ -536,6 +536,18 @@ def _post(parts, body, query):
             except Exception:
                 pass
             return 200, result
+        if action == "style":
+            updated = cosmos_backlog.set_recommendation_style(
+                recommendation_id, body.get("style_skill_id"),
+            )
+            return 200, {"ok": True, "recommendation": updated}
+        if action == "duration":
+            updated = cosmos_backlog.set_recommendation_duration(
+                recommendation_id, body.get("duration_min"), body.get("duration_sec"),
+            )
+            return 200, {"ok": True, "recommendation": updated}
+        if action == "thumbnail":
+            return 200, {"recommendation": cosmos_engine.prepare_recommendation_thumbnail(recommendation_id)}
         if action == "reject":
             return 200, cosmos_backlog.reject(recommendation_id, body.get("note"), preset=body.get("preset"))
         if action == "refine":

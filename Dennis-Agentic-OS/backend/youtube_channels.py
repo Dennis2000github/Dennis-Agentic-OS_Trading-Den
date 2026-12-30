@@ -513,6 +513,10 @@ def _clean_publishing(value, existing=None):
         "default_duration_min": 12,
         "shorts_duration_sec": 60,
         "preferred_format": "longform",
+        # Step 1 of the video-style workflow: the owner confirms the canvas
+        # before choosing a topic. Keep it on the editorial profile so every
+        # recommendation and topic handoff uses the same decision.
+        "aspect_ratio": "16:9",
         "thumbnail_mode": "strategist_style",
     }
     if isinstance(existing, dict):
@@ -547,6 +551,11 @@ def _clean_publishing(value, existing=None):
         if fmt not in ("longform", "shorts"):
             raise ChannelError("invalid_channel", "preferred_format must be longform or shorts.")
         base["preferred_format"] = fmt
+    if value.get("aspect_ratio") is not None:
+        aspect = str(value.get("aspect_ratio") or "").strip()
+        if aspect not in ("16:9", "9:16", "1:1", "4:5"):
+            raise ChannelError("invalid_channel", "aspect_ratio must be 16:9, 9:16, 1:1, or 4:5.")
+        base["aspect_ratio"] = aspect
     if value.get("thumbnail_mode") is not None:
         mode = str(value.get("thumbnail_mode") or "").strip().lower()
         if mode not in ("strategist_style", "strategist_channel", "disabled"):

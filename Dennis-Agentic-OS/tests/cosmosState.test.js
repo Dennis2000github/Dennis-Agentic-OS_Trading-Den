@@ -170,6 +170,103 @@ ok("configuration helpers pick the right template list", () => {
   assert.strictEqual(Cosmos.templateById(state, "ads", "home-living").id, "home-living");
 });
 
+ok("recommended topics keep a per-topic video style that syncs globally", () => {
+  const state = Cosmos.emptyState();
+  Cosmos.mergeOverview(state, {
+    agents: [{ id: "andromeda", name: "ANDROMEDA" }],
+    config: {
+      ads_templates: [{ id: "home-living", name: "Home & Living" }],
+      youtube_templates: [
+        { id: "video-vox-editorial-explainer", name: "Vox", video_style: "Vox — Editorial Explainer" },
+        { id: "video-zack-d-3d-explainer", name: "Zack", video_style: "Zack D. — 3D Explainer" }
+      ],
+      active_ads_template_id: "home-living",
+      active_youtube_template_id: "video-zack-d-3d-explainer"
+    }
+  });
+  const legacy = { id: "rec_legacy", division: "youtube", status: "proposed", payload: {} };
+  const chosen = {
+    id: "rec_chosen", division: "youtube", status: "proposed",
+    style_skill_id: "video-vox-editorial-explainer", payload: {}
+  };
+  const drafted = {
+    id: "rec_drafted", division: "youtube", status: "drafted",
+    style_skill_id: "video-vox-editorial-explainer", payload: {}
+  };
+  Cosmos.setDivisionData(state, "andromeda", "youtube", {
+    recommendations: [legacy, chosen, drafted],
+    executions: []
+  });
+
+  // Legacy cards without a stored style fall back to the active global style.
+  assert.strictEqual(Cosmos.recommendationStyleId(state, legacy), "video-zack-d-3d-explainer");
+  assert.strictEqual(Cosmos.recommendationStyleId(state, chosen), "video-vox-editorial-explainer");
+  assert.strictEqual(Cosmos.recommendationStyleId(state, { id: "rec_bare" }), "video-zack-d-3d-explainer");
+  assert.strictEqual(Cosmos.recommendationStyleLabel(state, "video-vox-editorial-explainer"), "Vox — Editorial Explainer");
+
+  // Owner overrides one topic independently from the global config.
+  const updated = Cosmos.applyRecommendationStyle(state, "rec_legacy", "video-vox-editorial-explainer");
+  assert.strictEqual(updated.style_skill_id, "video-vox-editorial-explainer");
+  assert.strictEqual(updated.payload.video_style, "Vox — Editorial Explainer");
+
+  // Switching the global style synchronizes active proposed YouTube topics only.
+  const synced = Cosmos.syncYoutubeRecommendationStyles(state, "video-zack-d-3d-explainer");
+  assert.strictEqual(synced, 2);
+  assert.strictEqual(legacy.style_skill_id, "video-zack-d-3d-explainer");
+  assert.strictEqual(legacy.payload.video_style, "Zack D. — 3D Explainer");
+  assert.strictEqual(chosen.style_skill_id, "video-zack-d-3d-explainer");
+  assert.strictEqual(drafted.style_skill_id, "video-vox-editorial-explainer");
+  assert.strictEqual(Cosmos.syncYoutubeRecommendationStyles(state, "missing-style"), 0);
+});
+
+ok("recommended topics carry their own duration with global fallback", () => {
+  const state = Cosmos.emptyState();
+  Cosmos.mergeOverview(state, {
+    channels: [{
+      id: "ytch_1", name: "Test Channel",
+      publishing: { preferred_format: "longform", default_duration_min: 9, shorts_duration_sec: 45 }
+    }],
+    config: { active_youtube_channel_id: "ytch_1" }
+  });
+  const cardMin = { id: "rec_min", division: "youtube", status: "proposed", target_duration_min: 20 };
+  const cardSec = { id: "rec_sec", division: "youtube", status: "proposed", target_duration_sec: 45 };
+  const legacy = { id: "rec_legacy", division: "youtube", status: "proposed" };
+  Cosmos.setDivisionData(state, "andromeda", "youtube", {
+    recommendations: [cardMin, cardSec, legacy], executions: []
+  });
+
+  // A stored per-topic duration wins; legacy cards fall back to the global
+  // Duration config (a longform preset in minutes, a shorts preset in secs).
+  assert.deepStrictEqual(Cosmos.recommendationDuration(state, cardMin), { min: 20, sec: null });
+  assert.deepStrictEqual(Cosmos.recommendationDuration(state, cardSec), { min: null, sec: 45 });
+  assert.deepStrictEqual(Cosmos.recommendationDuration(state, legacy), { min: 9, sec: null });
+  assert.strictEqual(Cosmos.recommendationDurationPreset(Cosmos.recommendationDuration(state, cardSec)), "45s");
+  assert.strictEqual(Cosmos.recommendationDurationPreset(Cosmos.recommendationDuration(state, legacy)), "9m");
+
+  // Owner overrides one topic's duration independently.
+  const updated = Cosmos.applyRecommendationDuration(state, "rec_legacy", null, 30);
+  assert.strictEqual(updated.target_duration_sec, 30);
+  assert.strictEqual(updated.target_duration_min, null);
+
+  // Switching the global Duration synchronizes active proposed topics only.
+  const state2 = Cosmos.emptyState();
+  const proposed = { id: "rec_p", division: "youtube", status: "proposed", target_duration_min: 9 };
+  const drafted = { id: "rec_d", division: "youtube", status: "drafted", target_duration_min: 9 };
+  const ads = { id: "rec_a", division: "ads", status: "proposed", target_duration_min: 9 };
+  Cosmos.setDivisionData(state2, "andromeda", "youtube", {
+    recommendations: [proposed, drafted], executions: []
+  });
+  Cosmos.setDivisionData(state2, "andromeda", "ads", {
+    recommendations: [ads], executions: []
+  });
+  assert.strictEqual(Cosmos.syncYoutubeRecommendationDurations(state2, null, 30), 1);
+  assert.strictEqual(proposed.target_duration_sec, 30);
+  assert.strictEqual(proposed.target_duration_min, null);
+  assert.strictEqual(drafted.target_duration_min, 9); // drafted keeps its shipped duration
+  assert.strictEqual(ads.target_duration_min, 9);     // ads cards are untouched
+  assert.strictEqual(Cosmos.syncYoutubeRecommendationDurations(state2, null, null), 0);
+});
+
 ok("recommendation actions respect the lifecycle", () => {
   assert.deepStrictEqual(Cosmos.recommendationActions("proposed"), {
     draft: true, reject: true, refine: true, validateAffiliate: true

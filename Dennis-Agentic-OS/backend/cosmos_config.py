@@ -534,6 +534,18 @@ def set_active_template(domain, template_id):
                 youtube_channels.update_channel(channel["id"], {"style_template_id": found["id"]})
         except Exception:
             pass  # sync is best-effort; the template switch itself succeeded
+        # Global Video Style is master for the live recommendation boards:
+        # every active recommended YouTube topic follows the switch so no
+        # card keeps a stale per-topic style.
+        try:
+            from . import cosmos_store
+
+            style_label = found.get("video_style") or found.get("name") or found["id"]
+            cosmos_store.sync_recommendation_styles(
+                "youtube", found["id"], style_label=style_label,
+            )
+        except Exception:
+            pass  # sync is best-effort; recommendations also fall back on read
     return {"active_%s_template_id" % domain: found["id"]}
 
 
@@ -626,11 +638,12 @@ THUMBNAIL_MODES = ("strategist_style", "strategist_channel", "disabled")
 
 
 def set_youtube_production_config(payload, channel_id=None):
-    """Update Andromeda's YouTube duration + thumbnail strategist configuration."""
+    """Update Andromeda's Step-1 format + production configuration."""
     if not isinstance(payload, dict):
         raise common.CosmosError("invalid_config", "Production config payload must be a JSON object.", 400)
     channel = _resolve_channel(channel_id)
     publishing = dict(channel.get("publishing") or {})
+    previous_publishing = dict(publishing)
     preset = str(payload.get("duration_preset") or "").strip().lower()
     if preset:
         if preset.endswith("s") and preset[:-1].isdigit():
@@ -649,6 +662,11 @@ def set_youtube_production_config(payload, channel_id=None):
         publishing["default_duration_min"] = common.clamp_int(payload.get("default_duration_min"), 1, 120, 12)
     if payload.get("preferred_format") in ("longform", "shorts"):
         publishing["preferred_format"] = payload["preferred_format"]
+    if payload.get("aspect_ratio") is not None:
+        aspect = str(payload.get("aspect_ratio") or "").strip()
+        if aspect not in ("16:9", "9:16", "1:1", "4:5"):
+            raise common.CosmosError("invalid_aspect_ratio", "Aspect ratio must be 16:9, 9:16, 1:1, or 4:5.", 400)
+        publishing["aspect_ratio"] = aspect
     if payload.get("thumbnail_mode") is not None:
         mode = str(payload.get("thumbnail_mode") or "").strip().lower()
         if mode not in THUMBNAIL_MODES:
@@ -656,6 +674,27 @@ def set_youtube_production_config(payload, channel_id=None):
         publishing["thumbnail_mode"] = mode
 
     updated = update_youtube_channel(channel["id"], {"publishing": publishing})
+    # Global Duration switch → every active recommended topic follows it.
+    # Only a real duration change syncs; saving the thumbnail mode must not
+    # stomp the durations the owner set per card. Drafted/rejected records
+    # keep the duration they shipped with.
+    duration_changed = (
+        previous_publishing.get("default_duration_min") != publishing.get("default_duration_min")
+        or previous_publishing.get("shorts_duration_sec") != publishing.get("shorts_duration_sec")
+        or previous_publishing.get("preferred_format") != publishing.get("preferred_format")
+    )
+    if duration_changed:
+        try:
+            from . import cosmos_store
+
+            shorts_now = publishing.get("preferred_format") == "shorts"
+            cosmos_store.sync_recommendation_durations(
+                "youtube",
+                duration_min=None if shorts_now else publishing.get("default_duration_min"),
+                duration_sec=publishing.get("shorts_duration_sec") if shorts_now else None,
+            )
+        except Exception:
+            pass  # sync is best-effort; cards also fall back on draft
     # Keep the active YouTube template's default_duration_min aligned when longform changes.
     if publishing.get("default_duration_min") and publishing.get("preferred_format") == "longform":
         with common.acquire():

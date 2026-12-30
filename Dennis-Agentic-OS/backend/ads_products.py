@@ -572,31 +572,47 @@ def get_creative_selection():
     except (OSError, ValueError):
         data = {}
     mode = data.get("mode") if data.get("mode") in SELECTION_MODES else "auto"
+    from . import ads_recommendations
     return {
         "mode": mode,
         "format_id": str(data.get("format_id") or "") if mode == "format" else None,
         "style_id": str(data.get("style_id") or "") if mode == "style" else None,
+        # Global Ads Duration (whole seconds, default 10s). Every new
+        # recommendation starts here; switching it syncs active cards.
+        "duration_seconds": ads_recommendations.clean_duration_seconds(
+            data.get("duration_seconds"), ads_recommendations.DEFAULT_DURATION_SECONDS),
         "updated_iso": data.get("updated_iso"),
     }
 
 
-def set_creative_selection(mode, format_id=None, style_id=None):
+def set_creative_selection(mode, format_id=None, style_id=None, duration_seconds=None):
+    from . import ads_recommendations
+    current = get_creative_selection()
+    # ``mode`` is optional: a Duration-only update keeps the stored creative
+    # mode (and its pinned format/style) untouched.
+    if mode is None or str(mode).strip() == "":
+        mode = current["mode"]
     mode = str(mode or "auto").strip()
     if mode not in SELECTION_MODES:
         raise ProductError("Selection mode must be auto, format or style.", "invalid_selection_mode")
     payload = {"mode": mode, "format_id": None, "style_id": None}
     if mode == "format":
         from . import video_formats
-        video_formats.get_format(format_id)  # raises when unknown
-        payload["format_id"] = str(format_id)[:80]
+        video_formats.get_format(format_id or current.get("format_id"))  # raises when unknown
+        payload["format_id"] = str(format_id or current.get("format_id"))[:80]
     if mode == "style":
         from . import ads_styles
-        if str(style_id or "").startswith("format:"):
+        effective_style = style_id or current.get("style_id")
+        if str(effective_style or "").startswith("format:"):
             payload["mode"] = "format"
-            payload["format_id"] = str(style_id)[len("format:"):]
+            payload["format_id"] = str(effective_style)[len("format:"):]
         else:
-            ads_styles.get_style(style_id)  # raises when unknown
-            payload["style_id"] = str(style_id)[:80]
+            ads_styles.get_style(effective_style)  # raises when unknown
+            payload["style_id"] = str(effective_style)[:80]
+    if duration_seconds is not None:
+        payload["duration_seconds"] = ads_recommendations.clean_duration_seconds(duration_seconds)
+    else:
+        payload["duration_seconds"] = current.get("duration_seconds")
     import datetime
     payload["updated_iso"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -615,6 +631,19 @@ def set_creative_selection(mode, format_id=None, style_id=None):
         except OSError:
             pass
         raise
+    # Global switch → every active Ads recommendation follows (the backend
+    # mirror of the UI sync): style into style-mode recommendations, duration
+    # into all of them. Best-effort — the saved selection always stands.
+    try:
+        style_changed = payload.get("style_id") and payload.get("style_id") != current.get("style_id")
+        duration_changed = payload.get("duration_seconds") != current.get("duration_seconds")
+        if style_changed or duration_changed:
+            ads_recommendations.sync_creative(
+                style_id=payload.get("style_id") if style_changed else None,
+                duration_seconds=payload.get("duration_seconds") if duration_changed else None,
+            )
+    except Exception:  # noqa: BLE001 — sync never blocks the owner's save
+        pass
     return payload
 
 
@@ -1024,6 +1053,9 @@ def _craft_shared(record):
         "subject_mode": subject_mode,
         "character": resolved_character if resolved_character["mode"] == "character" else None,
         "character_block": character_block,
+        # The global Ads Duration (default 10s) is frozen into every new
+        # recommendation; the owner can change it per card afterwards.
+        "duration_seconds": craft_selection.get("duration_seconds"),
     })
     # The Autonomous loop's SEO leg: candidates found by the category
     # search get a High-CTR / SEO title applied automatically (AI first,

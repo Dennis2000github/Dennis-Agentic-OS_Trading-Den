@@ -1185,3 +1185,115 @@ body.is-marqueeing #studio-view .collart-assetcard {
 @media (max-width: 720px) {
   #studio-view .collart-shopee-results { grid-template-columns: 1fr; }
 }
+
+/* ---------------------------------------------------------------------------
+ * MOTION DNA — reference reconstruction overlay (cosmosMotionDna.js)
+ * ------------------------------------------------------------------------- */
+.cosmos-mdna-overlay {
+  position: fixed; inset: 0; z-index: 9999;
+  background: rgba(8, 10, 16, 0.72);
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px;
+}
+.cosmos-mdna-overlay.hidden { display: none; }
+.cosmos-mdna-modal {
+  width: min(860px, 100%); max-height: 88vh; overflow: hidden;
+  display: flex; flex-direction: column;
+  background: var(--uupm-surface, #14161d);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+}
+.cosmos-mdna-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px; font-weight: 600; font-size: 13px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.cosmos-mdna-body { padding: 16px; overflow-y: auto; font-size: 12.5px; }
+.cosmos-mdna-status {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap;
+}
+.cosmos-mdna-status strong { font-size: 14px; }
+.cosmos-mdna-error {
+  width: 100%; color: #ff8b8b; font-size: 12px;
+}
+.cosmos-mdna-pill {
+  padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  background: rgba(255, 255, 255, 0.08); text-transform: uppercase; letter-spacing: 0.4px;
+}
+.cosmos-mdna-pill.is-running { background: rgba(80, 150, 255, 0.2); color: #8ec2ff; }
+.cosmos-mdna-pill.is-ok { background: rgba(70, 200, 140, 0.18); color: #7ce0b2; }
+.cosmos-mdna-pill.is-error { background: rgba(255, 90, 90, 0.18); color: #ff9c9c; }
+.cosmos-mdna-card {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px; padding: 12px 14px; margin-bottom: 12px;
+  background: rgba(255, 255, 255, 0.025);
+}
+.cosmos-mdna-card h4 {
+  margin: 0 0 8px; font-size: 12px; text-transform: uppercase;
+  letter-spacing: 0.6px; opacity: 0.85;
+}
+.cosmos-mdna-qual {
+  font-weight: 400; text-transform: none; letter-spacing: 0;
+  opacity: 0.7; font-size: 11px;
+}
+.cosmos-mdna-note { opacity: 0.8; margin: 6px 0; }
+.cosmos-mdna-meta { opacity: 0.8; margin: 4px 0; }
+.cosmos-mdna-intent { opacity: 0.6; }
+.cosmos-mdna-list { margin: 6px 0; padding-left: 18px; }
+.cosmos-mdna-list li { margin: 4px 0; }
+.cosmos-mdna-warn { color: #ffcf7a; }
+.cosmos-mdna-guards { list-style: none; margin: 6px 0; padding: 0; }
+.cosmos-mdna-guard {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline;
+  padding: 5px 8px; margin: 3px 0; border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04); font-size: 11.5px;
+}
+.cosmos-mdna-guard.is-pass strong::before { content: "✓ "; color: #7ce0b2; }
+.cosmos-mdna-guard.is-warn strong::before { content: "▲ "; color: #ffcf7a; }
+.cosmos-mdna-guard.is-fail strong::before { content: "✕ "; color: #ff9c9c; }
+.cosmos-mdna-guard.is-unavailable { opacity: 0.55; }
+.cosmos-mdna-table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12px; }
+.cosmos-mdna-table th {
+  text-align: left; opacity: 0.6; font-size: 10.5px; text-transform: uppercase;
+  letter-spacing: 0.5px; padding: 4px 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.cosmos-mdna-table td { padding: 6px; vertical-align: top; border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
+.cosmos-mdna-mode {
+  padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+}
+.cosmos-mdna-mode.is-preserve { background: rgba(80, 150, 255, 0.16); color: #8ec2ff; }
+.cosmos-mdna-mode.is-retarget { background: rgba(255, 170, 60, 0.16); color: #ffcf7a; }
+.cosmos-mdna-shots, .cosmos-mdna-maplist { display: flex; flex-wrap: wrap; gap: 8px; }
+.cosmos-mdna-maplist { flex-direction: column; }
+.cosmos-mdna-shotwrap { position: relative; width: 72px; height: 72px; cursor: pointer; }
+.cosmos-mdna-shotwrap img, .cosmos-mdna-shot {
+  width: 100%; height: 100%; object-fit: cover; border-radius: 8px;
+  border: 2px solid transparent; display: block;
+}
+.cosmos-mdna-shotwrap.is-selected img { border-color: #6ea8ff; }
+.cosmos-mdna-shotwrap input { position: absolute; opacity: 0; inset: 0; }
+.cosmos-mdna-maprow {
+  display: grid; grid-template-columns: 1.2fr auto 1fr; gap: 6px; align-items: center;
+  width: 100%;
+}
+.cosmos-mdna-maprow input, .cosmos-mdna-maprow select,
+.cosmos-mdna-field select, .cosmos-mdna-field input {
+  background: rgba(255, 255, 255, 0.06); color: inherit;
+  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 7px;
+  padding: 5px 8px; font-size: 12px;
+}
+.cosmos-mdna-field { display: block; margin: 8px 0; }
+.cosmos-mdna-field span { display: block; opacity: 0.7; margin-bottom: 4px; font-size: 11.5px; }
+.cosmos-mdna-field input { width: 100%; }
+.cosmos-mdna-file { margin: 8px 0; font-size: 12px; }
+.cosmos-mdna-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.cosmos-mdna-approval {
+  border: 1px solid rgba(255, 207, 122, 0.35); background: rgba(255, 207, 122, 0.07);
+  border-radius: 9px; padding: 10px 12px; margin: 10px 0;
+}
+.cosmos-mdna-video {
+  width: 100%; max-height: 320px; border-radius: 9px; margin: 8px 0;
+  background: #000;
+}
+body.cosmos-mdna-open { overflow: hidden; }

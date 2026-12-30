@@ -53,6 +53,7 @@
     recs: [],
     formats: [],
     formatsLoaded: false,
+    creative: null,          // global creative selection: mode + style + duration
     categories: [],
     references: [],
     referencesLoaded: false,
@@ -67,6 +68,7 @@
     driveOpen: false,
     recSignature: "",         // recommendation ids seen through /products polling
     regenPoll: null,          // regenerate-images follow-up polling
+    reanalyzingRefs: {},      // reference id -> true while its motion pass runs
   };
 
   var ASPECTS = ["9:16", "16:9", "1:1", "4:5"];
@@ -176,6 +178,19 @@
   // ------------------------------------------------------------------
   // the Ads division block (returned as HTML into divisionPanel)
   // ------------------------------------------------------------------
+  // Duration preset options (whole seconds) shared by the global Ads
+  // Duration config and every per-recommendation card select. 10s default.
+  function craftDurationOptions(selectedSeconds) {
+    var presets = [5, 10, 15, 20, 30, 45, 60];
+    var current = Number(selectedSeconds) || 10;
+    var hasCustom = presets.indexOf(current) === -1;
+    var options = presets.map(function (value) {
+      return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + value + "s</option>";
+    });
+    if (hasCustom) options.push('<option value="' + current + '" selected>' + current + "s</option>");
+    return options.join("");
+  }
+
   function craftCountsSummary() {
     var parts = [];
     Object.keys(S.queue.counts || {}).forEach(function (key) {
@@ -190,6 +205,10 @@
     return '<section class="cosmos-config cosmos-craft-panel" id="cosmos-craft-panel">' +
       '<div class="cosmos-config-head"><span>Product Craft</span>' +
       '<em id="cosmos-craft-summary-counts">' + esc(summary || "idle") + "</em></div>" +
+      '<div class="cosmos-craft-creativedefaults">' +
+      '<label class="cosmos-field cosmos-topic-style"><span>Duration</span>' +
+      '<select id="cosmos-craft-duration" aria-label="Global Ads duration (default 10s)"></select></label>' +
+      "</div>" +
       '<div class="cosmos-craft-blockbody">' +
       '<div class="cosmos-craft-inputwrap">' +
       '<textarea id="cosmos-craft-links" class="cosmos-craft-input" rows="2" placeholder="Paste a Shopee affiliate link…"></textarea>' +
@@ -201,6 +220,11 @@
       "</div>" +
       '<span id="cosmos-craft-links-feedback" class="cosmos-craft-feedback"></span>' +
       '<div id="cosmos-craft-links-list" class="cosmos-craft-linklist"></div>' +
+      '<div class="cosmos-craft-subhead"><h4>Format Library</h4>' +
+      '<button type="button" class="cosmos-btn is-primary" id="cosmos-craft-open-formatlibrary"' +
+      ' title="Manage reference videos: open a format and paste a TikTok / YouTube / Facebook link or upload a clip — no recommendation needed">' +
+      '<i data-lucide="clapperboard" class="w-3.5 h-3.5"></i> Open Format Library</button></div>' +
+      '<p class="cosmos-craft-note cosmos-craft-flnote">Reference videos live here — attached to formats, not to products. Add a link once; every recommendation can reuse it, with its motion timeline captured automatically.</p>' +
       '<div class="cosmos-craft-subhead"><h4>Recommendations</h4>' +
       '<button type="button" class="cosmos-btn" id="cosmos-craft-refresh-recs" title="Refresh"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></button></div>' +
       '<div id="cosmos-craft-recs" class="cosmos-craft-grid is-products"></div>' +
@@ -244,6 +268,41 @@
     }).catch(function (err) { toast("Could not load recommendations: " + describeError(err)); });
   }
 
+  // Global Ads Duration — the Ads mirror of the YouTube division's global
+  // Duration config. Style stays in the Details modal (Format | Style toggle
+  // + Change Ads Style); switching the duration here synchronizes every
+  // active Ads recommendation (the backend persists the sync; this reload
+  // picks the updated cards up).
+  function loadCreative() {
+    return api("/creative-selection").then(function (data) {
+      S.creative = data || {};
+      renderCreativeConfig();
+      return S.creative;
+    }).catch(function (err) { /* non-fatal — the select stays on the 10s default */ });
+  }
+
+  function renderCreativeConfig() {
+    var durationSelect = $("cosmos-craft-duration");
+    if (durationSelect) {
+      durationSelect.innerHTML = craftDurationOptions((S.creative || {}).duration_seconds || 10);
+    }
+  }
+
+  function saveCreativeSelection(patch) {
+    if (!patch.duration_seconds) return;
+    return api("/creative-selection", {
+      method: "POST",
+      body: { duration_seconds: patch.duration_seconds },
+    }).then(function (data) {
+      S.creative = data || S.creative;
+      toast("Duration updated — active Ads recommendations synchronized.");
+      loadRecs(); // the backend synced active recommendations; show them
+    }).catch(function (err) {
+      toast(describeError(err));
+      renderCreativeConfig(); // restore the stored truth
+    });
+  }
+
   // YouTube-style card: the image IS the card top (full-bleed, no inner
   // frame), the title sits directly below, then the affiliate link and the
   // compact action row. No overlays, pills or price — the Details modal
@@ -271,6 +330,13 @@
     })[0] || null;
   }
 
+  function recDurationSeconds(rec) {
+    if (rec && rec.duration_seconds) return Number(rec.duration_seconds);
+    var hint = String(((rec && rec.creative_brief) || {}).duration_hint || "");
+    var match = hint.match(/(\d+)/);
+    return match ? parseInt(match[1], 10) : 10;
+  }
+
   function recCard(rec) {
     var product = rec.product || {};
     var image = null;
@@ -293,6 +359,14 @@
         ? '<a class="cosmos-craft-cardlink" href="' + esc(link) + '" target="_blank" rel="noopener noreferrer" ' +
           'title="Open the affiliate link"><i data-lucide="external-link" class="w-3 h-3"></i> Affiliate link</a>'
         : '<span class="cosmos-card-link is-none" title="Crafted without an affiliate link — paste one to attach commission tracking">No affiliate link yet</span>') +
+      // Per-recommendation Duration — independent from the global Duration
+      // default above, and synchronized to it whenever the owner switches
+      // the global control. Style lives in the Details modal.
+      '<div class="cosmos-craft-recconfig">' +
+      '<label class="cosmos-field cosmos-topic-style"><span>Duration</span>' +
+      '<select data-adsflow-rec-duration="' + esc(rec.id) + '" aria-label="Duration for ' + esc(rec.title || "recommendation") + '">' +
+      craftDurationOptions(recDurationSeconds(rec)) + "</select></label>" +
+      "</div>" +
       '<div class="cosmos-craft-cardactions">' +
       '<button type="button" class="cosmos-btn is-compact" data-adsflow-rec-details="' + esc(rec.id) + '">Details</button>' +
       (producing
@@ -378,6 +452,7 @@
     loadAllFormats();
     loadCategories();
     loadReferences();
+    loadCreative();
     if (hasActiveWork()) startPolling();
   }
 
@@ -663,6 +738,7 @@
         "</div></div>",
       ], null, [
         '<button type="button" class="cosmos-btn is-primary" data-adsflow-rec-produce="' + esc(rec.id) + '">Start Video Production</button>',
+        '<button type="button" class="cosmos-btn" data-mdna-open="' + esc(rec.id) + '" title="Reconstruct a reference video\u2019s presentation with this recommendation\u2019s character and product">Motion DNA</button>',
         '<button type="button" class="cosmos-btn" data-adsflow-rec-seo="' + esc(rec.id) + '">SEO Title</button>',
         '<button type="button" class="cosmos-btn" data-adsflow-rec-brief="' + esc(rec.id) + '">Edit Brief</button>',
         '<button type="button" class="cosmos-btn" data-adsflow-rec-mode="' + esc(rec.id) + '">Change Subject Mode</button>',
@@ -708,6 +784,21 @@
     if (modal && !modal.classList.contains("hidden") && S.currentDetailRec && S.currentDetailRec.id === recId) {
       openRecModal(recId);
     }
+  }
+
+  function setRecDuration(recId, value) {
+    var seconds = parseInt(value, 10);
+    if (!recId || !isFinite(seconds)) return;
+    return api("/recommendations/" + recId + "/duration", { method: "POST", body: { duration_seconds: seconds } })
+      .then(function () {
+        toast("Duration updated — the next production renders ~" + seconds + "s.");
+        loadRecs();
+        loadRecModalRefresh(recId);
+      })
+      .catch(function (err) {
+        toast(describeError(err));
+        loadRecs();
+      });
   }
 
   function openBriefModal(recId) {
@@ -998,8 +1089,13 @@
       var referenceNote = "";
       if (mode === "format" && reference) {
         referenceNote = reference.usable
-          ? "<p class='cosmos-craft-detailmeta'><strong>Reference video:</strong> " + esc(reference.reference_name || "") +
-            " — the agent mirrors its captured structure (recipe v" + esc(reference.skill_version || 1) + ", Vault skill).</p>"
+          ? (reference.motion_captured
+            ? "<p class='cosmos-craft-detailmeta'><strong>Reference video:</strong> " + esc(reference.reference_name || "") +
+              " — motion captured: production mirrors the reference <strong>beat by beat</strong> (" +
+              esc((reference.timeline || []).length) + " action beat(s), recipe v" + esc(reference.skill_version || 1) + ").</p>"
+            : "<p class='cosmos-craft-detailmeta'><strong>Reference video:</strong> " + esc(reference.reference_name || "") +
+              " — <strong>structure only</strong> (scene cuts, no motion captured): the render follows the style preset, not the reference's actions. " +
+              "Re-analyze the reference in the Format Library to capture its motion timeline.</p>")
           : "<p class='cosmos-craft-detailmeta'><strong>Reference video:</strong> unusable — falls back to Faceless with the format's seeded prompt.</p>";
         ((reference.fallback_notes) || []).forEach(function (note) {
           referenceNote += "<p class='cosmos-craft-detailmeta'><strong>Note:</strong> " + esc(note) + "</p>";
@@ -1007,6 +1103,38 @@
         if (reference.audio_mode === "silent") {
           referenceNote += "<p class='cosmos-craft-detailmeta'><strong>Audio:</strong> SILENT render — no speech, no music (music-plagiarism guard).</p>";
         }
+      }
+      // MOTION CONTROL engine selection: ranked provider models (reference
+      // video + product + character as materials) first, then the free tier.
+      var enginePlan = review.engine_plan || null;
+      var engineOptions = review.engine_options || [];
+      var materials = review.materials || null;
+      var engineLabel = "Video model (free tier)";
+      var engineSelect = '<select id="cosmos-craft-prod-videoengine" class="cosmos-craft-input">' +
+        videoEngines.map(function (engine) {
+          return '<option value="' + esc(engine.id) + '"' + (engine.id === defaultEngine ? " selected" : "") + ">" +
+            esc(engine.label) + " · " + esc((engine.durations || []).join("/") || "?") + "s</option>";
+        }).join("") + "</select>";
+      if (engineOptions.length) {
+        engineLabel = "Video model — motion control";
+        engineSelect = '<select id="cosmos-craft-prod-engine" class="cosmos-craft-input">' +
+          engineOptions.map(function (option) {
+            var value = option.provider + "|" + option.model_id;
+            var plan = enginePlan && enginePlan.provider === option.provider && enginePlan.model_id === option.model_id;
+            var tag = option.paid ? " · paid" : " · free";
+            return '<option value="' + esc(value) + '"' + (plan ? " selected" : "") + ">" +
+              esc(option.label) + " (" + esc(option.mode_label) + tag + ")</option>";
+          }).join("") + "</select>" +
+          (enginePlan ? "<p class='cosmos-craft-detailmeta'><strong>Selected by the workflow:</strong> " +
+            esc(enginePlan.label) + " — " + esc(enginePlan.reason || "") + "</p>" : "");
+      }
+      var materialsNote = "";
+      if (materials) {
+        materialsNote = "<p class='cosmos-craft-detailmeta'><strong>Materials sent to the model:</strong> " +
+          "reference video ✓" + (materials.reference_video_media_id ? "" : " (missing)") +
+          " · product images " + esc((materials.product_media_ids || []).length) +
+          " · character references " + esc((materials.character_media_ids || []).length) +
+          " · accessories " + esc((materials.accessories || []).length) + " (in prompt)</p>";
       }
       openModal("Production review — confirm before GENESIS starts", [
         '<p class="cosmos-craft-note">Review the production configuration. Video generation begins ONLY after you confirm. Craft never reaches this point on its own.</p>',
@@ -1024,16 +1152,15 @@
         modeNote +
         referenceNote +
         "<p class='cosmos-craft-detailmeta'><strong>Scenes:</strong> " + ((payload.scenes || []).length) +
+        " · <strong>Duration:</strong> ~" + esc(review.duration_seconds || 10) + "s" +
+        (reference && reference.motion_captured ? " (synced to the reference's coverage)" : "") +
         " · <strong>Primary outfit:</strong> " + (review.primary_outfit_media_id ? "1" : "0") +
         " · <strong>Variety looks:</strong> " + ((review.variety_media_ids || []).length) +
         ((review.variety_media_ids || []).length ? " (fast outfit transitions)" : "") +
         " · <strong>Originals:</strong> " + ((review.original_media_ids || []).length) + "</p></div>",
-        "<div><label class='cosmos-craft-label'>Video model (free tier)" +
-        "<select id='cosmos-craft-prod-videoengine' class='cosmos-craft-input'>" +
-        videoEngines.map(function (engine) {
-          return '<option value="' + esc(engine.id) + '"' + (engine.id === defaultEngine ? " selected" : "") + ">" +
-            esc(engine.label) + " · " + esc((engine.durations || []).join("/") || "?") + "s</option>";
-        }).join("") + "</select>" + engineHint + "</label>" +
+        "<div><label class='cosmos-craft-label'>" + esc(engineLabel) +
+        (engineOptions.length ? engineSelect : engineSelect + engineHint) + "</label>" +
+        materialsNote +
         "<label class='cosmos-craft-label'>Target platforms<div class='cosmos-craft-platforms'>" +
         PLATFORMS.map(function (platform) {
           var checked = platforms.indexOf(platform) !== -1 ? " checked" : "";
@@ -1043,6 +1170,18 @@
       ], function () {
         var checked = Array.prototype.slice.call(
           document.querySelectorAll("#cosmos-craft-modal .cosmos-craft-check input:checked"));
+        var settings = {
+          aspect_ratio: ($("cosmos-craft-prod-aspect") || {}).value || aspect,
+          video_engine: (($("cosmos-craft-prod-videoengine") || {}).value || ""),
+          target_platforms: checked.map(function (box) { return box.value; }),
+        };
+        var enginePick = ($("cosmos-craft-prod-engine") || {}).value || "";
+        if (enginePick && enginePick.indexOf("|") !== -1) {
+          var parts = enginePick.split("|");
+          settings.video_provider = parts[0];
+          settings.video_model = parts.slice(1).join("|");
+          settings.video_engine = "";
+        }
         return api("/recommendations/" + recId + "/production", {
           method: "POST",
           body: {
@@ -1050,11 +1189,7 @@
             overrides: {
               title: ($("cosmos-craft-prod-title") || {}).value || "",
               creative_direction: ($("cosmos-craft-prod-direction") || {}).value || "",
-              settings: {
-                aspect_ratio: ($("cosmos-craft-prod-aspect") || {}).value || aspect,
-                video_engine: (($("cosmos-craft-prod-videoengine") || {}).value || ""),
-                target_platforms: checked.map(function (box) { return box.value; }),
-              },
+              settings: settings,
             },
           },
         }).then(function (result) {
@@ -1181,16 +1316,28 @@
       : status === "failed"
         ? '<span class="cosmos-pill cosmos-pill-error" title="' + esc(ref.reason || "") + '">Failed</span>'
         : '<span class="cosmos-pill cosmos-pill-running">Reverse engineering…</span>';
+    // Motion-capture state: a structural-only analysis has no motion to
+    // mirror — offer the vision re-analyze upgrade.
+    var analysis = ref.analysis || {};
+    var motionPill = status === "ready"
+      ? (analysis.quality === "visual" && (analysis.timeline || []).length
+        ? '<span class="cosmos-pill cosmos-pill-ok" title="Motion timeline captured — production mirrors the reference beat by beat">Motion ✓</span>'
+        : '<span class="cosmos-pill cosmos-pill-muted" title="Structure only (scene cuts) — no motion captured yet. Re-analyze to capture the beat-by-beat actions.">Structure only</span>')
+      : "";
+    var reanalyzeBtn = status === "ready" && !(analysis.quality === "visual" && (analysis.timeline || []).length)
+      ? '<button type="button" class="cosmos-btn" data-adsflow-ref-reanalyze="' + esc(ref.id) + '"' +
+        ' title="Capture this reference\u2019s motion timeline (keyframe vision pass) — production can then mirror the actions beat by beat">Re-analyze motion</button>'
+      : "";
     return '<div class="cosmos-craft-refcard' + (selected ? " is-selected" : "") + '">' +
       '<div class="cosmos-craft-refvideo-wrap">' + preview + "</div>" +
-      '<div class="cosmos-craft-refmeta">' + statusPill +
+      '<div class="cosmos-craft-refmeta">' + statusPill + motionPill +
       '<button type="button" class="cosmos-craft-refaudio' + (silent ? " is-silent" : "") + '" data-adsflow-ref-audio="' + esc(ref.id) + '"' +
       ' title="' + (silent
         ? "Silent render is ON for this reference — click for sound"
         : "Sound on — click to make every production from this reference SILENT (no speech, no music)") + '">' +
       '<i data-lucide="' + (silent ? "volume-x" : "volume-2") + '" class="w-3.5 h-3.5"></i></button>' +
       "</div>" +
-      '<div class="cosmos-craft-refactions">' +
+      '<div class="cosmos-craft-refactions">' + reanalyzeBtn +
       '<button type="button" class="cosmos-btn cosmos-craft-danger" data-adsflow-ref-delete="' + esc(ref.id) + '">Delete</button>' +
       '<button type="button" class="cosmos-btn' + (selected ? "" : " is-primary") + '" data-adsflow-ref-select="' + esc(ref.id) + '"' +
       (selected ? " disabled" : "") + ">" + (selected ? "Selected" : "Select") + "</button>" +
@@ -1374,6 +1521,19 @@
     }).catch(function (err) { toast(describeError(err)); });
   }
 
+  function reanalyzeReferenceMotion(refId) {
+    if (!refId || S.reanalyzingRefs[refId]) return;
+    S.reanalyzingRefs[refId] = true;
+    toast("Capturing the reference's motion timeline (keyframe vision pass)…");
+    api("/references/" + refId + "/reanalyze", { method: "POST", body: {} })
+      .then(function () {
+        startReferencePolling();
+        renderFormatPopover();
+      })
+      .catch(function (err) { toast(describeError(err)); })
+      .then(function () { delete S.reanalyzingRefs[refId]; });
+  }
+
   function toggleReferenceAudio(refId) {
     var ref = (S.references || []).filter(function (r) { return r.id === refId; })[0];
     if (!ref) return;
@@ -1523,15 +1683,37 @@
     return S.candidateSelections[candidateId] || null;
   }
 
+  // Per-candidate Duration overrides set on the Ads board cards. Stored
+  // until the recommendation exists, then applied before the production
+  // review opens. Everything else follows the global defaults.
+  function setCandidateCreative(candidateId, patch) {
+    var id = String(candidateId || "");
+    if (!id) return null;
+    var current = S.candidateSelections[id] || {};
+    var patchData = patch || {};
+    if (patchData.duration_seconds !== undefined) current.duration_seconds = patchData.duration_seconds || null;
+    S.candidateSelections[id] = current;
+    return current;
+  }
+
   function applySelectionAndReview(candidateId, recId) {
-    var selection = S.candidateSelections[candidateId];
-    var prepare = selection && selection.reference_id
-      ? api("/recommendations/" + recId + "/reference", {
-          method: "POST",
-          body: { reference_id: selection.reference_id },
-        }).catch(function () { return null; }) // selection is best-effort
-      : Promise.resolve(null);
-    prepare.then(function () {
+    var selection = S.candidateSelections[candidateId] || {};
+    var calls = [];
+    if (selection.reference_id) {
+      calls.push(api("/recommendations/" + recId + "/reference", {
+        method: "POST",
+        body: { reference_id: selection.reference_id },
+      }).catch(function () { return null; })); // selection is best-effort
+    }
+    if (selection.duration_seconds) {
+      // The candidate card's Duration override, applied to the freshly
+      // crafted recommendation before the review modal opens.
+      calls.push(api("/recommendations/" + recId + "/duration", {
+        method: "POST",
+        body: { duration_seconds: selection.duration_seconds },
+      }).catch(function () { return null; }));
+    }
+    Promise.all(calls).then(function () {
       delete S.candidateSelections[candidateId];
       loadRecs();
       openProductionReview(recId);
@@ -1674,6 +1856,7 @@
         "[data-adsflow-rec-duplicate],[data-adsflow-rec-seo],[data-adsflow-prod-seo]," +
         "[data-adsflow-pick],[data-adsflow-ref-delete]," +
         "[data-adsflow-ref-select],[data-adsflow-ref-link],[data-adsflow-ref-audio]," +
+        "[data-adsflow-ref-reanalyze]," +
         "[data-adsflow-ref-fullscreen],[data-adsflow-rec-cancel],[data-adsflow-product-craft]," +
         "[data-adsflow-product-remove],[data-drive-pick],[data-adsflow-open]," +
         "[data-adsflow-format-open]");
@@ -1709,6 +1892,8 @@
         selectReference(null, attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-ref-audio"))) {
         toggleReferenceAudio(attribute);
+      } else if ((attribute = target.getAttribute("data-adsflow-ref-reanalyze"))) {
+        reanalyzeReferenceMotion(attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-ref-fullscreen"))) {
         fullscreenReferenceVideo(attribute);
       } else if ((attribute = target.getAttribute("data-adsflow-ref-delete"))) {
@@ -1765,6 +1950,11 @@
     document.addEventListener("click", function (event) {
       if (event.target.closest("#cosmos-craft-add-links")) addLinks();
       else if (event.target.closest("#cosmos-craft-refresh-recs")) loadRecs();
+      else if (event.target.closest("#cosmos-craft-open-formatlibrary")) {
+        // Standalone Format Library — manage reference videos without a
+        // recommendation context (add links / uploads per format).
+        openFormatPopover({});
+      }
       else if (event.target.closest("#cosmos-craft-formatpop-back")) {
         if (S.formatPage) closeFormatPage(); // landing page → back to the library grid
         else closeFormatPopover();
@@ -1792,6 +1982,11 @@
       if (target.id === "cosmos-craft-formatpop-search") {
         S.formatPopSearch = target.value || "";
         renderFormatPopover();
+      } else if (target.id === "cosmos-craft-duration") {
+        // Global Ads Duration switch — syncs every active recommendation.
+        saveCreativeSelection({ duration_seconds: parseInt(target.value, 10) });
+      } else if (target.hasAttribute && target.hasAttribute("data-adsflow-rec-duration")) {
+        setRecDuration(target.getAttribute("data-adsflow-rec-duration"), target.value);
       } else if (target.hasAttribute && target.hasAttribute("data-adsflow-ref-upload")) {
         var formatId = target.getAttribute("data-adsflow-ref-upload");
         var file = target.files && target.files[0];
@@ -1936,6 +2131,7 @@
     stopPolling: stopPolling,
     produceFromCandidate: produceFromCandidate,
     candidateSelection: candidateSelection,
+    setCandidateCreative: setCandidateCreative,
     candidateAffiliateUrl: candidateAffiliateUrl,
     openFormatPopover: openFormatPopover,
     toggleDrivePop: toggleDrivePop,

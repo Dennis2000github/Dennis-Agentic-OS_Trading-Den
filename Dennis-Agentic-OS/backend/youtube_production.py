@@ -27,10 +27,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import config as dennis_config
 from . import skill_access
@@ -92,6 +93,128 @@ PROFILES = {
     },
 }
 
+EDGE_VOICE_DEFAULT = "en-US-AndrewMultilingualNeural"
+_EDGE_VOICE_RE = re.compile(
+    r"^[a-z]{2,}(?:-[A-Z][a-z]{3})?-[A-Z]{2,}-[A-Za-z0-9-]+Neural$"
+)
+_SPEECH_VOICE_RE = re.compile(
+    r"^Microsoft Server Speech Text to Speech Voice\s*\(([^,]+),\s*([^)]+)\)$"
+)
+# Human-readable locale hints (as stored in channel profile voice descriptions)
+# mapped to concrete edge-tts locale prefixes.
+_EDGE_LOCALE_HINTS = (
+    ("fil-PH", ("filipino", "tagalog", "fil-ph")),
+    ("en-GB", ("british", "uk", "u.k.", "united kingdom", "england", "en-gb")),
+    ("en-AU", ("australian", "australia", "en-au")),
+    ("en-CA", ("canadian", "canada", "en-ca")),
+    ("en-IN", ("indian", "india", "en-in")),
+    ("en-IE", ("irish", "ireland", "en-ie")),
+    ("en-NZ", ("new zealand", "new zealander", "kiwi", "en-nz")),
+    ("en-ZA", ("south african", "south africa", "en-za")),
+    ("en-SG", ("singaporean", "singapore", "en-sg")),
+    ("en-PH", ("philippine", "philippines", "en-ph")),
+)
+_EDGE_VOICE_BY_LOCALE = {
+    "fil-PH": {"female": "fil-PH-BlessicaNeural", "male": "fil-PH-AngeloNeural"},
+    "en-GB": {"female": "en-GB-HollieNeural", "male": "en-GB-OliverNeural"},
+    "en-AU": {"female": "en-AU-NatashaNeural", "male": "en-AU-WilliamMultilingualNeural"},
+    "en-CA": {"female": "en-CA-ClaraNeural", "male": "en-CA-LiamNeural"},
+    "en-IN": {"female": "en-IN-NeerjaNeural", "male": "en-IN-PrabhatNeural"},
+    "en-IE": {"female": "en-IE-EmilyNeural", "male": "en-IE-ConnorNeural"},
+    "en-NZ": {"female": "en-NZ-MollyNeural", "male": "en-NZ-MitchellNeural"},
+    "en-ZA": {"female": "en-ZA-LeahNeural", "male": "en-ZA-LukeNeural"},
+    "en-SG": {"female": "en-SG-LunaNeural", "male": "en-SG-WayneNeural"},
+    "en-PH": {"female": "en-PH-RosaNeural", "male": "en-PH-JamesNeural"},
+    "en-US": {"female": "en-US-AvaMultilingualNeural", "male": "en-US-AndrewMultilingualNeural"},
+}
+_EDGE_VOICE_NAMES = {
+    "andrew": "en-US-AndrewMultilingualNeural",
+    "ava": "en-US-AvaMultilingualNeural",
+    "brian": "en-US-BrianMultilingualNeural",
+    "emma": "en-US-EmmaMultilingualNeural",
+    "aria": "en-US-AriaNeural",
+    "guy": "en-US-GuyNeural",
+    "jenny": "en-US-JennyNeural",
+    "christopher": "en-US-ChristopherNeural",
+    "michelle": "en-US-MichelleNeural",
+    "roger": "en-US-RogerNeural",
+    "steffan": "en-US-SteffanNeural",
+    "eric": "en-US-EricNeural",
+    "ana": "en-US-AnaNeural",
+}
+
+
+_EDGE_VOICE_FALLBACKS = {
+    "en-US-AndrewMultilingualNeural": ("en-US-AndrewNeural", "en-US-BrianNeural"),
+    "en-US-AvaMultilingualNeural": ("en-US-AvaNeural", "en-US-EmmaNeural"),
+    "en-US-BrianMultilingualNeural": ("en-US-BrianNeural", "en-US-AndrewNeural"),
+    "en-US-EmmaMultilingualNeural": ("en-US-EmmaNeural", "en-US-AvaNeural"),
+}
+_EDGE_FEMALE_VOICE_MARKERS = (
+    "ava", "emma", "aria", "jenny", "michelle", "ana", "hollie", "natasha",
+    "clara", "neerja", "emily", "molly", "leah", "luna", "rosa", "blessica",
+    "sonia", "libby", "maisie", "samantha",
+)
+
+
+def _edge_voice_candidates(voice: Optional[str]) -> List[str]:
+    """Ordered list of concrete voices to try for a voiceover."""
+    primary = resolve_edge_voice(voice)
+    candidates = [primary]
+    for fallback in _EDGE_VOICE_FALLBACKS.get(primary, ()):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    lowered = primary.lower()
+    if any(marker in lowered for marker in _EDGE_FEMALE_VOICE_MARKERS):
+        generic = ("en-US-AvaNeural", "en-US-EmmaNeural")
+    else:
+        generic = ("en-US-AndrewNeural", "en-US-BrianNeural")
+    for fallback in generic:
+        if fallback not in candidates:
+            candidates.append(fallback)
+    return candidates
+
+
+def resolve_edge_voice(voice: Optional[str], default: Optional[str] = None) -> str:
+    """Resolve a stored voice setting to a valid edge-tts ShortName.
+
+    Channel profiles can carry a human-readable voice direction such as
+    "Professional, calm American-English narration" instead of an edge-tts
+    ShortName like "en-US-AndrewMultilingualNeural". edge-tts rejects anything
+    that is not a ShortName, so descriptive values are mapped onto a concrete
+    neural voice (honouring named voices, locale, and gender hints) instead of
+    letting voiceover synthesis fail.
+    """
+    fallback = str(default or "").strip()
+    if not _EDGE_VOICE_RE.fullmatch(fallback):
+        fallback = EDGE_VOICE_DEFAULT
+    raw = str(voice or "").strip()
+    if not raw:
+        return fallback
+    if _EDGE_VOICE_RE.fullmatch(raw):
+        return raw
+    long_form = _SPEECH_VOICE_RE.fullmatch(raw)
+    if long_form:
+        candidate = "%s-%s" % (long_form.group(1).strip(), long_form.group(2).strip())
+        if _EDGE_VOICE_RE.fullmatch(candidate):
+            return candidate
+    lowered = raw.lower()
+    for name, short_name in _EDGE_VOICE_NAMES.items():
+        if re.search(r"(?<![a-z])%s(?:neural)?(?![a-z])" % re.escape(name), lowered):
+            return short_name
+    locale = "en-US"
+    for prefix, hints in _EDGE_LOCALE_HINTS:
+        if any(re.search(r"(?<![a-z])%s(?![a-z])" % re.escape(hint), lowered) for hint in hints):
+            locale = prefix
+            break
+    female = bool(re.search(
+        r"(?<![a-z])(female|woman|women|lady|feminine|she|her|girl|actress)(?![a-z])",
+        lowered,
+    ))
+    voices = _EDGE_VOICE_BY_LOCALE.get(locale) or _EDGE_VOICE_BY_LOCALE["en-US"]
+    return voices["female" if female else "male"]
+
+
 CAMERA_MOVE_PRESETS = {
     "push_in": {"pos": [0.0, 2.2, 8.6], "look": [0.0, 1.1, 0.0], "fov": 44, "roll": 0.0},
     "pull_out": {"pos": [0.0, 2.8, 10.6], "look": [0.0, 1.1, 0.0], "fov": 48, "roll": 0.0},
@@ -144,16 +267,84 @@ def _pick_python(require_edge_tts: bool = False, require_playwright: bool = Fals
     )
 
 
-def _run_json_tool(argv: List[str], timeout: int = 600) -> Dict[str, Any]:
+def terminate_process_tree(proc) -> None:
+    """Stop a tool subprocess and every child it spawned (Chrome, node…).
+
+    Tools launch in their own session, so signalling the process group also
+    reaps Playwright's browser tree instead of leaking headless Chrome after a
+    render is cancelled.
+    """
+    if proc is None or proc.poll() is not None:
+        return
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+        return
     except subprocess.TimeoutExpired:
-        raise ProductionError("tool_timeout", f"{os.path.basename(argv[1])} timed out.", 504)
+        pass
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _stop_tool(proc) -> None:
+    terminate_process_tree(proc)
+    try:
+        proc.communicate(timeout=1)
+    except Exception:
+        pass
+
+
+def _run_json_tool(
+    argv: List[str],
+    timeout: int = 600,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    on_process: Optional[Callable[[Any], None]] = None,
+) -> Dict[str, Any]:
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            **popen_kwargs)
     except OSError as exc:
         raise ProductionError("tool_failed", f"Failed to run {argv[0]}: {exc}", 500)
-    raw = (proc.stdout or "").strip()
+    if on_process is not None:
+        try:
+            on_process(proc)
+        except Exception:
+            pass
+    deadline = time.time() + timeout
+    stdout = stderr = ""
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel_check is not None and cancel_check():
+                _stop_tool(proc)
+                raise ProductionError("cancelled", "Cancelled while the tool was running.", 499)
+            if time.time() > deadline:
+                _stop_tool(proc)
+                raise ProductionError("tool_timeout", f"{os.path.basename(argv[1])} timed out.", 504)
+    raw = (stdout or "").strip()
     if proc.returncode != 0:
-        detail = (proc.stderr or raw or f"exit {proc.returncode}").strip()[:600]
+        detail = (stderr or raw or f"exit {proc.returncode}").strip()[:600]
         raise ProductionError("tool_error", detail, 500)
     if not raw:
         return {"ok": True}
@@ -314,7 +505,9 @@ def generate_voiceover(
     pitch: str = "+0Hz",
     words_per_cue: int = 6,
     out_dir: Optional[str] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
+    requested_voice = resolve_edge_voice(voice)
     py = _pick_python(require_edge_tts=True)
     target_dir = os.path.abspath(out_dir or os.path.join(OUTPUT_ROOT, "voiceovers", _slug(f"vo-{int(time.time())}")))
     os.makedirs(target_dir, exist_ok=True)
@@ -322,17 +515,42 @@ def generate_voiceover(
     out_timing = os.path.join(target_dir, "timing.json")
     out_srt = os.path.join(target_dir, "captions.srt")
     script = os.path.join(YV_TOOLS_DIR, "edge_tts_synth.py")
-    res = _run_json_tool([
-        py, script,
-        "--text", text,
-        "--voice", voice,
-        "--rate", rate,
-        "--pitch", pitch,
-        "--words-per-cue", str(max(1, int(words_per_cue))),
-        "--out-audio", out_audio,
-        "--out-timing", out_timing,
-        "--out-srt", out_srt,
-    ], timeout=120)
+    res = None
+    last_error = None
+    # edge-tts occasionally drops a connection for one specific voice
+    # (close code 1006) while other voices synthesize normally, so fall back
+    # through same-gender English voices instead of failing the render.
+    for candidate in _edge_voice_candidates(requested_voice):
+        if on_progress is not None:
+            on_progress("Synthesizing narration with edge-tts voice %s." % candidate)
+        try:
+            result = _run_json_tool([
+                py, script,
+                "--text", text,
+                "--voice", candidate,
+                "--rate", rate,
+                "--pitch", pitch,
+                "--words-per-cue", str(max(1, int(words_per_cue))),
+                "--out-audio", out_audio,
+                "--out-timing", out_timing,
+                "--out-srt", out_srt,
+            ], timeout=120)
+            if result.get("ok") is False:
+                raise ProductionError(
+                    "tool_error",
+                    str(result.get("error") or "Voiceover synthesis failed."),
+                    500,
+                )
+            result["requested_voice"] = requested_voice
+            result["voice"] = result.get("voice") or candidate
+            res = result
+            break
+        except Exception as exc:
+            last_error = exc
+    if res is None:
+        if last_error is not None:
+            raise last_error
+        raise ProductionError("tool_error", "Voiceover synthesis failed.", 500)
     res["out_dir"] = target_dir
     return res
 
@@ -395,6 +613,8 @@ def render_scene(
     fps: int = 30,
     quality: float = 0.90,
     resume: bool = True,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    on_process: Optional[Callable[[Any], None]] = None,
 ) -> Dict[str, Any]:
     py = _pick_python(require_playwright=True)
     target_dir = os.path.abspath(out_dir or os.path.join(OUTPUT_ROOT, "renders", f"frames-{int(time.time())}"))
@@ -411,7 +631,8 @@ def render_scene(
     ]
     if resume:
         argv.append("--resume")
-    return _run_json_tool(argv, timeout=900)
+    return _run_json_tool(
+        argv, timeout=900, cancel_check=cancel_check, on_process=on_process)
 
 
 def assemble_video(

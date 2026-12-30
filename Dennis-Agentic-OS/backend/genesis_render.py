@@ -896,6 +896,78 @@ def _project_style_note(project):
     return note, style_skill_id
 
 
+#: Provider params that carry reference media URLs. Local Studio media ids
+#: must be materialized to provider-accessible URLs before submission.
+_MEDIA_URL_KEYS = ("image_urls", "video_urls", "audio_urls")
+
+
+def _materialize_provider_params(provider, params, project_id, render_id):
+    """Convert local Studio media references in provider params into
+    provider-accessible URLs via the provider's own upload capability.
+
+    ``image_urls``/``video_urls``/``audio_urls`` entries may be studio media
+    ids or ``/api/studio/media/<id>`` paths. Providers require public http(s)
+    URLs (Higgsfield rejects anything else), so each local entry is read from
+    the media library and uploaded through ``provider.upload`` — the
+    capability every generation provider already exposes. Already-public
+    http(s) URLs pass through untouched.
+    """
+    from . import studio_providers as providers
+    clean = dict(params)
+    upload = getattr(provider, "upload", None)
+    if upload is None:
+        return clean
+    for key in _MEDIA_URL_KEYS:
+        entries = clean.get(key)
+        if not isinstance(entries, list) or not entries:
+            continue
+        resolved = []
+        for entry in entries:
+            entry = str(entry or "").strip()
+            if entry.startswith(("http://", "https://")):
+                resolved.append(entry)
+                continue
+            media_id = entry
+            if media_id.startswith("/api/studio/media/"):
+                media_id = media_id[len("/api/studio/media/"):]
+            record = None
+            try:
+                record = studio_media.find(media_id) or studio_media.get(media_id)
+            except Exception:
+                record = None
+            if record is None:
+                raise RenderError(
+                    "materialize_failed",
+                    "Scene reference %s is not in the media library." % entry)
+            path, opened = studio_media.open_path(media_id)
+            with open(path, "rb") as handle:
+                data = handle.read()
+            if not data:
+                raise RenderError(
+                    "materialize_failed",
+                    "Scene reference %s is empty." % media_id)
+            try:
+                result = upload(data, record.get("content_type") or "application/octet-stream",
+                                record.get("filename") or media_id)
+            except Exception as exc:
+                detail = getattr(exc, "message", None) or str(exc)[:200]
+                raise RenderError(
+                    "materialize_failed",
+                    "Could not upload %s to %s: %s" % (
+                        record.get("filename") or media_id,
+                        getattr(provider, "id", "provider"), detail))
+            url = (result or {}).get("public_url")
+            if not url:
+                raise RenderError(
+                    "materialize_failed",
+                    "%s did not return an upload URL for %s." % (
+                        getattr(provider, "id", "provider"),
+                        record.get("filename") or media_id))
+            resolved.append(url)
+        clean[key] = resolved
+    return clean
+
+
 def _generate_missing_media(render_id, project):
     """Submit generation jobs for scenes that declare generation intent.
 
@@ -952,10 +1024,14 @@ def _generate_missing_media(render_id, project):
             else:
                 # Video: Veo (Google Flow) is image-conditioned — hand it the
                 # primary dressed outfit so the character is wearing the
-                # product in the generated clip.
-                primary = next(iter(project.get("product_media_ids") or []), None)
-                if primary:
-                    plan["image_urls"] = ["/api/studio/media/%s" % primary]
+                # product in the generated clip. Character-sheet references
+                # ride along for engines that accept more than one image
+                # (Veo uses the first; the prompt carries identity too).
+                refs = [str(m) for m in (project.get("product_media_ids") or [])[:1]] \
+                     + [str(m) for m in (project.get("model_media_ids") or [])[:2]]
+                refs = list(dict.fromkeys(r for r in refs if r))
+                if refs:
+                    plan["image_urls"] = ["/api/studio/media/%s" % m for m in refs]
             try:
                 job = _free.submit_job(plan)
             except _free.FreeError as exc:
@@ -1013,9 +1089,17 @@ def _generate_missing_media(render_id, project):
         params.setdefault("duration", scene.get("duration_hint") or 5)
         params.setdefault("aspect_ratio", settings.get("aspect_ratio") or "16:9")
         try:
+            # Reference materials (product images, character sheets, the
+            # reference video) may arrive as local studio media — providers
+            # require public URLs, so materialize them through the provider's
+            # own upload capability before validation.
+            provider = _runner.registry.get(generation["provider"])
+            params = _materialize_provider_params(provider, params, project.get("id"), render_id)
             job, _duplicate = _runner.submit(
                 generation["provider"], generation["model_id"], params, auto_download=True
             )
+        except RenderError:
+            raise
         except Exception as exc:
             raise RenderError(
                 "provider_submit_failed",
@@ -1093,6 +1177,26 @@ def _generate_missing_media(render_id, project):
                         "Free job %s finished without media." % job_id,
                     )
                 _attach_scene_media(project["id"], scene_id, media_ids[0])
+                # Honest degradation: when the free video chain fell through
+                # to the text-only kinetic renderer, the product/character/
+                # reference materials cannot appear in the clip — say so on
+                # the render instead of completing silently.
+                outputs = snapshot.get("outputs") or []
+                engines = {str((o or {}).get("engine") or "") for o in outputs}
+                has_materials = bool((project.get("product_media_ids") or [])
+                                     or (project.get("model_media_ids") or []))
+                if "local-kinetic" in engines and has_materials \
+                        and any((s.get("kind") == "video") for s in (project.get("scenes") or [])):
+                    try:
+                        current = store.get_render(render_id)
+                        _update(render_id, warnings=(current.get("warnings") or []) + [
+                            "Video engine fell back to local kinetic text clips — "
+                            "the product images, character sheet and reference "
+                            "motion CANNOT be applied by this engine. Connect a "
+                            "video model (Provider Setup: Higgsfield / MCP / a "
+                            "Veo-capable Google key) for material-true video."])
+                    except Exception:
+                        pass
                 del free_pending[scene_id]
                 _media_progress()
             elif snapshot.get("state") == "failed":
@@ -1147,26 +1251,38 @@ def _ensure_voiceover(render_id, project):
     audio = project.get("audio") or {}
     if audio.get("voiceover_media_id"):
         return
+    from . import youtube_production
+    from . import youtube_scripts
+
     narration = "\n\n".join(
-        str(scene.get("description") or "").strip()
-        for scene in (project.get("scenes") or [])
-        if str(scene.get("description") or "").strip()
+        cleaned
+        for cleaned in (
+            youtube_scripts.clean_narration(scene.get("description"))
+            for scene in (project.get("scenes") or [])
+        )
+        if cleaned
     ).strip()
     if not narration:
         return
     snapshot = ((project.get("source") or {}).get("config_snapshot") or {})
-    voice = str(snapshot.get("voice") or "").strip() or "en-US-AndrewMultilingualNeural"
+    voice = youtube_production.resolve_edge_voice(snapshot.get("voice"))
     _update(render_id, stage="voiceover", progress_percent=68,
             detail="Synthesizing the narration voiceover (edge-tts, %s)." % voice)
+
+    def _voice_progress(detail):
+        try:
+            _update(render_id, detail=str(detail)[:400])
+        except Exception:
+            pass
+
     result = None
     last_error = None
     # The edge-tts service occasionally drops a connection (close code 1006,
     # transient by the tool's own guidance) — one honest retry.
     for attempt in (1, 2):
         try:
-            from . import youtube_production
-
-            result = youtube_production.generate_voiceover(narration[:30000], voice=voice)
+            result = youtube_production.generate_voiceover(
+                narration[:30000], voice=voice, on_progress=_voice_progress)
             break
         except Exception as exc:
             last_error = exc
@@ -1178,6 +1294,7 @@ def _ensure_voiceover(render_id, project):
             "voiceover_failed",
             "Voiceover synthesis failed (%s): %s" % (voice, message[:300]),
         )
+    voice = str(result.get("voice") or voice)
     out_dir = result.get("out_dir") or ""
     mp3_path = os.path.join(out_dir, "voice.mp3")
     srt_path = os.path.join(out_dir, "captions.srt")

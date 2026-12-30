@@ -18,6 +18,7 @@ from . import genesis_store as store
 from . import genesis_style_clone as style_clone
 from . import genesis_webgl_render as webgl_service
 from . import studio_workspaces
+from . import studio_media
 from . import youtube_common as youtube_common
 from . import youtube_production
 from . import youtube_script_projects
@@ -213,6 +214,19 @@ def _get(parts, query):
 def overview():
     counts = genesis.overview_counts()
     projects = genesis.list_projects(limit=100)
+    # A project can outlive its media file after manual cleanup or an
+    # interrupted data restore. Never advertise such a stale media_id as a
+    # playable, completed render in the dashboard.
+    for project in projects:
+        media_id = project.get("media_id")
+        if not media_id:
+            continue
+        try:
+            studio_media.open_path(media_id)
+        except studio_media.MediaError:
+            project["media_available"] = False
+        else:
+            project["media_available"] = True
     renders = store.list_renders(limit=100)
     publications = store.list_publications(limit=100)
     draft_data = genesis.drafts()

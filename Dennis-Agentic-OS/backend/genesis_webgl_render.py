@@ -87,10 +87,15 @@ def _require_ready():
 
 
 def _narration_of(project):
+    from . import youtube_scripts
+
     return "\n\n".join(
-        str(scene.get("description") or "").strip()
-        for scene in (project.get("scenes") or [])
-        if str(scene.get("description") or "").strip()
+        cleaned
+        for cleaned in (
+            youtube_scripts.clean_narration(scene.get("description"))
+            for scene in (project.get("scenes") or [])
+        )
+        if cleaned
     ).strip()
 
 
@@ -108,8 +113,10 @@ def _project_style_skill(project):
 
 
 def _project_voice(project):
+    from . import youtube_production
+
     snapshot = (project.get("source") or {}).get("config_snapshot") or {}
-    return str(snapshot.get("voice") or "").strip() or "en-US-AndrewMultilingualNeural"
+    return youtube_production.resolve_edge_voice(snapshot.get("voice"))
 
 
 def _profile_for_aspect(aspect):
@@ -159,8 +166,15 @@ def render_webgl(render_id, project, progress):
 
     # Stage 2 — edge-tts voiceover with millisecond word timing.
     progress(12, "Synthesizing the narration voiceover (edge-tts %s)." % voice)
+
+    def _voice_progress(detail):
+        progress(12, detail)
+
     vo = youtube_production.generate_voiceover(
-        narration[:30000], voice=voice, out_dir=os.path.join(job_dir, "audio"))
+        narration[:30000], voice=voice,
+        out_dir=os.path.join(job_dir, "audio"),
+        on_progress=_voice_progress)
+    voice = str(vo.get("voice") or voice)
     vo_audio = vo.get("audio_path") or os.path.join(vo.get("out_dir") or "", "voice.mp3")
     if not vo_audio or not os.path.isfile(vo_audio):
         raise base.RenderError("voiceover_failed", "Voiceover synthesis produced no audio file.")
@@ -214,6 +228,7 @@ def render_webgl(render_id, project, progress):
     # (frames written to disk are the execution signal).
     progress(38, "Capturing %d frames with headless Chrome (cinematic camera plan)." % total_frames)
     render_report_holder = {}
+    capture_proc_holder = {}
 
     def _capture():
         try:
@@ -221,7 +236,9 @@ def render_webgl(render_id, project, progress):
                 web_dir=scene_dir, out_dir=frames_dir,
                 frames="0-%d" % (total_frames - 1),
                 width=width, height=height, fps=fps,
-                quality=0.90, resume=True)
+                quality=0.90, resume=True,
+                cancel_check=lambda: base._cancelled(render_id),
+                on_process=lambda proc: capture_proc_holder.__setitem__("proc", proc))
         except Exception as exc:  # surfaced after the poll loop
             render_report_holder["error"] = str(getattr(exc, "message", None) or exc)
 
@@ -231,6 +248,9 @@ def render_webgl(render_id, project, progress):
     last_count = -1
     while capture_thread.is_alive():
         if base._cancelled(render_id):
+            # Reap the capture subprocess + its headless Chrome tree now;
+            # otherwise a cancelled render keeps burning CPU in the background.
+            youtube_production.terminate_process_tree(capture_proc_holder.get("proc"))
             raise base.RenderError("render_cancelled", "Cancelled during frame capture.")
         if time.time() > deadline:
             raise base.RenderError("webgl_capture_timeout", "Frame capture exceeded one hour.")

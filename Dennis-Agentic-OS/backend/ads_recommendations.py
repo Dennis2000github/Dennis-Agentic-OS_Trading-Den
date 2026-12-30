@@ -33,6 +33,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -45,6 +46,15 @@ RECOMMENDATIONS_FILE = os.path.join(DATA_DIR, "ads_recommendations.json")
 
 SCHEMA_VERSION = 1
 MAX_RECOMMENDATIONS = 300
+
+# Default Ads video duration. Every Ads recommendation owns its duration in
+# whole seconds (mirroring the per-topic duration on YouTube topics): new
+# recommendations start at the global Ads Duration (default 10s), the owner
+# can change it per card, and the global switch synchronizes active cards.
+DEFAULT_DURATION_SECONDS = 10
+MIN_DURATION_SECONDS = 5
+MAX_DURATION_SECONDS = 120
+DURATION_PRESETS_SECONDS = (5, 10, 15, 20, 30, 45, 60)
 
 _lock = threading.RLock()
 
@@ -125,6 +135,10 @@ def create_from_product(record, context):
     crafted = [dict(image) for image in record.get("crafted_images") or []
                if image.get("status") == "complete" and image.get("media_id")]
     preferred = crafted[0]["media_id"] if crafted else None
+    # Duration: the global Ads Duration captured by the craft pipeline
+    # (default 10s). Stored structured so the owner can change it per card
+    # and production can split it across scenes.
+    duration_seconds = clean_duration_seconds(context.get("duration_seconds"))
 
     price = verified.get("price") or {}
     brief = {
@@ -136,7 +150,7 @@ def create_from_product(record, context):
         "story_structure": (record.get("style") or {}).get("story_structure") or "",
         "cta": style_snapshot.get("cta") or "",
         "format_id": style_snapshot.get("format_id", ""),
-        "duration_hint": style_snapshot.get("duration_hint") or "15-30s",
+        "duration_hint": "%ss" % duration_seconds,
         "aspect_ratio": style_snapshot.get("aspect_ratio") or "9:16",
         "platforms": style_snapshot.get("platforms") or ["tiktok", "reels", "shorts"],
         "audio_direction": style_snapshot.get("audio_direction") or "",
@@ -185,6 +199,7 @@ def create_from_product(record, context):
         },
         "subject_mode": subject_mode,
         "creative_mode": "style",
+        "duration_seconds": duration_seconds,
         "character": {
             "character_id": (character or {}).get("id"),
             "character_name": (character or {}).get("name"),
@@ -327,6 +342,107 @@ def set_title(rec_id, title):
     return _update(rec_id, _mutate)
 
 
+def clean_duration_seconds(value, default=DEFAULT_DURATION_SECONDS):
+    """Clamp a duration to the supported whole-second window (5–120s)."""
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return int(default)
+    return max(MIN_DURATION_SECONDS, min(MAX_DURATION_SECONDS, seconds))
+
+
+def _recommendation_duration_seconds(rec):
+    """Effective production duration for one recommendation: the structured
+    ``duration_seconds`` field first; legacy records fall back to the first
+    number in the brief's ``duration_hint`` ("12-25s" → 12); then the
+    default 10s."""
+    try:
+        value = int(rec.get("duration_seconds"))
+        if value > 0:
+            return max(MIN_DURATION_SECONDS, min(MAX_DURATION_SECONDS, value))
+    except (TypeError, ValueError):
+        pass
+    hint = str((rec.get("creative_brief") or {}).get("duration_hint") or "")
+    match = re.search(r"(\d+)", hint)
+    if match:
+        return max(MIN_DURATION_SECONDS, min(MAX_DURATION_SECONDS, int(match.group(1))))
+    return DEFAULT_DURATION_SECONDS
+
+
+def set_duration(rec_id, seconds):
+    """Owner picks the duration for one recommendation (whole seconds).
+
+    The structured ``duration_seconds`` field is the source of truth; the
+    brief's ``duration_hint`` text is kept in sync so every existing display
+    and the GENESIS review context keep working.
+    """
+    try:
+        value = int(seconds)
+    except (TypeError, ValueError):
+        raise RecommendationError("Duration must be a whole number of seconds.", "invalid_duration")
+    if not MIN_DURATION_SECONDS <= value <= MAX_DURATION_SECONDS:
+        raise RecommendationError(
+            "Duration must be between %d and %d seconds."
+            % (MIN_DURATION_SECONDS, MAX_DURATION_SECONDS),
+            "invalid_duration")
+
+    def _mutate(rec):
+        rec["duration_seconds"] = value
+        brief = rec.setdefault("creative_brief", {})
+        brief["duration_hint"] = "%ss" % value
+        overrides = rec.setdefault("brief_overrides", {})
+        overrides["duration_hint"] = brief["duration_hint"]
+        rec["duration_edited_iso"] = _iso_now()
+    return _update(rec_id, _mutate)
+
+
+def sync_creative(style_id=None, duration_seconds=None):
+    """Global Ads creative switch → every active recommendation follows.
+
+    * Style reaches style-mode recommendations only: format-mode ones are
+      motion-controlled by their reference recipe, so restyling them would
+      silently discard the owner's reference selection.
+    * Duration reaches every non-archived recommendation.
+    Each update is independent best-effort; unknown/archived records are
+    skipped. Returns the updated ids for honest reporting.
+    """
+    synced = {"style_ids": [], "duration_ids": []}
+    if style_id:
+        with _lock:
+            store = _read_store()
+            targets = [rec["id"] for rec in store.get("recommendations") or []
+                       if not rec.get("archived") and (rec.get("creative_mode") or "style") == "style"]
+        for target in targets:
+            try:
+                change_style(target, style_id)
+                synced["style_ids"].append(target)
+            except RecommendationError:
+                continue  # one stale record never blocks the sync
+    if duration_seconds is not None:
+        seconds = clean_duration_seconds(duration_seconds)
+        # One batched store pass — a global switch must not rewrite the file
+        # once per recommendation.
+        with _lock:
+            store = _read_store()
+            changed = False
+            for rec in store.get("recommendations") or []:
+                if rec.get("archived"):
+                    continue
+                rec["duration_seconds"] = seconds
+                brief = rec.setdefault("creative_brief", {})
+                brief["duration_hint"] = "%ss" % seconds
+                overrides = rec.setdefault("brief_overrides", {})
+                overrides["duration_hint"] = brief["duration_hint"]
+                rec["duration_edited_iso"] = _iso_now()
+                rec["updated_iso"] = _iso_now()
+                changed = True
+                synced["duration_ids"].append(rec["id"])
+            if changed:
+                store["updated_iso"] = _iso_now()
+                _write_store(store)
+    return synced
+
+
 def change_style(rec_id, style_id):
     """Owner-selected style change: freezes a NEW style snapshot (explicit
     update — existing frozen snapshots are never silently rewritten).
@@ -354,7 +470,10 @@ def change_style(rec_id, style_id):
         brief["hook"] = style.get("hook") or brief.get("hook", "")
         brief["story_structure"] = style.get("story_structure") or brief.get("story_structure", "")
         brief["cta"] = style.get("cta") or brief.get("cta", "")
-        brief["duration_hint"] = style.get("duration_hint") or brief.get("duration_hint", "")
+        if not rec.get("duration_seconds"):
+            # An owner-set duration survives style changes (the same rule as
+            # YouTube topics); only legacy records inherit the style's hint.
+            brief["duration_hint"] = style.get("duration_hint") or brief.get("duration_hint", "")
         brief["aspect_ratio"] = style.get("aspect_ratio") or brief.get("aspect_ratio", "")
         brief["audio_direction"] = style.get("audio_direction") or brief.get("audio_direction", "")
         if style.get("platforms"):
@@ -603,9 +722,19 @@ def set_reference(rec_id, payload):
         # Selecting a reference video IS the Format decision — the modes are
         # exclusive, so the recommendation moves to Format mode.
         record["creative_mode"] = "format"
+        # DURATION SYNC: the Ads duration follows what the reference covers
+        # (the captured motion span when available, else the clip target) so
+        # the configured duration and the mirrored structure always agree.
+        coverage = int(round(_reference_coverage_seconds(ref)))
+        record["duration_seconds"] = coverage
+        brief = record.setdefault("creative_brief", {})
+        brief["duration_hint"] = "%ds" % coverage
+        record.setdefault("brief_overrides", {})["duration_hint"] = brief["duration_hint"]
+        record["duration_edited_iso"] = _iso_now()
         record["updated_iso"] = _iso_now()
     updated = _update(rec_id, _mutate)
-    return {"reference_selection": updated.get("reference_selection")}
+    return {"reference_selection": updated.get("reference_selection"),
+            "duration_seconds": updated.get("duration_seconds")}
 
 
 def _reference_context(rec):
@@ -655,12 +784,29 @@ def _reference_context(rec):
     direction_parts = []
     if ref and ref.get("status") == "ready":
         review["usable"] = True
-        direction_parts.append(
-            "Reference video recipe (v%s): mirror the captured structure of '%s' — "
-            "first ~%ss of the structure%s" % (
-                ref.get("skill_version", 1), ref.get("name") or ref.get("id"),
-                ref.get("target_duration") or ads_references.DEFAULT_DURATION_SECONDS,
-                " — %s" % _beats_sentence(ref)))
+        analysis = ref.get("analysis") or {}
+        motion_direction = _motion_direction(ref)
+        review["motion_captured"] = bool(motion_direction)
+        review["timeline"] = analysis.get("timeline") or []
+        review["camera_sentence"] = _camera_sentence(analysis)
+        review["summary"] = analysis.get("summary")
+        review["accessories"] = analysis.get("accessories") or []
+        review["reference_media_id"] = ref.get("media_id")
+        review["coverage_seconds"] = _reference_coverage_seconds(ref)
+        if motion_direction:
+            # Real motion control: the captured per-beat actions ARE the
+            # direction — the video scenes mirror them beat by beat.
+            direction_parts.append(
+                "Reference motion recipe (v%s) for '%s': %s" % (
+                    ref.get("skill_version", 1), ref.get("name") or ref.get("id"),
+                    motion_direction))
+        else:
+            direction_parts.append(
+                "Reference video recipe (v%s): mirror the captured structure of '%s' — "
+                "first ~%ss of the structure%s" % (
+                    ref.get("skill_version", 1), ref.get("name") or ref.get("id"),
+                    ref.get("target_duration") or ads_references.DEFAULT_DURATION_SECONDS,
+                    " — %s" % _beats_sentence(ref)))
         if review["audio_mode"] == "silent":
             direction_parts.append(
                 "Note: SILENT render — the production must contain NO speech and "
@@ -674,6 +820,251 @@ def _reference_context(rec):
         direction_parts.append("Note: %s" % note)
     review["fallback_notes"] = notes
     return " ".join(direction_parts).strip(), review
+
+
+#: Beat scenes are capped so one production stays a bounded set of video
+#: generations; the remaining beats merge into the last one's pacing.
+MAX_BEAT_SCENES = 4
+
+#: Engine preference for motion-controlled video scenes: models that accept
+#: the reference video AND reference images (character sheet, product,
+#: accessories) rank above image-only models. Matched against the live
+#: provider registry — never hardcoded to one vendor.
+_ENGINE_PREFERENCE = (
+    ("reference_to_video", ("seedance-2.5", "seedance-2", "wan-3", "wan/v2.7",
+                            "wan/v2.6", "kling-video/omni", "kling-video/o3",
+                            "h3/reference", "grok")),
+    ("motion_transfer", ("seedance", "kling", "wan", "genjutsu")),
+    ("image_to_video", ("seedance-2.5", "kling-video/v3", "kling-video/v2.6",
+                        "hailuo", "seedance", "kling")),
+)
+
+
+def _provider_engine_options():
+    """Video models from configured providers, capability-ranked.
+
+    Returns ``[(provider_id, model, mode, paid)]`` ordered best-first for
+    reference-driven ads work. Only providers that are configured AND list
+    live models contribute; nothing is hardcoded to one vendor.
+    """
+    options = []
+    try:
+        from . import studio_providers
+        registry = studio_providers.REGISTRY
+        entries = registry.list() or []
+    except Exception:
+        return options
+    for entry in entries:
+        provider_id = entry.get("id")
+        if not (entry.get("credentials") or {}).get("configured"):
+            continue
+        try:
+            provider = registry.get(provider_id)
+            # models() connects lazily (MCP servers spawn on first use), so a
+            # not-yet-connected provider still gets its chance here.
+            models = provider.models(kind="video") or []
+        except Exception:
+            continue
+        if not models:
+            continue
+        for rank, (mode, preferences) in enumerate(_ENGINE_PREFERENCE):
+            matched = [m for m in models if m.get("mode") == mode]
+            if not matched:
+                continue
+
+            def _preference_key(model):
+                label = "%s %s" % (model.get("id") or "", model.get("label") or "")
+                label = label.lower()
+                for order, needle in enumerate(preferences):
+                    if needle in label:
+                        return (order, label)
+                return (len(preferences), label)
+
+            matched.sort(key=_preference_key)
+            for model in matched:
+                options.append((provider_id, model, mode, rank))
+            break
+    options.sort(key=lambda option: option[3])
+    # Dedupe by model id across connectors (the official API and the MCP
+    # server expose the same Higgsfield catalog): keep the first occurrence —
+    # the direct API — and let MCP-only models (e.g. the fliq exclusives)
+    # stand. Duplicate connectors remain selectable in the Model dropdown
+    # (`/api/studio/models?provider=…`); production just prefers the robust one.
+    seen = set()
+    unique = []
+    for option in options:
+        model_id = option[1].get("id")
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        unique.append(option)
+    return unique
+
+
+def _engine_options_for_review():
+    """Engine choices for the production review dropdown: the ranked provider
+    models first (paid, materials-capable), then the free tier."""
+    options = []
+    for provider_id, model, mode, _rank in _provider_engine_options():
+        options.append({
+            "provider": provider_id,
+            "model_id": model.get("id"),
+            "label": model.get("label") or model.get("id"),
+            "mode": mode,
+            "mode_label": str(mode).replace("_", " "),
+            "paid": provider_id != "free",
+            "materials": "full",
+        })
+    options.append({
+        "provider": "free",
+        "model_id": "hf-wan2.1-t2v",
+        "label": "Free tier (Veo / HF / kinetic fallback)",
+        "mode": "text_to_video",
+        "mode_label": "text to video",
+        "paid": False,
+        "materials": "prompt_only",
+    })
+    return options
+
+
+def _motion_engine_plan(rec):
+    """The engine plan for motion-controlled video scenes.
+
+    A configured provider with reference/motion/image-to-video models can
+    receive the FULL materials set (reference video + product images +
+    character sheet + accessories). Without one, the free engines are
+    prompt+image conditioned only — the plan says so honestly.
+    """
+    options = _provider_engine_options()
+    if options:
+        provider_id, model, mode, _rank = options[0]
+        return {
+            "provider": provider_id,
+            "model_id": model.get("id"),
+            "mode": mode,
+            "materials": "full",
+            "label": model.get("label") or model.get("id"),
+            "paid": provider_id != "free",
+            "reason": "Reference-driven engine selected from the configured "
+                      "provider registry: it accepts the reference video and "
+                      "the product/character images as materials.",
+        }
+    return {
+        "provider": "free",
+        "model_id": "hf-wan2.1-t2v",
+        "mode": "text_to_video",
+        "materials": "prompt_only",
+        "label": "Free tier (Veo / HF / kinetic fallback)",
+        "paid": False,
+        "reason": "No configured provider offers reference-driven video — "
+                  "the reference motion travels in the prompt only, and the "
+                  "free engines may fall back to text-only clips.",
+    }
+
+
+def _reference_coverage_seconds(ref):
+    """How much of the reference the production should cover.
+
+    The captured motion timeline defines the span; structural references fall
+    back to the owner's clip target, then the reference duration. Clamped to
+    the generator's workable range.
+    """
+    from . import ads_references
+    analysis = ref.get("analysis") or {}
+    timeline = analysis.get("timeline") or []
+    span = 0.0
+    for action in timeline:
+        try:
+            span = max(span, float(action.get("end") or 0))
+        except (TypeError, ValueError):
+            continue
+    if span <= 0:
+        span = float(ref.get("target_duration") or 0) \
+            or float(ref.get("duration") or 0)
+    if span <= 0:
+        return ads_references.DEFAULT_DURATION_SECONDS
+    return round(max(float(ads_references.MIN_DURATION_SECONDS),
+                     min(float(ads_references.MAX_DURATION_SECONDS), span)), 1)
+
+
+def _beat_scene(action, index, count, review_reference, product, brief, rec,
+                engine_plan=None):
+    """One motion-controlled video scene mirroring a reference timeline beat.
+
+    The prompt LEADS with the beat's captured action (that is the point of
+    Format mode) — style and product constraints follow as supporting lines,
+    never burying the motion instruction. When the engine plan is
+    materials-capable (reference_to_video / motion_transfer), the scene's
+    generation params carry the FULL materials set: the reference video
+    itself (video_urls), the product images and the character sheet
+    (image_urls).
+    """
+    start = float(action.get("start") or 0)
+    end = float(action.get("end") or start)
+    beat_seconds = max(2.0, min(8.0, round(end - start, 1) or 2.0))
+    product_title = product.get("title") or rec.get("title") or "the product"
+    style_name = (rec.get("style") or {}).get("style_name")
+    parts = [
+        "MOTION CONTROL — mirror the reference video, beat %d of %d "
+        "(%.1f-%.1fs): %s." % (index + 1, count, start, end,
+                               str(action.get("action") or "present the product")),
+    ]
+    camera_bits = (review_reference or {}).get("camera_sentence") or ""
+    if camera_bits:
+        parts.append("Camera (match the reference): %s." % camera_bits)
+    parts.append(
+        "The presenter wears %s exactly as dressed in the supplied product "
+        "images — the images are the product's only source of truth."
+        % product_title)
+    accessories = (review_reference or {}).get("accessories") or []
+    if accessories:
+        accessory_bits = ", ".join(
+            str(a.get("type") or "") for a in accessories[:4] if a.get("type"))
+        if accessory_bits:
+            parts.append(
+                "The reference styling includes %s — keep the accessories "
+                "consistent with the reference unless the product images "
+                "replace them." % accessory_bits)
+    if style_name:
+        parts.append("Presentation look: %s style." % style_name)
+    if index + 1 < count:
+        parts.append("End the beat in a pose that flows into the next beat.")
+    prompt = " ".join(parts)
+    scene = {
+        "title": "Beat %d — %s" % (index + 1,
+                                   action.get("intent") or "product beat"),
+        "description": str(action.get("action") or "")[:400],
+        "kind": "video",
+        "duration_hint": beat_seconds,
+        "motion_prompt": prompt,
+    }
+    if engine_plan and engine_plan.get("materials") == "full":
+        character = rec.get("character") or {}
+        material_images = []
+        primary = rec.get("preferred_image_id")
+        image_ids = [img.get("media_id") for img in rec.get("original_images") or []
+                     if img.get("media_id")]
+        crafted = [img.get("media_id") for img in rec.get("crafted_images") or []
+                   if img.get("media_id")]
+        ordered = ([primary] if primary in (crafted + image_ids) else []) \
+            + [m for m in (crafted + image_ids) if m != primary]
+        material_images.extend(m for m in ordered[:4] if m)
+        for media_id in (character.get("reference_media_ids") or [])[:2]:
+            if media_id and media_id not in material_images:
+                material_images.append(media_id)
+        params = {}
+        if material_images:
+            params["image_urls"] = ["/api/studio/media/%s" % m for m in material_images]
+        if (review_reference or {}).get("reference_media_id"):
+            params["video_urls"] = ["/api/studio/media/%s"
+                                    % review_reference["reference_media_id"]]
+        scene["generation"] = {
+            "provider": engine_plan.get("provider"),
+            "model_id": engine_plan.get("model_id"),
+        }
+        if params:
+            scene["generation"]["params"] = params
+    return scene
 
 
 def _creative_mode(rec):
@@ -696,9 +1087,56 @@ def _beats_sentence(ref):
     return "%d scene beat(s) over %ss: %s." % (len(scenes), duration or "?", beats)
 
 
+def _camera_sentence(analysis):
+    """One-line camera direction from a visual analysis (empty when unknown)."""
+    camera = (analysis or {}).get("camera") or {}
+    bits = ", ".join(str(camera.get(key) or "") for key in
+                     ("framing", "angle", "movement", "zoom") if camera.get(key))
+    return bits
+
+
+def _motion_direction(ref):
+    """Render the captured motion timeline into an explicit mirror direction.
+
+    Returns "" for structural-only references — scene timestamps alone give a
+    video model nothing to mirror, so those keep the structural recipe text.
+    """
+    analysis = ref.get("analysis") or {}
+    timeline = analysis.get("timeline") or []
+    if analysis.get("quality") != "visual" or not timeline:
+        return ""
+    beats = "; ".join(
+        "%.1f-%.1fs %s" % (float(action.get("start") or 0),
+                           float(action.get("end") or 0),
+                           str(action.get("action") or "")[:120])
+        for action in timeline[:8])
+    parts = ["mirror it exactly: %s." % beats]
+    camera_bits = _camera_sentence(analysis)
+    if camera_bits:
+        parts.append("Camera (from the reference): %s." % camera_bits)
+    return " ".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # GENESIS production handoff (explicit, never automatic)
 # ---------------------------------------------------------------------------
+def _freeze_engine_plan(rec_id, engine_plan):
+    """Persist the reviewed engine plan on the recommendation (resolve-and-
+    freeze, the same contract as the reference selection): what the owner saw
+    and approved on the review screen is what production runs, even if a
+    later registry hiccup would otherwise downgrade it."""
+    if not engine_plan:
+        return
+
+    def _mutate(record):
+        record["motion_engine_plan"] = engine_plan
+        record["motion_engine_plan_iso"] = _iso_now()
+    try:
+        _update(rec_id, _mutate)
+    except Exception:
+        pass  # freezing is best-effort; the payload stands on its own
+
+
 def build_production_payload(rec_id):
     """Compose the complete GENESIS intake payload from a recommendation.
 
@@ -755,13 +1193,57 @@ def build_production_payload(rec_id):
     scenes = []
     if brief.get("hook"):
         scenes.append({"title": "Hook", "description": brief["hook"], "kind": "image"})
-    scenes.append({
-        "title": product.get("title") or "Product showcase",
-        "description": brief.get("video_instructions") or brief.get("concept") or "Show the product honestly.",
-        "kind": "video",  # the free tier always attempts video for the showcase
-    })
+    # MOTION CONTROL: a usable reference with a captured motion timeline is
+    # mirrored BEAT BY BEAT — each beat becomes its own video scene whose
+    # prompt leads with the beat's action. A structural-only reference keeps
+    # the single showcase scene (timestamps alone cannot drive motion).
+    timeline = (review_reference or {}).get("timeline") or []
+    motion_controlled = (_creative_mode(rec) == "format"
+                         and (review_reference or {}).get("usable")
+                         and bool(timeline))
+    engine_plan = _motion_engine_plan(rec) if motion_controlled else None
+    if engine_plan and engine_plan.get("materials") != "full":
+        # The live registry yielded nothing (transient failure) — fall back to
+        # the plan frozen at a previous review so what the owner approved
+        # still runs, visibly marked.
+        frozen = rec.get("motion_engine_plan") or {}
+        if frozen.get("materials") == "full":
+            engine_plan = dict(frozen,
+                               note="Reused the engine plan frozen at the "
+                                    "previous review (the live provider "
+                                    "registry was unreachable).")
+    if engine_plan:
+        _freeze_engine_plan(rec_id, engine_plan)
+    if motion_controlled:
+        capped = timeline[:4]
+        for index, action in enumerate(capped):
+            scenes.append(_beat_scene(action, index, len(capped),
+                                      review_reference, product, brief, rec,
+                                      engine_plan))
+    else:
+        scenes.append({
+            "title": product.get("title") or "Product showcase",
+            "description": brief.get("video_instructions") or brief.get("concept") or "Show the product honestly.",
+            "kind": "video",  # the free tier always attempts video for the showcase
+        })
     if brief.get("cta"):
         scenes.append({"title": "Call to action", "description": brief["cta"], "kind": "image"})
+    # Duration: with motion control the ad covers exactly what the reference
+    # covers (the synced recommendation duration); otherwise the
+    # recommendation's own duration (default 10s) is split evenly. Beat
+    # scenes carry their own beat-length hint — the reference's pacing IS
+    # the target.
+    total_seconds = _recommendation_duration_seconds(rec)
+    if motion_controlled:
+        coverage = (review_reference or {}).get("coverage_seconds")
+        if coverage:
+            total_seconds = float(coverage)
+    if scenes:
+        per_scene = max(1.0, round(total_seconds / len(scenes), 1))
+        for scene in scenes:
+            if scene.get("motion_prompt"):
+                continue
+            scene["duration_hint"] = per_scene
     payload = {
         "recommendation_id": rec["id"],
         "source_kind": "ads_recommendation",
@@ -792,12 +1274,23 @@ def build_production_payload(rec_id):
             "creative_mode": _creative_mode(rec),
             "character": character,
             "reference": review_reference,
+            "engine_plan": engine_plan,
+            "engine_options": _engine_options_for_review() if motion_controlled else [],
+            "materials": {
+                "product_media_ids": ([primary_media] if primary_media else [])
+                                     + [m for m in (variety_media + product_media)
+                                        if m != primary_media][:6],
+                "character_media_ids": character.get("reference_media_ids") or [],
+                "reference_video_media_id": (review_reference or {}).get("reference_media_id"),
+                "accessories": (review_reference or {}).get("accessories") or [],
+            } if motion_controlled else None,
             "preferred_image_id": preferred,
             "primary_outfit_media_id": primary_media,
             "variety_media_ids": variety_media,
             "crafted_media_ids": crafted_media,
             "original_media_ids": product_media,
             "duration_hint": brief.get("duration_hint"),
+            "duration_seconds": total_seconds,
             "platforms": brief.get("platforms"),
         },
     }
@@ -834,19 +1327,47 @@ def start_production(rec_id, confirmed=False, overrides=None):
     # free video engine (Hugging Face Wan 2.1 or a Veo model).
     settings = payload.get("settings") or {}
     engine = str(settings.get("video_engine") or "").strip() or "hf-wan2.1-t2v"
+    # The production review's engine dropdown can pin a materials-capable
+    # provider model (reference-to-video / motion transfer) for the
+    # motion-controlled beat scenes.
+    override_provider = str(settings.get("video_provider") or "").strip()
+    override_model = str(settings.get("video_model") or "").strip()
+    if override_provider and override_model:
+        for scene in payload.get("scenes") or []:
+            if not scene.get("motion_prompt") or not scene.get("generation"):
+                continue
+            scene["generation"] = {
+                "provider": override_provider,
+                "model_id": override_model,
+                **({"params": scene["generation"].get("params")}
+                   if scene["generation"].get("params") else {}),
+            }
+    # Motion-controlled scenes that already carry a provider generation spec
+    # get their compiled beat prompt attached — the render worker feeds
+    # generation.prompt to the provider (params.setdefault keeps it).
+    for scene in payload.get("scenes") or []:
+        if scene.get("motion_prompt") and scene.get("generation"):
+            scene["generation"].setdefault("prompt", scene["motion_prompt"])
     direction = str(payload.get("creative_direction") or "")[:4000]
     product_title = ((payload.get("publishing_metadata") or {}).get("title")
                      or payload.get("title") or "the product")
     for scene in payload.get("scenes") or []:
         if scene.get("generation"):
             continue
+        motion_prompt = str(scene.get("motion_prompt") or "").strip()
         if scene.get("kind") == "video":
+            if motion_prompt:
+                # Motion-controlled beat: the captured reference action IS the
+                # prompt — the style blob must not bury or dilute it.
+                prompt = motion_prompt
+            else:
+                prompt = ("Animate the character wearing %s exactly as dressed in "
+                          "the product images. Follow this direction precisely: %s"
+                          % (product_title, direction))
             scene["generation"] = {
                 "provider": "free",
                 "model_id": engine,
-                "prompt": ("Animate the character wearing %s exactly as dressed in "
-                           "the product images. Follow this direction precisely: %s"
-                           % (product_title, direction))[:6000],
+                "prompt": prompt[:6000],
             }
         else:
             scene["generation"] = {

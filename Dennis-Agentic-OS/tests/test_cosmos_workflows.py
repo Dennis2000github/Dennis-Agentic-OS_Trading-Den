@@ -72,6 +72,8 @@ def youtube_items():
         "suggested_format": "longform",
         "search_intent": "informational",
         "commercial_relevance": "medium",
+        "thumbnail_status": "generated",
+        "image_url": "/api/studio/media/med_topic_thumb",
     } for index in range(5)]
 
 
@@ -129,6 +131,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(execution["recommendation_ids"]), 5)
         recommendation = store.get_recommendation(execution["recommendation_ids"][0])
         self.assertEqual(recommendation["config_snapshot"]["channel"]["id"], "ytch_test")
+        # New discovery records are package-first. The mocked model run above
+        # represents a legacy minimal profile, so mark this fixture as having
+        # completed the thumbnail package before testing the draft handoff.
+        ready_payload = dict(recommendation["payload"])
+        ready_payload.update({
+            "thumbnail_status": "generated",
+            "image_url": "/api/studio/media/med_topic_thumb",
+        })
+        recommendation = store.update_recommendation_payload(recommendation["id"], ready_payload)
 
         with mock.patch.object(
             youtube_topics, "create_topic",

@@ -59,6 +59,103 @@ def _channel_for(recommendation):
     return youtube_channels.active_channel()["id"]
 
 
+def _style_label(style_skill_id):
+    """Display label for a video-style skill id (falls back to the id)."""
+    if not style_skill_id:
+        return None
+    try:
+        from . import cosmos_video_templates
+
+        template = cosmos_video_templates.get_template(style_skill_id, include_skill_md=False)
+        return template.get("title") or template.get("video_style") or template.get("name") or style_skill_id
+    except Exception:
+        return style_skill_id
+
+
+def _clean_recommendation_style(value):
+    try:
+        return youtube_topics._clean_style_skill(value)
+    except youtube_topics.TopicError as exc:
+        raise common.CosmosError(exc.code, exc.message, 400)
+
+
+def _resolve_style_skill_id(recommendation, explicit=None):
+    """Effective video style for drafting a recommended topic.
+
+    Explicit choice wins; otherwise the topic keeps its stored style; legacy
+    cards without one follow the active global Video Style config.
+    """
+    if explicit is not None and str(explicit).strip():
+        return _clean_recommendation_style(explicit)
+    allowed = youtube_topics._style_skill_ids()
+    stored = recommendation.get("style_skill_id")
+    if stored and stored in allowed:
+        return stored
+    try:
+        from . import cosmos_config
+
+        active = cosmos_config.config_public().get("active_youtube_template_id")
+    except Exception:
+        active = None
+    if active and active in allowed:
+        return active
+    return None
+
+
+def set_recommendation_style(recommendation_id, style_skill_id):
+    """Owner picks the video style for one active recommended topic."""
+    recommendation = cosmos_store.get_recommendation(recommendation_id)
+    if recommendation.get("division") != "youtube":
+        raise common.CosmosError("wrong_division", "Video style applies to YouTube recommended topics only.", 400)
+    if recommendation.get("status") != "proposed" or recommendation.get("archived"):
+        raise common.CosmosError(
+            "recommendation_not_editable",
+            "Only active recommended topics can change their video style.",
+            409,
+        )
+    if not str(style_skill_id or "").strip():
+        raise common.CosmosError("style_required", "Choose a video style.", 400)
+    cleaned = _clean_recommendation_style(style_skill_id)
+    return cosmos_store.set_recommendation_style(
+        recommendation_id, cleaned, style_label=_style_label(cleaned),
+    )
+
+
+def set_recommendation_duration(recommendation_id, duration_min=None, duration_sec=None):
+    """Owner picks the duration for one active recommended topic.
+
+    Mirrors the global Duration preset: a shorts preset (``duration_sec``)
+    or a longform preset (``duration_min``) — exactly one axis is stored so
+    the card always shows one honest selection.
+    """
+    recommendation = cosmos_store.get_recommendation(recommendation_id)
+    if recommendation.get("division") != "youtube":
+        raise common.CosmosError("wrong_division", "Duration applies to YouTube recommended topics only.", 400)
+    if recommendation.get("status") != "proposed" or recommendation.get("archived"):
+        raise common.CosmosError(
+            "recommendation_not_editable",
+            "Only active recommended topics can change their duration.",
+            409,
+        )
+    try:
+        mins = int(duration_min) if duration_min not in (None, "") else None
+    except (TypeError, ValueError):
+        raise common.CosmosError("invalid_duration", "Longform duration must be a whole number of minutes.", 400)
+    try:
+        secs = int(duration_sec) if duration_sec not in (None, "") else None
+    except (TypeError, ValueError):
+        raise common.CosmosError("invalid_duration", "Shorts duration must be a whole number of seconds.", 400)
+    if mins:
+        secs = None
+    if mins and not 1 <= mins <= 120:
+        raise common.CosmosError("invalid_duration", "Longform duration must be between 1 and 120 minutes.", 400)
+    if secs and not 5 <= secs <= 180:
+        raise common.CosmosError("invalid_duration", "Shorts duration must be between 5 and 180 seconds.", 400)
+    if not mins and not secs:
+        raise common.CosmosError("duration_required", "Choose a duration for this topic.", 400)
+    return cosmos_store.set_recommendation_duration(recommendation_id, duration_min=mins, duration_sec=secs)
+
+
 def _create_youtube_topic_for_recommendation(
     channel_id,
     recommendation,
@@ -67,6 +164,7 @@ def _create_youtube_topic_for_recommendation(
     video_format="longform",
     duration_min=None,
     duration_sec=None,
+    aspect_ratio=None,
     thumbnail_mode=None,
     parent_topic_id=None,
     force=False,
@@ -97,6 +195,7 @@ def _create_youtube_topic_for_recommendation(
         "format": "shorts" if is_shorts else "longform",
         "target_duration_min": None if is_shorts else duration_min,
         "target_duration_sec": duration_sec if is_shorts else None,
+        "aspect_ratio": aspect_ratio or ("9:16" if is_shorts else "16:9"),
         "parent_topic_id": parent_topic_id,
         "thumbnail_mode": thumbnail_mode,
         # Discovery creates this before the topic enters the backlog. Carry it
@@ -114,6 +213,7 @@ def draft(
     format=None,
     duration_min=None,
     duration_sec=None,
+    aspect_ratio=None,
     thumbnail_mode=None,
 ):
     recommendation = cosmos_store.get_recommendation(recommendation_id)
@@ -129,6 +229,14 @@ def draft(
             "destination": recommendation["destination"],
             "already_drafted": True,
         }
+    if division == "youtube":
+        package = recommendation.get("payload") or {}
+        if package.get("thumbnail_status") != "generated" or not package.get("image_url"):
+            raise common.CosmosError(
+                "thumbnail_required",
+                "This topic cannot be selected until its thumbnail is generated.",
+                409,
+            )
     if division == "ads":
         try:
             product = ads_backlog.create_from_recommendation(recommendation)
@@ -145,26 +253,40 @@ def draft(
         channel_id = _channel_for(recommendation)
         channel = youtube_channels.get_channel(channel_id)
         publishing = channel.get("publishing") or {}
-        eff_duration_min = duration_min or publishing.get("default_duration_min") or 12
-        eff_duration_sec = duration_sec or publishing.get("shorts_duration_sec") or 60
+        # Duration priority: the draft modal's explicit value, then the
+        # topic's own stored duration (per-card config), then the active
+        # global publishing default.
+        eff_duration_min = duration_min or recommendation.get("target_duration_min") \
+            or publishing.get("default_duration_min") or 12
+        eff_duration_sec = duration_sec or recommendation.get("target_duration_sec") \
+            or publishing.get("shorts_duration_sec") or 60
+        eff_aspect = aspect_ratio or publishing.get("aspect_ratio") or ("9:16" if requested_format == "shorts" else "16:9")
+        if eff_aspect not in ("16:9", "9:16", "1:1", "4:5"):
+            raise common.CosmosError("invalid_aspect_ratio", "Aspect ratio must be 16:9, 9:16, 1:1, or 4:5.", 400)
         eff_thumb_mode = thumbnail_mode or publishing.get("thumbnail_mode") or "strategist_style"
+        effective_style = _resolve_style_skill_id(recommendation, style_skill_id)
         extra_topics = []
         try:
             if requested_format == "both":
                 long_topic = _create_youtube_topic_for_recommendation(
                     channel_id,
                     recommendation,
-                    style_skill_id=style_skill_id,
+                    style_skill_id=effective_style,
                     video_format="longform",
                     duration_min=eff_duration_min,
+                    aspect_ratio=eff_aspect,
                     thumbnail_mode=eff_thumb_mode,
                 )
                 short_topic = _create_youtube_topic_for_recommendation(
                     channel_id,
                     recommendation,
-                    style_skill_id=style_skill_id,
+                    style_skill_id=effective_style,
                     video_format="shorts",
                     duration_sec=eff_duration_sec,
+                    # "Both" is intentionally two canvases: the longform
+                    # topic keeps the selected/profile ratio and the extracted
+                    # companion Short is always vertical.
+                    aspect_ratio="9:16",
                     thumbnail_mode=eff_thumb_mode,
                     parent_topic_id=long_topic["id"],
                     force=True,
@@ -175,9 +297,10 @@ def draft(
                 topic = _create_youtube_topic_for_recommendation(
                     channel_id,
                     recommendation,
-                    style_skill_id=style_skill_id,
+                    style_skill_id=effective_style,
                     video_format="shorts",
                     duration_sec=eff_duration_sec,
+                    aspect_ratio=eff_aspect,
                     thumbnail_mode=eff_thumb_mode,
                     force=True,
                 )
@@ -186,9 +309,10 @@ def draft(
                 topic = _create_youtube_topic_for_recommendation(
                     channel_id,
                     recommendation,
-                    style_skill_id=style_skill_id,
+                    style_skill_id=effective_style,
                     video_format="longform",
                     duration_min=eff_duration_min,
+                    aspect_ratio=eff_aspect,
                     thumbnail_mode=eff_thumb_mode,
                 )
                 extra_topics = [topic]
@@ -197,6 +321,13 @@ def draft(
             error = common.CosmosError(exc.code, exc.message, exc.status)
             error.recommendation_id = recommendation_id
             raise error
+        if effective_style and recommendation.get("style_skill_id") != effective_style:
+            try:
+                recommendation = cosmos_store.set_recommendation_style(
+                    recommendation_id, effective_style, style_label=_style_label(effective_style),
+                )
+            except Exception:
+                pass
         destination_type = "youtube_topic"
         destination_id = topic["id"]
         destination = {"type": destination_type, "id": destination_id, "topic": topic}
@@ -255,6 +386,11 @@ def refine(recommendation_id, instruction=None, preset=None):
         "owner_instruction": instruction or "Tighten the recommendation while keeping it inside the active configuration.",
     }
     snapshot = recommendation.get("config_snapshot") or {}
+    refine_template_id = recommendation.get("template_id")
+    if recommendation.get("division") == "youtube":
+        effective_style = _resolve_style_skill_id(recommendation)
+        if effective_style:
+            refine_template_id = effective_style
     task = (
         "Refine the focused recommendation below. Keep the same division and capability. "
         "Return one improved recommendation with a clearer reason, stronger configuration fit, "
@@ -268,7 +404,7 @@ def refine(recommendation_id, instruction=None, preset=None):
         recommendation.get("division"),
         task,
         source_notes="",
-        template_id=recommendation.get("template_id"),
+        template_id=refine_template_id,
         channel_id=snapshot.get("channel_id") or (snapshot.get("channel") or {}).get("id"),
         expected_items=1,
         focus=focus,

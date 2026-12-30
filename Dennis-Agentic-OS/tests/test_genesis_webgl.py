@@ -252,5 +252,24 @@ class CloneStyleTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "analysis_failed")
 
 
+class ProcessCancelTests(unittest.TestCase):
+    def test_cancelled_tool_subprocess_is_terminated(self):
+        import time
+        from backend import youtube_production
+
+        seen = {}
+        started = time.time()
+        with self.assertRaises(youtube_production.ProductionError) as ctx:
+            youtube_production._run_json_tool(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                timeout=30,
+                cancel_check=lambda: time.time() - started > 0.2,
+                on_process=lambda proc: seen.__setitem__("proc", proc))
+        self.assertEqual(ctx.exception.code, "cancelled")
+        self.assertLess(time.time() - started, 10)
+        self.assertIsNotNone(seen.get("proc"))
+        self.assertIsNotNone(seen["proc"].poll())
+
+
 if __name__ == "__main__":
     unittest.main()

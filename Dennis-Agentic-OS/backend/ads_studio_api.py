@@ -14,8 +14,8 @@ and Drive organization status.
 from __future__ import annotations
 
 from . import (ads_characters, ads_drive, ads_drive_links, ads_image_engines,
-               ads_products, ads_recommendations, ads_references, ads_seo,
-               ads_styles, video_formats)
+               ads_motion_dna, ads_products, ads_recommendations,
+               ads_references, ads_seo, ads_styles, video_formats)
 
 
 class AdsApiError(Exception):
@@ -63,7 +63,8 @@ def handle(method, path, query, body):
         return _route(method, parts, query or {}, body)
     except (ads_styles.StyleError, video_formats.FormatError, ads_characters.CharacterError,
             ads_products.ProductError, ads_recommendations.RecommendationError,
-            ads_references.ReferenceError, AdsApiError) as exc:
+            ads_references.ReferenceError, ads_motion_dna.MotionDnaError,
+            AdsApiError) as exc:
         payload, status = _fail(exc)
         return status, payload
     except Exception as exc:  # noqa: BLE001 — dispatcher must always answer
@@ -108,6 +109,10 @@ def _route(method, parts, query, body):
     if head == "recommendations":
         return _route_recommendations(method, parts[1:], query, body)
 
+    # -- MOTION DNA reconstruction workflow ---------------------------------------------
+    if head in ("motion", "motion-skills"):
+        return _route_motion(head, method, parts[1:], query, body)
+
     # -- image engines + preference ---------------------------------------------------
     if head == "image-engines" and method == "GET":
         return 200, {"engines": ads_image_engines.list_engines(),
@@ -127,7 +132,8 @@ def _route(method, parts, query, body):
         if method == "POST":
             from . import ads_products as _products
             return 200, _products.set_creative_selection(
-                _body(body, "mode"), _body(body, "format_id"), _body(body, "style_id"))
+                _body(body, "mode"), _body(body, "format_id"), _body(body, "style_id"),
+                duration_seconds=_body(body, "duration_seconds"))
         raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
 
     # -- drive -----------------------------------------------------------------------
@@ -438,6 +444,11 @@ def _route_references(method, parts, query, body):
         )
     if parts[1] == "audio" and method == "POST":
         return 200, ads_references.set_audio_mode(ref_id, _body(body, "audio_mode"))
+    if parts[1] == "reanalyze" and method == "POST":
+        # Upgrade a structural-only analysis to a visual motion timeline
+        # (bounded keyframes + vision). Runs in the background; poll the
+        # reference back to "ready".
+        return 202, ads_references.reanalyze_motion(ref_id)
     raise AdsApiError("Unknown reference route.", "not_found", 404)
 
 
@@ -464,6 +475,8 @@ def _route_recommendations(method, parts, query, body):
     sub = parts[1]
     if sub == "style" and method == "POST":
         return 200, ads_recommendations.change_style(rec_id, _body(body, "style_id"))
+    if sub == "duration" and method == "POST":
+        return 200, ads_recommendations.set_duration(rec_id, _body(body, "duration_seconds"))
     if sub == "creative-mode" and method == "POST":
         return 200, ads_recommendations.set_creative_mode(rec_id, _body(body, "mode"))
     if sub == "subject-mode" and method == "POST":
@@ -510,3 +523,94 @@ def _route_recommendations(method, parts, query, body):
             return 201, result
         raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
     raise AdsApiError("Unknown recommendation route.", "not_found", 404)
+
+
+# ---------------------------------------------------------------------------
+# MOTION DNA — reference-video reconstruction workflow
+# ---------------------------------------------------------------------------
+def _route_motion(head, method, parts, query, body):
+    if head == "motion-skills":
+        if method != "GET":
+            raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
+        skills = ads_motion_dna.list_skills()
+        return 200, {"skills": skills, "count": len(skills)}
+
+    if not parts:
+        if method == "GET":
+            projects = ads_motion_dna.list_projects()
+            return 200, {"projects": projects, "count": len(projects)}
+        if method == "POST":
+            return 201, ads_motion_dna.create_project(body if isinstance(body, dict) else {})
+        raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
+
+    project_id = parts[0]
+    sub = parts[1] if len(parts) > 1 else None
+
+    if sub is None:
+        if method == "GET":
+            return 200, ads_motion_dna.get_project(project_id)
+        if method == "PATCH":
+            return 200, ads_motion_dna.set_name(project_id, _body(body, "name"))
+        if method == "DELETE":
+            ads_motion_dna.delete_project(project_id)
+            return 200, {"ok": True}
+        raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
+
+    # -- workflow stages (each validates its own preconditions) -------------
+    if sub == "analyze" and method == "POST":
+        return 202, ads_motion_dna.analyze(project_id)
+    if sub == "import" and method == "POST":
+        # Seed the deconstruction from the recommendation's already-selected
+        # Format Library reference (no re-attach, no second vision pass).
+        return 200, ads_motion_dna.import_reference_analysis(
+            project_id, _body(body, "reference_id"))
+    if sub == "mapping" and method == "POST":
+        return 200, ads_motion_dna.set_mapping(project_id, body if isinstance(body, dict) else {})
+    if sub == "translate" and method == "POST":
+        return 200, ads_motion_dna.translate(project_id)
+    if sub == "compile" and method == "POST":
+        updated = ads_motion_dna.compile_package(project_id)
+        return 200, {"project": updated,
+                     "package": updated.get("package"),
+                     "guardrails": updated.get("guardrails"),
+                     "pending_approvals": updated.get("pending_approvals")}
+    if sub == "package" and method == "GET":
+        project = ads_motion_dna.get_project(project_id)
+        return 200, {"package": project.get("package"),
+                     "guardrails": project.get("guardrails"),
+                     "pending_approvals": project.get("pending_approvals")}
+    if sub == "approvals":
+        if method == "POST":
+            return 200, ads_motion_dna.resolve_approval(
+                project_id, _body(body, "kind"),
+                _body(body, "decision"), _body(body, "note"))
+        raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
+    if sub == "production":
+        if method == "GET":
+            # The production review payload (nothing runs).
+            return 200, ads_motion_dna.build_production_payload(project_id)
+        if method == "POST":
+            result = ads_motion_dna.start_production(
+                project_id, confirmed=bool(_body(body, "confirmed")))
+            return 201, result
+        raise AdsApiError("Method not allowed.", "method_not_allowed", 405)
+    if sub == "evaluate" and method == "POST":
+        return 200, ads_motion_dna.evaluate(project_id)
+    if sub == "improve" and method == "POST":
+        return 200, ads_motion_dna.apply_improvement(
+            project_id, _body(body, "note"))
+    if sub == "versions":
+        if method == "POST":
+            return 200, ads_motion_dna.validate_version(
+                project_id, _body(body, "version"), _body(body, "verdict"),
+                _body(body, "note"))
+        project = ads_motion_dna.get_project(project_id)
+        return 200, {"versions": project.get("versions") or []}
+    if sub == "revert" and method == "POST":
+        return 200, ads_motion_dna.revert_version(
+            project_id, _body(body, "version", 1))
+    if sub == "feedback" and method == "POST":
+        return 200, ads_motion_dna.record_feedback(
+            project_id, _body(body, "verdict"), _body(body, "note"),
+            _body(body, "render_media_id"))
+    raise AdsApiError("Unknown MOTION DNA route.", "not_found", 404)

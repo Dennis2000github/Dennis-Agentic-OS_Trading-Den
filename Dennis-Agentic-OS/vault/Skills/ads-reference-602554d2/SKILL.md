@@ -12,13 +12,20 @@ description: "Reverse-engineered structure of the reference video for the Hero R
 - Format: Hero Reveal (`hero-reveal`)
 - Subject-mode requirement: faceless / character
 - Audio: Sound on — mirror the reference's sound design; never carry third-party music into production unless the owner owns it.
-- Reverse engineering: structural analysis (probe + scene detection); no frame-by-frame vision pass yet — owner feedback refines this recipe.
+- Reverse engineering: visual analysis (probe + scene detection + keyframe vision pass — the motion timeline below is the mirror source).
 
 ## Captured structure
 - Duration: 8.01
 - Aspect: 9:16
 - Clip to mirror: first ~10.0s of the structure (AI video generator range).
-- Beats: 1 scene beat(s): 1. 0.0s.
+- Beats: 3 action beat(s): 0.0-2.4s Crouching low on tiled floor, displaying sneakers and striped pant hems. → 2.4-4.0s Standing up quickly as camera tilts past the waistline. → 4.0-8.0s Walking forward looking down at camera from a high handheld perspective..
+- Camera: low close-up transitioning to high-angle full body low angle tilting up to high downward angle upward tilt followed by backwards tracking static (confidence 0.9)
+- Setting: outdoor patio with geometric floral-patterned floor tiles · diffuse daytime daylight
+
+## Motion timeline (per-beat actions to mirror)
+- [0.0-2.4s] Crouching low on tiled floor, displaying sneakers and striped pant hems. (intent: highlight detail, product interaction)
+- [2.4-4.0s] Standing up quickly as camera tilts past the waistline. (intent: wear transition, product interaction)
+- [4.0-8.0s] Walking forward looking down at camera from a high handheld perspective. (intent: showcase final look)
 
 ## Production rules
 - Reuse this recipe for every product produced with this reference — never re-download or re-analyze the source video.
@@ -27,6 +34,9 @@ description: "Reverse-engineered structure of the reference video for the Hero R
 
 ## Usage history
 - 2026-12-27T13:11:04.409643Z — recommendation `rec_b634a57c2a7f40f3`
+- 2026-12-30T09:24:52.671772Z — recommendation `rec_b634a57c2a7f40f3`
+- 2026-12-30T09:43:15.125597Z — recommendation `rec_b634a57c2a7f40f3`
+- 2026-12-30T09:52:13.314921Z — recommendation `rec_b634a57c2a7f40f3`
 
 ## Owner feedback (reject / refine → smarter recipe)
 

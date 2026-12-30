@@ -99,6 +99,44 @@ def _section_skeleton(target_duration_min):
     return sections
 
 
+_PRODUCTION_NOTE_HEADING_RE = re.compile(
+    r"^\s{0,3}#{1,6}\s*(?:visuals?|visual directions?|delivery notes?|"
+    r"fact[-\s]?check(?:ing)?(?:\s+table)?|fact verification|production notes?|"
+    r"animation notes?|sound design|audio cues?|on[-\s]?screen text|"
+    r"text overlays?|compliance|sources?|citations?|chapters?|description|"
+    r"disclaimer|notes)\b",
+    re.IGNORECASE,
+)
+_MARKDOWN_TABLE_LINE_RE = re.compile(r"^\s*\|.*\|\s*$")
+_MARKDOWN_SEPARATOR_RE = re.compile(r"^\s*(?:\*\*\*+|---+|___+)\s*$")
+_MARKDOWN_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
+
+
+def clean_narration(text):
+    """Return only the spoken words of a script section.
+
+    Some generated scripts append production metadata (``### Visuals``,
+    ``### Delivery Notes``, fact-check tables) to the final narration beat.
+    TTS must not read stage directions or markdown tables aloud, so strip
+    those blocks while keeping ordinary prose intact.
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    kept = []
+    for line in raw.split("\n"):
+        if _PRODUCTION_NOTE_HEADING_RE.match(line):
+            break
+        if _MARKDOWN_TABLE_LINE_RE.match(line) or _MARKDOWN_SEPARATOR_RE.match(line):
+            continue
+        kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
+    cleaned = "\n".join(_MARKDOWN_BULLET_RE.sub("", line) for line in cleaned.split("\n"))
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
 def _clean_sections(value, target_duration_min):
     if value is None:
         return _section_skeleton(target_duration_min)
@@ -115,7 +153,7 @@ def _clean_sections(value, target_duration_min):
         structure_id = common.clean_text(section.get("structure_id"), "Structure", 60) or None
         meta = skeleton.get(structure_id or "", {})
         heading = common.clean_text(section.get("heading"), "Section heading", 120) or meta.get("heading") or ("Section %d" % (index + 1))
-        narration = common.clean_text(section.get("narration"), "Narration", 40_000)
+        narration = clean_narration(common.clean_text(section.get("narration"), "Narration", 40_000))
         start = section.get("start_sec")
         end = section.get("end_sec")
         try:

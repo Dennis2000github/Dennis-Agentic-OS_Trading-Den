@@ -4,6 +4,173 @@ All dates Asia/Manila. Scope: **`Dennis-Agentic-OS/` only** (the sibling OpenJar
 was never modified; the OS's dependency on it was removed on 2026-11-21).
 Nothing was installed. Existing bridge, voice setup and dashboards were patched, not rebuilt.
 
+## 2026-12-30 (round 20) — MOTION DNA: reference-video reconstruction workflow for Ads Intelligence
+
+- **FIX — the materials were being STRIPPED at project creation.** The
+  production audit found two chained defects behind "still static text":
+  (1) `genesis._clean_scene` whitelisted generation specs to
+  `{provider, model_id, prompt}` — silently discarding the `params`
+  (image_urls/video_urls materials) AND the compiled motion prompt, so even a
+  correctly-planned reference-to-video scene arrived materials-free;
+  (2) the browser had been serving the CACHED `cosmosAdsCraft.js` (version
+  query never bumped), so the review screen never showed the engine dropdown
+  and confirmations carried the old free-engine body. Both fixed: params and
+  motion_prompt now pass through scene cleaning verbatim, and the JS cache
+  busters were bumped. Verified end-to-end on the live server: the production
+  payload now carries 3 beat scenes on Higgsfield Seedance 2.5
+  reference-to-video with 5 product/character images + the reference video as
+  materials, surviving `create_project`.
+- **Engine plan is now deterministic (freeze-at-review).** A transient
+  provider-registry failure could silently downgrade a motion-controlled
+  production to the free path. The reviewed engine plan is now frozen onto the
+  recommendation (`motion_engine_plan`, resolve-and-freeze like the reference
+  selection); at confirm time a degraded live computation reuses the frozen
+  plan, visibly marked. The plan and materials are also persisted on the
+  GENESIS project (`review_context`) for post-mortems.
+- **Format Library is now a first-class Ads page** — a permanent "Open Format
+  Library" section in the Product Craft panel (no recommendation needed): open
+  a format, paste a TikTok/YouTube/Facebook link or upload, and every
+  recommendation can reuse the reference with its captured motion timeline.
+- YouTube "stuck at 39%": the render was genuinely cancelled (terminal) — the
+  board was showing a stale view; no renders are stuck in active states. The
+  voiceover label→voice-id resolution that unblocked YouTube renders is live
+  with the restart.
+
+- **ROOT CAUSE of "still static text": the app server had been running for 12
+  hours on pre-fix code** — every engine/material fix from this round was on
+  disk but the running process never loaded it, so renders kept degrading to
+  the text-only kinetic renderer. The server was restarted (PID 23680) and
+  every fix is now live. Lesson recorded: engine/material changes require an
+  app restart to take effect.
+- **Motion DNA no longer demands a re-attach.** When the recommendation
+  already has a selected Format Library reference, the Motion DNA overlay
+  opens with "Use this reference" — it creates the reconstruction from that
+  video's media, and when the Format Library already captured the motion
+  timeline, it **imports the analysis verbatim** (`POST /motion/<id>/import`,
+  marked `imported_from`) instead of running a second vision pass, opening
+  straight at the mapping step. Attach/upload remains for genuinely new
+  videos. Tests: import seeding, stage-gate acceptance, missing-timeline
+  rejection, route (18 materials tests total).
+
+- **Materials audit + fix — the reference video, product images, character
+  sheet and accessories now actually reach the video engine.** The audit found
+  the rendered ads were produced by the text-only local kinetic renderer (the
+  free chain: HF Wan dead upstream → no Veo models on the Google key → silent
+  fallback), and that video scenes dropped the character sheet entirely while
+  product images only reached Veo. Fixes: local Studio media is
+  **materialized to provider URLs** at render time through each provider's own
+  upload capability (`_materialize_provider_params`); character sheets ride
+  into free video plans; and Format mode with a captured motion timeline picks
+  its engine **capability-based** from the live provider registry —
+  `reference_to_video` models (Seedance 2.5, Wan 2.6/3.0, Kling Omni — accept
+  the reference video via `video_urls` AND product/character images via
+  `image_urls`) rank first, then motion transfer, then image-to-video. The
+  production review shows the ranked **Video model — motion control** dropdown
+  (paid options labelled), the selected plan's reason and the exact materials
+  list; confirming pins the chosen engine on the beat scenes. No provider →
+  the plan says honestly it is prompt-only; a kinetic fallback now stamps a
+  visible warning on the render instead of completing silently.
+- **genmedia-mcp MCP server connected.** The community `genmedia-mcp` server
+  (Hikhakk/genmedia-mcp, MIT — 85 Higgsfield models + 24 fliq models) is
+  configured under Studio MCP (`uvx --from git+…`, env from the stored
+  Higgsfield keys) and its **94 video models — including 27 MCP-only ones
+  (Sora 2, Veo 3.1, Kling 4.0, Seedance 2.5 Draft/Flash)** — appear through
+  `GET /api/studio/models?provider=higgsfield_mcp` and in the Ads review
+  dropdown. Two adapter bugs fixed on the way: the `list_models` tool name is
+  `_tool`-suffixed on this server (models were silently falling back to the
+  official catalog), and MCP model modes are now **derived from each entry's
+  declared `supports`** (reference/image/text) so the engine selector can rank
+  them truthfully.
+- **Duration sync.** Selecting a Format Library reference now syncs the Ads
+  duration to what the reference covers (the captured motion span, else the
+  clip target, clamped 10–60s), shown on the review as "synced to the
+  reference's coverage".
+- **Zack D. Films 3D Animation is the default Ads style** — new curated preset
+  (stylized 3D product story: hook → cutaway → physics moment → hero payoff,
+  faceless-safe) flagged `default: true`; the video model stays switchable in
+  the review dropdown.
+- Tests: `tests/test_ads_motion_materials.py` (15 — materialization, engine
+  ranking/dedup, beat materials incl. reference video + character sheet,
+  review engine override, duration sync, default style, MCP mode derivation +
+  tool-suffix resolution); regressions green (22 reference + 28 MOTION DNA +
+  80 ads_studio + node tests).
+
+- **FIX — Format-mode motion control actually controls motion now.** The
+  rendered ads ignored the selected Format Library reference because its
+  "motion control" carried no motion: the analysis stored only scene-cut
+  timestamps, the recipe text sat at the tail of a 3,900-char style blob, and
+  the whole video was one generation call. Three changes close the gap:
+  (1) every reference now gets a **visual motion timeline** — bounded
+  keyframes + one Gemini vision pass storing per-beat actions, camera and
+  setting (honest structural fallback when no vision model; existing
+  references get a **Re-analyze motion** button on their Format Library
+  card + `POST /references/<id>/reanalyze`); (2) Format-mode production with a
+  captured timeline builds **one video scene per reference beat** (≤ 4, capped)
+  whose prompt LEADS with the captured action — "MOTION CONTROL — mirror the
+  reference video, beat 1 of 3 (0.0–4.0s): holds the blouse toward the camera…
+  Camera (match the reference): slow push-in…" — instead of burying the recipe
+  after the Ads Style text; (3) the production review shows whether the
+  reference is beat-mirrored (Motion ✓) or structure-only, so the owner knows
+  before rendering. Structural references keep the previous single-showcase
+  behaviour. Verified live: a 3-segment reference deconstructed to a real
+  3-beat timeline (confidence 0.95) and produced 3 motion-controlled scenes.
+  New tests: reference motion pass (visual/structural/reanalyze/endpoint) and
+  per-beat production (payload + start_production prompt contract) — 22
+  reference tests + 28 MOTION DNA + 80 ads_studio all green.
+
+- **New workflow skill inside Ads Studio (no new platform).** MOTION DNA
+  analyses a reference product video's presentation — choreography, timing,
+  camera behaviour — and reconstructs the same presentation with a
+  user-selected character/clothing/accessories/product. A blouse reference
+  becomes a pants reconstruction that still presents, displays, highlights
+  details of, puts on and showcases the replacement. Engine:
+  `backend/ads_motion_dna.py`; routes under `/api/studio/ads/motion/*`;
+  docs in `docs/ADS_MOTION_DNA.md`.
+- **Six validated stages + learning loop.** Intake (ffprobe-validated upload
+  or yt-dlp link, rejects unreadable media honestly) → deconstruction (bounded
+  keyframes + transition frames → one Gemini vision pass → structured JSON with
+  per-action intent + confidence; structural-only honest fallback) → mapping
+  (existing character Subject-Mode hierarchy + supplied product images as the
+  authoritative source + explicit replace/preserve/remove/introduce entity
+  table) → semantic action translation (preserve choreography/camera/timing,
+  retarget product interactions; text model with deterministic intent-library
+  fallback; untranslatable actions become flagged incompatibilities, never
+  forced) → compiled 11-section model-independent package + ten mandatory
+  guardrails + blocking approvals (incompatible actions, low/structural-only
+  confidence, unknown camera) → GENESIS production through the existing
+  `create_project`/`create_render` path with explicit confirmation only.
+- **Controlled self-improvement.** Completed renders are evaluated per
+  dimension (character identity, product fidelity, motion similarity, clothing
+  and accessory consistency, action translation, temporal + camera
+  consistency). A critical product/character failure fails the whole
+  evaluation regardless of other scores. Defects are diagnosed to a stage and
+  compiled into a new package version — the baseline (v1) is frozen and never
+  overwritten; improvements run experimental until the owner validates them
+  (verified/experimental/failed/model_specific); rollback to baseline is one
+  call. Owner reject/refine feedback bumps the per-reconstruction Vault skill
+  (`motion-dna-<slug>`) exactly like reference recipes.
+- **Reuse, not duplication.** Reuses skill_media (probe/scenes/frames),
+  studio_media, skill_builder vision chain, ads_characters, ads_products
+  images, studio_llm, genesis + genesis_render, the shared skill publisher and
+  the Ads dispatcher pattern. One additive GENESIS change: the new
+  `ads_motion_dna` source kind + resolver. Free-tier engines are honestly
+  declared prompt+image-conditioned (no driving-video input) — the compiled
+  timeline carries the motion in the prompts instead.
+- **UI: one overlay, no dashboard.** A "Motion DNA" button on every
+  recommendation's Details modal opens a staged overlay
+  (`js/cosmosMotionDna.js` + `.cosmos-mdna-*` styles) covering
+  upload→analysis→mapping→translation→guardrails→production review→evaluation
+  →versions, with progress pills and meaningful status at each step.
+- **Tests: 33 new, all green.** `tests/test_ads_motion_dna.py` (28) covers the
+  acceptance scenarios A–H (same-category, cross-category, character,
+  accessory, incomplete product reference, incompatible action, failed
+  reconstruction, model limitation) plus stage gating, guardrail failure
+  paths, approvals, versioning/rollback and the API surface — hermetic (mocked
+  models, real ffmpeg fixtures). `tests/cosmosMotionDna.test.js` (5) covers the
+  overlay module. Regression: test_ads_studio, test_ads_references,
+  test_ads_duration, test_ads_image_engines, test_ads_backlog (116), test_genesis
+  (51), test_skill_access (23), cosmosAdsCraft/cosmosState node tests — all pass.
+
 ## 2026-12-27 (round 19) — Stability fix, GENESIS single video board, style override semantics, cleanup of leaked test rows
 
 - **"COSMOS constantly switching uncontrollably" fixed at the root.** The

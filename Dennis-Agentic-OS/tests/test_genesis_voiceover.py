@@ -127,6 +127,88 @@ class EnsureVoiceoverTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "voiceover_failed")
         self.assertIn("network down", ctx.exception.message)
 
+    def test_descriptive_channel_voice_is_resolved_before_synthesis(self):
+        project = self._project()
+        project["source"]["config_snapshot"]["voice"] = (
+            "Professional, calm American-English narration")
+        calls = self._run(project, tts_result={"out_dir": self.dir})
+        self.assertEqual(calls["voice"], "en-US-AndrewMultilingualNeural")
+
+    def test_production_notes_are_not_spoken_in_the_voiceover(self):
+        project = self._project()
+        project["scenes"] = [
+            {"id": "sec_1", "description": "Stop waiting until April to pay your taxes."},
+            {"id": "sec_2", "description": (
+                "Use Form 1040-ES to keep your cash flow steady.\n\n"
+                "### Visuals\n\n* A 3D glass bucket leaks gold coins.\n\n"
+                "### Delivery Notes\n\n* Tone: calm and authoritative.\n"
+            )},
+            {"id": "sec_3", "description": (
+                "| Claim | Status | Source |\n| --- | --- | --- |\n"
+                "| Form 1040-ES function | VERIFIED | IRS |\n"
+            )},
+        ]
+        calls = self._run(project, tts_result={"out_dir": self.dir})
+        self.assertIn("Stop waiting until April", calls["text"])
+        self.assertIn("Use Form 1040-ES", calls["text"])
+        self.assertNotIn("Visuals", calls["text"])
+        self.assertNotIn("3D glass bucket", calls["text"])
+        self.assertNotIn("Delivery Notes", calls["text"])
+        self.assertNotIn("VERIFIED", calls["text"])
+
+
+class EdgeVoiceResolutionTests(unittest.TestCase):
+    def test_voice_short_names_pass_through(self):
+        from backend import youtube_production
+        self.assertEqual(
+            youtube_production.resolve_edge_voice("en-US-TestVoiceNeural"),
+            "en-US-TestVoiceNeural",
+        )
+
+    def test_descriptive_voices_resolve_to_valid_short_names(self):
+        from backend import youtube_production
+        self.assertEqual(
+            youtube_production.resolve_edge_voice(
+                "Professional, calm American-English narration"),
+            youtube_production.EDGE_VOICE_DEFAULT,
+        )
+        self.assertEqual(
+            youtube_production.resolve_edge_voice("Warm British female narrator"),
+            "en-GB-HollieNeural",
+        )
+        self.assertEqual(
+            youtube_production.resolve_edge_voice("Tagalog male voice"),
+            "fil-PH-AngeloNeural",
+        )
+        resolved = youtube_production.resolve_edge_voice("calm narration")
+        self.assertRegex(resolved, r"^[a-z]{2,}-[A-Z]{2}-.+Neural$")
+
+    def test_generate_voiceover_falls_back_when_a_voice_fails(self):
+        from backend import youtube_production
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        attempted = []
+
+        def fake_run(argv, timeout=600):
+            voice = argv[argv.index("--voice") + 1]
+            attempted.append(voice)
+            if len(attempted) == 1:
+                raise youtube_production.ProductionError(
+                    "tool_error", "The service closed the connection (close code 1006).", 500)
+            return {"ok": True, "voice": voice}
+
+        with mock.patch.object(youtube_production, "_pick_python", return_value="py"), \
+             mock.patch.object(youtube_production, "_run_json_tool", side_effect=fake_run):
+            result = youtube_production.generate_voiceover(
+                "Narration text.",
+                voice="Professional, calm American-English narration",
+                out_dir=tmp.name,
+            )
+        self.assertEqual(attempted[0], "en-US-AndrewMultilingualNeural")
+        self.assertEqual(attempted[1], "en-US-AndrewNeural")
+        self.assertEqual(result["voice"], "en-US-AndrewNeural")
+        self.assertEqual(result["requested_voice"], "en-US-AndrewMultilingualNeural")
+
 
 class StyleNoteTests(unittest.TestCase):
     def test_style_skill_shapes_the_scene_prompts(self):

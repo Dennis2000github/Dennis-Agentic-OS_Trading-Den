@@ -189,7 +189,16 @@ def _skill_dir(ref):
 
 
 def _beats_text(ref):
-    scenes = (ref.get("analysis") or {}).get("scenes") or []
+    analysis = ref.get("analysis") or {}
+    timeline = analysis.get("timeline") or []
+    if timeline:
+        parts = []
+        for action in timeline[:12]:
+            parts.append("%.1f-%.1fs %s" % (
+                float(action.get("start") or 0), float(action.get("end") or 0),
+                str(action.get("action") or "")[:110]))
+        return "%d action beat(s): %s." % (len(timeline), " → ".join(parts))
+    scenes = analysis.get("scenes") or []
     if not scenes:
         return "Scene timing not captured yet — structural analysis pending."
     parts = []
@@ -227,9 +236,13 @@ def _skill_markdown(ref):
             if ref.get("audio_mode") == "silent"
             else "Sound on — mirror the reference's sound design; never carry "
                  "third-party music into production unless the owner owns it."),
-        "- Reverse engineering: %s analysis (probe + scene detection); "
-        "no frame-by-frame vision pass yet — owner feedback refines this recipe." % (
-            (ref.get("analysis") or {}).get("quality") or "none"),
+        "- Reverse engineering: %s analysis%s" % (
+            (ref.get("analysis") or {}).get("quality") or "none",
+            (" (probe + scene detection + keyframe vision pass — the motion "
+             "timeline below is the mirror source)." if
+             (ref.get("analysis") or {}).get("quality") == "visual" else
+             " (probe + scene detection); no vision pass yet — re-analyze the "
+             "reference to capture its motion timeline.")),
         "",
         "## Captured structure",
         "- Duration: %s" % (ref.get("duration") or "unknown"),
@@ -237,6 +250,30 @@ def _skill_markdown(ref):
         "- Clip to mirror: first ~%ss of the structure (AI video generator range)."
         % (ref.get("target_duration") or DEFAULT_DURATION_SECONDS),
         "- Beats: %s" % _beats_text(ref),
+    ]
+    analysis = ref.get("analysis") or {}
+    if analysis.get("quality") == "visual" and analysis.get("timeline"):
+        camera = analysis.get("camera") or {}
+        camera_bits = " ".join(str(camera.get(key) or "") for key in
+                               ("framing", "angle", "movement", "zoom")).strip()
+        environment = analysis.get("environment") or {}
+        if camera_bits:
+            lines.append("- Camera: %s (confidence %s)" % (
+                camera_bits, camera.get("confidence")))
+        if environment.get("background") or environment.get("lighting"):
+            lines.append("- Setting: %s · %s" % (
+                environment.get("background") or "unknown background",
+                environment.get("lighting") or "unknown lighting"))
+        lines += [
+            "",
+            "## Motion timeline (per-beat actions to mirror)",
+        ]
+        for action in analysis["timeline"][:12]:
+            lines.append("- [%.1f-%.1fs] %s (intent: %s%s)" % (
+                float(action.get("start") or 0), float(action.get("end") or 0),
+                action.get("action"), action.get("intent"),
+                ", product interaction" if action.get("product_interaction") else ""))
+    lines += [
         "",
         "## Production rules",
         "- Reuse this recipe for every product produced with this reference — "
@@ -545,9 +582,25 @@ def _analyze(ref_id):
             finally:
                 shutil.rmtree(out_dir, ignore_errors=True)
 
+        # Motion pass (Stage-2 deconstruction: bounded keyframes + one vision
+        # call) — runs BEFORE the store update so the model call never holds
+        # the store lock. A vision failure degrades honestly to the structural
+        # timeline; the reference still attaches.
+        probed = skill_media.probe(local_path) or {}
+        duration = probed.get("duration_seconds") or 0
+        motion = None
+        motion_note = None
+        if local_path and duration:
+            try:
+                from . import ads_motion_dna
+                motion, _frames_dir = ads_motion_dna.deconstruct_video(
+                    local_path, duration)
+                if _frames_dir:
+                    shutil.rmtree(_frames_dir, ignore_errors=True)
+            except Exception as exc:  # vision unavailable / failed
+                motion_note = str(exc)[:220]
+
         def _mutate(record):
-            probed = skill_media.probe(local_path) or {}
-            duration = probed.get("duration_seconds") or 0
             scenes, _scene_error = skill_media.detect_scenes(
                 local_path, duration=duration) if local_path else ([], "missing file")
             width = probed.get("width")
@@ -559,7 +612,7 @@ def _analyze(ref_id):
             record["duration"] = round(float(duration), 2) if duration else None
             record["aspect_ratio"] = skill_media._aspect(width, height) if width and height else None
             record["scene_count"] = len(scenes or [])
-            record["analysis"] = {
+            analysis = {
                 "quality": "structural",
                 "scenes": [
                     {"start": round(float(s.get("start") or s.get("time") or 0), 2)}
@@ -567,6 +620,24 @@ def _analyze(ref_id):
                 ],
                 "analyzed_iso": _iso_now(),
             }
+            if motion and (motion.get("vision_quality") == "visual"
+                           and motion.get("timeline")):
+                # Real motion control: per-beat actions + camera + setting.
+                analysis.update({
+                    "quality": "visual",
+                    "confidence": motion.get("confidence"),
+                    "timeline": motion.get("timeline") or [],
+                    "camera": motion.get("camera") or {},
+                    "environment": motion.get("environment") or {},
+                    "character": motion.get("character") or {},
+                    "clothing": motion.get("clothing") or {},
+                    "accessories": motion.get("accessories") or [],
+                    "summary": motion.get("summary"),
+                    "vision_note": None,
+                })
+            elif motion_note:
+                analysis["vision_note"] = motion_note
+            record["analysis"] = analysis
         updated = _update(ref_id, _mutate)
         write_skill(updated)
     except Exception as exc:  # never crash the worker thread
@@ -710,6 +781,31 @@ def create_reference(payload):
     thread.start()
     return _public(next((r for r in (store.get("references") or [])
                         if r.get("id") == retry_id), ref))
+
+
+def reanalyze_motion(ref_id):
+    """Upgrade an existing reference's analysis with a visual motion pass.
+
+    Older references (and attaches that ran without a vision model) carry a
+    structural-only analysis — scene timestamps with no motion description,
+    which gives production nothing to mirror. This re-runs the full
+    deconstruction (bounded keyframes + vision) on the ingested local copy.
+    The reference returns to ``preparing`` and the UI polls it back to
+    ``ready`` — the same lifecycle as the initial attach.
+    """
+    ref = get_reference(ref_id)  # 404 when unknown
+    if not ref.get("media_id"):
+        raise ReferenceError(
+            "The reference has no local video to analyze — its attach never "
+            "completed. Re-attach the video.", "no_local_media", 409)
+
+    def _prepare(record):
+        record["status"] = "preparing"
+        record["reason"] = None
+    _update(ref_id, _prepare)
+    thread = threading.Thread(target=_analyze, args=(ref_id,), daemon=True)
+    thread.start()
+    return get_reference(ref_id)
 
 
 def set_audio_mode(ref_id, mode):

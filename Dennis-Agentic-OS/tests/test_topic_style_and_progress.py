@@ -90,7 +90,11 @@ class TopicStyleTests(unittest.TestCase):
 
         recommendation = store.create_recommendation(
             "andromeda", "youtube", "exec_1", "capability", "template",
-            {}, "Draft me", "summary", {"title": "Draft me"}, [], 50)
+            {}, "Draft me", "summary", {
+                "title": "Draft me",
+                "thumbnail_status": "generated",
+                "image_url": "/api/studio/media/med_topic_thumb",
+            }, [], 50)
         with mock.patch.object(cosmos_backlog.youtube_topics, "create_topic", fake_create), \
              mock.patch.object(cosmos_backlog.cosmos_store, "mark_drafted",
                                return_value=recommendation):

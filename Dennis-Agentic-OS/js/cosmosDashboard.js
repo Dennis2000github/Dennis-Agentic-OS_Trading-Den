@@ -41,6 +41,13 @@
     llmBusy: false,
     // Product-category filter for the agent-recommended candidate cards.
     candidateCategory: "",
+    // Global Ads creative selection (duration default) for the per-candidate
+    // Duration config on Ads board cards. Style lives in the Details modal.
+    adsCreative: null,
+    adsCreativeLoading: null,
+    // Per-candidate Ads duration overrides, applied to the crafted
+    // recommendation at production time.
+    candidateCreative: {},
     // Shopee's real category list for the Autonomous dropdown (lazy-loaded).
     shopeeCategories: null,
     shopeeCategoriesLoading: false,
@@ -226,6 +233,7 @@
     S.state.loading = !S.state.initialized;
     renderChrome();
     loadLLMAgents(false); // Workspace agent registry for the division dropdowns
+    loadAdsCreative(); // global Ads creative selection (duration default)
     return api("/api/cosmos/overview").then(function (overview) {
       C.mergeOverview(S.state, overview);
       if (!opts.keepAgent && initialLoad) {
@@ -518,6 +526,11 @@
     var payload = item.payload || {};
     var url = candidateAffiliateUrl(item);
     var initial = ((payload.category) || "").trim().charAt(0) || "P";
+    // Per-candidate Duration: preselect the candidate's own override, else
+    // the global Ads creative selection (10s by default).
+    var creative = S.candidateCreative[item.id] || {};
+    var durationSelected = creative.duration_seconds ||
+      ((S.adsCreative && S.adsCreative.duration_seconds) || 10);
     return '<article class="cosmos-card is-thumb cosmos-vidcard cosmos-candcard" data-status="' + attr(item.status) +
       '" data-cosmos-id="' + attr(item.id) + '" data-category="' + attr(String(payload.category || "").trim()) + '">' +
       '<div class="cosmos-vidcard-media">' +
@@ -532,6 +545,11 @@
         ? '<a class="cosmos-craft-cardlink" href="' + attr(url) + '" target="_blank" rel="noopener noreferrer" title="Open and verify">' +
           '<i data-lucide="external-link" class="w-3 h-3"></i> Affiliate link</a>'
         : '<span class="cosmos-card-link is-none">No affiliate link</span>') +
+      '<div class="cosmos-craft-recconfig">' +
+      '<label class="cosmos-field cosmos-topic-style"><span>Duration</span>' +
+      '<select data-cosmos-cand-duration="' + attr(item.id) + '" aria-label="Duration for ' + attr(item.title || "candidate") + '">' +
+      adsDurationOptions(durationSelected) + "</select></label>" +
+      "</div>" +
       '<div class="cosmos-craft-cardactions">' +
       '<button type="button" class="cosmos-btn is-compact" data-cosmos-action="info" data-cosmos-id="' + attr(item.id) + '">Details</button>' +
       '<button type="button" class="cosmos-btn is-primary is-compact" data-cosmos-action="produce" data-cosmos-id="' + attr(item.id) + '">Produce</button>' +
@@ -540,7 +558,35 @@
       "</div></article>";
   }
 
-  function recommendationCard(item, division) {
+  /* Duration preset options shared by the global Andromeda config and every
+     per-topic card select: Shorts presets in seconds, Longform presets in
+     minutes, plus an honest "Custom" option for off-preset stored values. */
+  function youtubeDurationOptions(currentValue) {
+    var shorts = [15, 30, 45, 60];
+    var longform = [5, 8, 10, 12, 15, 20, 30];
+    var text = String(currentValue || "");
+    var isSec = !text || text.slice(-1) === "s";
+    var sec = isSec ? parseInt(text, 10) : null;
+    var min = isSec ? null : parseInt(text, 10);
+    var hasCustom = (isSec && sec && shorts.indexOf(sec) === -1) ||
+      (!isSec && min && longform.indexOf(min) === -1);
+    var option = function (value, label, selected) {
+      return '<option value="' + attr(value) + '"' + (selected ? " selected" : "") + ">" + esc(label) + "</option>";
+    };
+    return '<optgroup label="YouTube Shorts">' +
+      shorts.map(function (value) {
+        return option(value + "s", "Shorts · " + value + "s", text === value + "s");
+      }).join("") +
+      "</optgroup>" +
+      '<optgroup label="Longform">' +
+      longform.map(function (value) {
+        return option(value + "m", "Longform · " + value + " min", text === value + "m");
+      }).join("") +
+      "</optgroup>" +
+      (hasCustom ? option(text, "Custom · " + text, true) : "");
+  }
+
+  function recommendationCard(item, division, cardIndex) {
     if (division === "ads") return adsCandidateCard(item); // compact product card
     // YouTube topic card — the SAME minimal anatomy as the Ads cards so the
     // two division boards are symmetrical: media on top, title below.
@@ -550,24 +596,44 @@
     var verifyUrl = cardVerifyUrl(item, payload);
     var initial = ((payload.pillar) || "").trim().charAt(0) || "T";
     var quickInfo = item.summary || payload.why_selected || payload.description || payload.reason || "";
+    var thumbnailReady = payload.thumbnail_status === "generated" && !!payload.image_url;
+    var topicNumber = item.topic_number || (division === "youtube" && cardIndex !== undefined ? cardIndex + 1 : "");
+    var thumbnailGate = thumbnailReady ? "" : '<span class="cosmos-thumb-gate">Thumbnail required before selection</span>';
+    // Per-topic Video Style — independent from the global config on top, and
+    // synchronized to it whenever the owner switches the global style.
+    var styleId = C.recommendationStyleId(S.state, item);
+    var styleOptions = C.templatesFor(S.state, "youtube").map(function (tpl) {
+      var selected = tpl.id === styleId ? " selected" : "";
+      return '<option value="' + attr(tpl.id) + '"' + selected + ">" + esc(tpl.video_style || tpl.name) + "</option>";
+    }).join("");
+    // Per-topic Duration — independent from the global config on top, and
+    // synchronized to it whenever the owner switches the global duration.
+    var durationPreset = C.recommendationDurationPreset(C.recommendationDuration(S.state, item));
     var html = [
-      '<article class="cosmos-card is-thumb cosmos-vidcard" data-status="' + attr(item.status) + '" data-cosmos-id="' + attr(item.id) + '">',
+      '<article class="cosmos-card is-thumb cosmos-vidcard' + (thumbnailReady ? "" : " is-thumbnail-pending") + '" data-status="' + attr(item.status) + '" data-cosmos-id="' + attr(item.id) + '">',
       '  <div class="cosmos-vidcard-media">' + thumbFallback(division, payload) +
         (payload.image_url
           ? '<img src="' + attr(payload.image_url) + '" alt="" loading="lazy" onerror="this.remove()">'
-          : "") + "</div>",
+          : "") + thumbnailGate + "</div>",
       '  <div class="cosmos-vidcard-body">',
-      '  <div class="cosmos-vidcard-title" title="' + attr(item.title) + '">' + esc(item.title) + "</div>",
+      '  <div class="cosmos-vidcard-title" title="' + attr(item.title) + '">' + (topicNumber ? '<span class="cosmos-topic-number">Topic ' + esc(topicNumber) + '</span> ' : "") + esc(item.title) + "</div>",
       '  <div class="cosmos-vidcard-meta"><span class="cosmos-score" title="Relevance score">' +
         (isFinite(score) ? esc(score) : "—") + "/100</span>" +
         (payload.pillar ? "<span>" + esc(payload.pillar) + "</span>" : "") +
         (payload.suggested_format ? "<span>" + esc(payload.suggested_format) + "</span>" : "") + "</div>",
+      '  <label class="cosmos-field cosmos-topic-style"><span>Video Style</span>' +
+        '<select data-cosmos-rec-style="' + attr(item.id) + '" aria-label="Video style for ' + attr(item.title || "recommended topic") + '">' +
+        styleOptions + "</select></label>",
+      '  <label class="cosmos-field cosmos-topic-style"><span>Duration</span>' +
+        '<select data-cosmos-rec-duration="' + attr(item.id) + '" aria-label="Duration for ' + attr(item.title || "recommended topic") + '">' +
+        youtubeDurationOptions(durationPreset) + "</select></label>",
       verifyUrl
         ? '<a class="cosmos-craft-cardlink" href="' + attr(verifyUrl) + '" target="_blank" rel="noopener noreferrer" title="Open and verify">' +
           '<i data-lucide="external-link" class="w-3 h-3"></i> ' + esc(item.affiliate_validation && item.affiliate_validation.url ? "Affiliate link" : "Verify on " + (payload.merchant || "merchant")) + "</a>"
         : "",
       '  <footer class="cosmos-card-actions">',
-      actions.draft ? '<button type="button" class="cosmos-btn is-primary" data-cosmos-action="draft" data-cosmos-id="' + attr(item.id) + '">Draft</button>' : "",
+      actions.draft && thumbnailReady ? '<button type="button" class="cosmos-btn is-primary" data-cosmos-action="draft" data-cosmos-id="' + attr(item.id) + '">Choose topic</button>' : "",
+      !thumbnailReady && item.status === "proposed" ? '<button type="button" class="cosmos-btn is-primary" data-cosmos-action="thumbnail" data-cosmos-id="' + attr(item.id) + '">Prepare thumbnail</button>' : "",
       '<button type="button" class="cosmos-btn" data-cosmos-action="info" data-cosmos-id="' + attr(item.id) + '">Details</button>',
       actions.refine ? '<button type="button" class="cosmos-btn" data-cosmos-action="refine" data-cosmos-id="' + attr(item.id) + '">Refine</button>' : "",
       actions.reject ? '<button type="button" class="cosmos-btn is-danger is-ghost" data-cosmos-action="reject" data-cosmos-id="' + attr(item.id) + '">Delete</button>' : "",
@@ -687,6 +753,8 @@
       var style = template ? (template.video_style || "") : "";
       var pub = (profile && profile.publishing) || {};
       var preferredFormat = pub.preferred_format === "shorts" ? "shorts" : "longform";
+      var aspectRatio = ["16:9", "9:16", "1:1", "4:5"].indexOf(pub.aspect_ratio) !== -1
+        ? pub.aspect_ratio : (preferredFormat === "shorts" ? "9:16" : "16:9");
       var longformMin = Number(pub.default_duration_min || (template && template.default_duration_min) || 12);
       var shortsSec = Number(pub.shorts_duration_sec || 60);
       var durationPreset = preferredFormat === "shorts" ? (shortsSec + "s") : (longformMin + "m");
@@ -701,34 +769,23 @@
         disabled: "Off (No auto-thumbnail)"
       };
       var thumbLabel = thumbLabels[thumbMode] || thumbLabels.strategist_style;
-      var shortsPresets = [15, 30, 45, 60];
-      var longformPresets = [5, 8, 10, 12, 15, 20, 30];
-      var hasCustomPreset = (preferredFormat === "shorts" && shortsPresets.indexOf(shortsSec) === -1) ||
-        (preferredFormat === "longform" && longformPresets.indexOf(longformMin) === -1);
       var durationControl = isAndromeda
         ? ('<label class="cosmos-field"><span>Duration</span><select data-cosmos-duration>' +
-            '<optgroup label="YouTube Shorts">' +
-            shortsPresets.map(function (sec) {
-              var val = sec + "s";
-              return '<option value="' + attr(val) + '"' + (durationPreset === val ? " selected" : "") + ">Shorts · " + sec + "s</option>";
-            }).join("") +
-            "</optgroup>" +
-            '<optgroup label="Longform">' +
-            longformPresets.map(function (min) {
-              var val = min + "m";
-              return '<option value="' + attr(val) + '"' + (durationPreset === val ? " selected" : "") + ">Longform · " + min + " min</option>";
-            }).join("") +
-            "</optgroup>" +
-            (hasCustomPreset ? '<option value="' + attr(durationPreset) + '" selected>' + esc(durationLabel) + "</option>" : "") +
-            "</select></label>")
+            youtubeDurationOptions(durationPreset) + "</select></label>")
         : ('<label class="cosmos-field"><span>Duration</span><input value="' + attr(durationLabel) + '" readonly></label>');
       var thumbControl = isAndromeda
         ? ('<label class="cosmos-field"><span>Thumbnail</span><select data-cosmos-thumbnail>' +
             '<option value="strategist_style"' + (thumbMode === "strategist_style" ? " selected" : "") + ">" + esc("Thumbnail Strategist · " + styleLabel) + "</option>" +
             '<option value="strategist_channel"' + (thumbMode === "strategist_channel" ? " selected" : "") + ">Thumbnail Strategist · Channel Style</option>" +
-            '<option value="disabled"' + (thumbMode === "disabled" ? " selected" : "") + ">Off (No auto-thumbnail)</option>" +
             "</select></label>")
         : ('<label class="cosmos-field"><span>Thumbnail</span><input value="' + attr(thumbLabel) + '" readonly></label>');
+      var aspectControl = isAndromeda
+        ? ('<label class="cosmos-field"><span>Step 1 · Aspect ratio</span><select data-cosmos-aspect>' +
+            ["9:16", "16:9", "1:1", "4:5"].map(function (ratio) {
+              return '<option value="' + attr(ratio) + '"' + (aspectRatio === ratio ? " selected" : "") + ">" + esc(ratio) + "</option>";
+            }).join("") +
+            "</select></label>")
+        : ('<label class="cosmos-field"><span>Step 1 · Aspect ratio</span><input value="' + attr(aspectRatio) + '" readonly></label>');
       var videoStyleControl = isAndromeda
         ? ('<label class="cosmos-field"><span>Video Style</span><select data-cosmos-config="youtube">' +
             templates.map(function (tpl) {
@@ -749,13 +806,16 @@
         "  </div>",
         '  <div class="cosmos-config-grid">',
         "    " + durationControl,
+        "    " + aspectControl,
         "    " + thumbControl,
         "  </div>",
         '  <div class="cosmos-config-grid">',
         '    <button type="button" class="cosmos-btn is-ghost" data-cosmos-profile-new>New profile</button>' +
           (profile ? '<button type="button" class="cosmos-btn is-ghost" data-cosmos-profile-edit="' + attr(profile.id) + '">Edit profile</button>' : "") +
-          '<button type="button" class="cosmos-btn is-ghost" data-cosmos-edit-template="youtube">Edit template</button>',
+          '<button type="button" class="cosmos-btn is-ghost" data-cosmos-edit-template="youtube">Edit template</button>' +
+          '<button type="button" class="cosmos-btn is-ghost" data-cosmos-clone-style>Clone style from 3 videos</button>',
         "  </div>",
+        '  <p class="cosmos-config-note">Step 1: confirm the aspect ratio, then choose a numbered topic card. A topic is not draftable until its thumbnail is generated.</p>',
         "</section>"
       ].join("\n");
     }
@@ -818,6 +878,36 @@
         return [];
       });
     return S.llmModelsLoading[agentId];
+  }
+
+  /* Global Ads creative selection (duration default) for the per-candidate
+     Duration config on the Ads board cards (the same concept as the YouTube
+     per-topic Duration select). Style is configured in the Details modal. */
+  function loadAdsCreative(force) {
+    if (S.adsCreativeLoading && !force) return S.adsCreativeLoading;
+    if (S.adsCreative && !force) return Promise.resolve();
+    S.adsCreativeLoading = api("/api/studio/ads/creative-selection").then(function (data) {
+      S.adsCreative = data || null;
+      S.adsCreativeLoading = null;
+      // Repaint candidate cards once, so their Duration selects show the
+      // global default instead of the loading fallback.
+      if (typeof document !== "undefined" && S.state.initialized && !S.state.loading &&
+          document.querySelector(".cosmos-candcard")) render();
+      return S.adsCreative;
+    }).catch(function () {
+      S.adsCreativeLoading = null;
+      return null;
+    });
+    return S.adsCreativeLoading;
+  }
+
+  function adsDurationOptions(selectedSeconds) {
+    var presets = [5, 10, 15, 20, 30, 45, 60];
+    var current = Number(selectedSeconds) || 10; // the Ads default duration
+    var hasCustom = presets.indexOf(current) === -1;
+    return presets.map(function (value) {
+      return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + value + "s</option>";
+    }).join("") + (hasCustom ? '<option value="' + current + '" selected>' + current + "s</option>" : "");
   }
 
   function llmAgentById(agentId) {
@@ -1249,8 +1339,8 @@
       '  <div class="cosmos-section-head"><div><h3>Recommendations</h3></div>',
       '    <span class="cosmos-count">' + visibleCards.length + "</span></div>",
       visibleCards.length
-        ? '<div class="cosmos-craft-grid is-products">' + visibleCards.map(function (item) {
-            return recommendationCard(item, division);
+        ? '<div class="cosmos-craft-grid is-products">' + visibleCards.map(function (item, index) {
+            return recommendationCard(item, division, index);
           }).join("\n") + "</div>"
         : emptyBlock("No cards yet", ""),
       "</section>",
@@ -1506,6 +1596,48 @@
         S.state.notice = { tone: "ok", title: "Template saved", body: "Future runs use the new configuration. Historical runs keep their snapshots." };
         toast("Template saved.");
         render();
+      });
+    });
+  }
+
+  function openStyleCloneModal() {
+    var rows = [1, 2, 3, 4, 5].map(function (index) {
+      var required = index <= 3 ? ' <b class="cosmos-required">required</b>' : " <span class=\"cosmos-muted\">optional</span>";
+      return '<label class="cosmos-field"><span>Reference video ' + index + required + '</span>' +
+        '<input data-style-reference="' + index + '" type="url" placeholder="https://www.youtube.com/watch?v=…"></label>';
+    }).join("");
+    var body = '<p class="cosmos-modal-note">Paste three reference videos. GENESIS measures their pacing, palette, camera language and caption mood, then creates a reusable Style Bible and adds it to the Video Style dropdown.</p>' +
+      '<div id="cosmos-modal-error" class="cosmos-error hidden"></div>' +
+      '<label class="cosmos-field"><span>New style name</span><input data-style-name maxlength="60" placeholder="e.g. Measured science shorts"></label>' +
+      rows +
+      '<p class="cosmos-modal-note">Use videos with a consistent visual language. The references are analyzed for style metadata; their footage is not copied into the new render.</p>';
+    openModal("Create video style from references", body, "Analyze & create style", function () {
+      var host = $("cosmos-modal-body");
+      var name = (host.querySelector("[data-style-name]").value || "").trim();
+      var urls = [];
+      Array.prototype.forEach.call(host.querySelectorAll("[data-style-reference]"), function (input) {
+        if (input.value.trim()) urls.push(input.value.trim());
+      });
+      if (!name) {
+        modalError("Give the new style a name.");
+        return;
+      }
+      if (urls.length < 3) {
+        modalError("Provide at least three reference video URLs.");
+        return;
+      }
+      return api("/api/cosmos/genesis/youtube-production/clone-style", {
+        method: "POST",
+        body: { name: name, reference_urls: urls.slice(0, 5), download: true }
+      }).then(function (data) {
+        var skillId = data && data.skill_id;
+        if (!skillId) throw new Error("The style was analyzed but no style id was returned.");
+        return api("/api/cosmos/config/active", {
+          method: "POST", body: { domain: "youtube", template_id: skillId }
+        }).then(function () { return data; });
+      }).then(function (data) {
+        toast("Style created and selected: " + (data.name || data.skill_id));
+        return refresh({ keepAgent: true });
       });
     });
   }
@@ -2105,6 +2237,19 @@
     });
   }
 
+  // Per-candidate Ads duration overrides — stored until the candidate is
+  // crafted into a recommendation, then applied before the production
+  // review opens. Empty values fall back to the global default (10s).
+  function setCandidateCreative(candidateId, patch) {
+    var current = S.candidateCreative[candidateId] || {};
+    if (patch.duration_seconds !== undefined) current.duration_seconds = patch.duration_seconds || null;
+    S.candidateCreative[candidateId] = current;
+    if (window.CosmosAdsCraft && CosmosAdsCraft.setCandidateCreative) {
+      CosmosAdsCraft.setCandidateCreative(candidateId, current);
+    }
+    toast("Duration saved — applied when this candidate is produced.");
+  }
+
   function submitDraft(recommendationId, payload) {
     return api("/api/cosmos/recommendations/" + encodeURIComponent(recommendationId) + "/draft", {
       method: "POST",
@@ -2145,6 +2290,20 @@
     });
   }
 
+  function prepareRecommendationThumbnail(recommendationId) {
+    toast("Creating topic thumbnail…");
+    return api("/api/cosmos/recommendations/" + encodeURIComponent(recommendationId) + "/thumbnail", {
+      method: "POST", body: {}
+    }).then(function (data) {
+      if (!data || !data.recommendation) throw new Error("Thumbnail generation returned no recommendation.");
+      toast("Thumbnail ready — topic can now be selected.");
+      return reloadCurrentAgent();
+    }).catch(function (err) {
+      S.state.notice = { tone: "warn", title: "Thumbnail not ready", body: err.message || String(err) };
+      return reloadCurrentAgent();
+    });
+  }
+
   function draftRecommendation(recommendationId) {
     var card = findRecommendation(recommendationId);
     if (!card || card.division !== "youtube") {
@@ -2153,10 +2312,23 @@
     var profile = C.activeEditorialProfile(S.state) || {};
     var pub = profile.publishing || {};
     var template = C.templateById(S.state, "youtube", C.activeTemplateId(S.state, "youtube"));
-    var styleName = (template && (template.video_style || template.name)) || "Selected Video Style";
+    var cardStyleId = C.recommendationStyleId(S.state, card);
+    var cardStyleTemplate = C.templateById(S.state, "youtube", cardStyleId);
+    var styleName = (cardStyleTemplate && (cardStyleTemplate.video_style || cardStyleTemplate.name)) || "Selected Video Style";
+    var styleOptions = C.templatesFor(S.state, "youtube").map(function (tpl) {
+      var selected = tpl.id === cardStyleId ? " selected" : "";
+      return '<option value="' + attr(tpl.id) + '"' + selected + ">" + esc(tpl.video_style || tpl.name) + "</option>";
+    }).join("");
     var longformMin = Number(pub.default_duration_min || (template && template.default_duration_min) || 12);
     var shortsSec = Number(pub.shorts_duration_sec || 60);
+    // The topic card's own Duration config leads; the global publishing
+    // defaults are only the fallback for legacy cards.
+    var cardDuration = C.recommendationDuration(S.state, card);
+    if (cardDuration.min) longformMin = Number(cardDuration.min);
+    if (cardDuration.sec) shortsSec = Number(cardDuration.sec);
     var preferred = pub.preferred_format === "shorts" ? "shorts" : "longform";
+    var aspectRatio = ["16:9", "9:16", "1:1", "4:5"].indexOf(pub.aspect_ratio) !== -1
+      ? pub.aspect_ratio : (preferred === "shorts" ? "9:16" : "16:9");
     var thumbMode = pub.thumbnail_mode || "strategist_style";
     var body = [
       '<p class="cosmos-modal-note">Choose how <b>' + esc(card.title || "this topic") + '</b> should ship to GENESIS. Thumbnail uses <b>youtube-thumbnail-strategist</b> synced to <b>' + esc(styleName) + '</b>.</p>',
@@ -2182,7 +2354,13 @@
           return '<option value="' + sec + '"' + (shortsSec === sec ? " selected" : "") + ">" + sec + "s</option>";
         }).join("") +
         "</select></label>",
-      "</div>"
+      "</div>",
+      '<label class="cosmos-field"><span>Step 1 · Aspect ratio</span><select data-draft-aspect>' +
+        ["9:16", "16:9", "1:1", "4:5"].map(function (ratio) {
+          return '<option value="' + attr(ratio) + '"' + (aspectRatio === ratio ? " selected" : "") + ">" + esc(ratio) + "</option>";
+        }).join("") +
+        "</select></label>",
+      '<label class="cosmos-field"><span>Video Style for this topic</span><select data-draft-style>' + styleOptions + "</select></label>"
     ].join("\n");
     openModal("Draft to GENESIS", body, "Draft & Render", function () {
       var host = $("cosmos-modal-body");
@@ -2190,11 +2368,15 @@
       var format = picked ? picked.value : "longform";
       var minEl = host.querySelector("[data-draft-longform-min]");
       var secEl = host.querySelector("[data-draft-shorts-sec]");
+      var aspectEl = host.querySelector("[data-draft-aspect]");
+      var styleEl = host.querySelector("[data-draft-style]");
       return submitDraft(recommendationId, {
         format: format,
         duration_min: minEl ? Number(minEl.value || longformMin) : longformMin,
         duration_sec: secEl ? Number(secEl.value || shortsSec) : shortsSec,
-        thumbnail_mode: thumbMode
+        aspect_ratio: aspectEl ? aspectEl.value : aspectRatio,
+        thumbnail_mode: thumbMode,
+        style_skill_id: styleEl ? styleEl.value : cardStyleId
       });
     });
   }
@@ -2330,13 +2512,60 @@
   }
 
 
+  function setRecommendationStyle(recommendationId, styleSkillId) {
+    if (!styleSkillId) return;
+    return api("/api/cosmos/recommendations/" + encodeURIComponent(recommendationId) + "/style", {
+      method: "POST", body: { style_skill_id: styleSkillId }
+    }).then(function (data) {
+      var updated = (data && data.recommendation) || null;
+      var label = (updated && updated.payload && updated.payload.video_style) ||
+        C.recommendationStyleLabel(S.state, styleSkillId);
+      C.applyRecommendationStyle(S.state, recommendationId,
+        (updated && updated.style_skill_id) || styleSkillId, label);
+      toast("Topic video style updated.");
+      render();
+    }).catch(function (err) {
+      S.state.notice = { tone: "warn", title: "Video style not updated", body: err.message || String(err) };
+      return reloadCurrentAgent();
+    });
+  }
+
+  function setRecommendationDuration(recommendationId, preset) {
+    var value = String(preset || "");
+    var body = {};
+    if (value.slice(-1) === "s") body.duration_sec = parseInt(value, 10);
+    else if (value.slice(-1) === "m") body.duration_min = parseInt(value, 10);
+    if (!body.duration_sec && !body.duration_min) return;
+    return api("/api/cosmos/recommendations/" + encodeURIComponent(recommendationId) + "/duration", {
+      method: "POST", body: body
+    }).then(function (data) {
+      var updated = (data && data.recommendation) || {};
+      C.applyRecommendationDuration(S.state, recommendationId,
+        updated.target_duration_min, updated.target_duration_sec);
+      toast("Topic duration updated.");
+      render();
+    }).catch(function (err) {
+      S.state.notice = { tone: "warn", title: "Duration not updated", body: err.message || String(err) };
+      return reloadCurrentAgent();
+    });
+  }
+
   function setActiveTemplate(division, templateId) {
     api("/api/cosmos/config/active", {
       method: "POST", body: { domain: division, template_id: templateId }
     }).then(function () {
-      if (division === "ads") S.state.config.activeAdsTemplateId = templateId;
-      else S.state.config.activeYoutubeTemplateId = templateId;
-      toast("Active template updated.");
+      if (division === "ads") {
+        S.state.config.activeAdsTemplateId = templateId;
+        toast("Active template updated.");
+      } else {
+        S.state.config.activeYoutubeTemplateId = templateId;
+        var label = C.recommendationStyleLabel(S.state, templateId);
+        C.syncYoutubeRecommendationStyles(S.state, templateId, label);
+        (S.state.config.channels || []).forEach(function (channel) {
+          if (channel.id === S.state.config.activeYoutubeChannelId) channel.style_template_id = templateId;
+        });
+        toast("Video style updated — all recommended topics synchronized.");
+      }
       render();
     }).catch(function (err) {
       S.state.error = err.message || String(err);
@@ -2353,7 +2582,19 @@
           return ch.id === data.channel.id ? data.channel : ch;
         });
       }
-      toast("Andromeda YouTube config saved.");
+      // Global Duration switch → every active recommended topic follows it
+      // in loaded state (the backend persists the same sync).
+      var synced = false;
+      if (patch && patch.duration_preset) {
+        var publishing = (data && data.publishing) || ((data && data.channel || {}).publishing) || {};
+        var shorts = publishing.preferred_format === "shorts";
+        C.syncYoutubeRecommendationDurations(
+          S.state,
+          shorts ? null : publishing.default_duration_min,
+          shorts ? publishing.shorts_duration_sec : null);
+        synced = true;
+      }
+      toast(synced ? "Duration updated — all recommended topics synchronized." : "Andromeda YouTube config saved.");
       render();
     }).catch(function (err) {
       S.state.error = err.message || String(err);
@@ -2402,12 +2643,21 @@
       host.addEventListener("change", function (event) {
         var configSelect = event.target.getAttribute("data-cosmos-config");
         if (configSelect) return setActiveTemplate(configSelect, event.target.value);
+        var recStyleId = event.target.getAttribute("data-cosmos-rec-style");
+        if (recStyleId) return setRecommendationStyle(recStyleId, event.target.value);
+        var recDurationId = event.target.getAttribute("data-cosmos-rec-duration");
+        if (recDurationId) return setRecommendationDuration(recDurationId, event.target.value);
+        var candDurationId = event.target.getAttribute("data-cosmos-cand-duration");
+        if (candDurationId) return setCandidateCreative(candDurationId, { duration_seconds: parseInt(event.target.value, 10) || null });
         if (event.target.hasAttribute("data-cosmos-channel")) return setActiveChannel(event.target.value);
         if (event.target.hasAttribute("data-cosmos-duration")) {
           return saveYoutubeProductionConfig({ duration_preset: event.target.value });
         }
         if (event.target.hasAttribute("data-cosmos-thumbnail")) {
           return saveYoutubeProductionConfig({ thumbnail_mode: event.target.value });
+        }
+        if (event.target.hasAttribute("data-cosmos-aspect")) {
+          return saveYoutubeProductionConfig({ aspect_ratio: event.target.value });
         }
         // Product category filter (agent-recommended candidate cards).
         if (event.target.id === "cosmos-craft-candcat") {
@@ -2477,6 +2727,7 @@
         if (catSearch) return searchCategory(catSearch);
         var edit = button.getAttribute("data-cosmos-edit-template");
         if (edit) return openTemplateEditor(edit);
+        if (button.hasAttribute("data-cosmos-clone-style")) return openStyleCloneModal();
         // Autonomy mode toggle (Autonomous default / Override expands prompt).
         var modeButton = button.getAttribute("data-cosmos-mode");
         if (modeButton) return setAutonomyMode(button.getAttribute("data-cosmos-division"), modeButton);
@@ -2518,6 +2769,7 @@
         if (!action) return;
         var id = button.getAttribute("data-cosmos-id");
         if (action === "draft") return draftRecommendation(id);
+        if (action === "thumbnail") return prepareRecommendationThumbnail(id);
         if (action === "info") return openInfoModal(id);
         if (action === "refine") return openRefineModal(id);
         if (action === "affiliate") return openAffiliateModal(id);

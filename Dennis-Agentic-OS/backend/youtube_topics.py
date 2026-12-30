@@ -158,6 +158,13 @@ def _clean_style_skill(value):
     return text
 
 
+def _clean_aspect_ratio(value, fallback="16:9"):
+    aspect = str(value or fallback or "16:9").strip()
+    if aspect not in ("16:9", "9:16", "1:1", "4:5"):
+        raise TopicError("invalid_aspect_ratio", "Aspect ratio must be 16:9, 9:16, 1:1, or 4:5.")
+    return aspect
+
+
 def create_topic(channel_id, payload, force=False):
     if not isinstance(payload, dict):
         raise TopicError("invalid_topic", "Topic payload must be a JSON object.")
@@ -182,6 +189,9 @@ def create_topic(channel_id, payload, force=False):
     if relevance not in COMMERCIAL_RELEVANCE:
         raise TopicError("invalid_topic", "Unknown commercial relevance.")
     status = _clean_status(payload.get("status") or "idea")
+    video_format = "shorts" if str(payload.get("format") or "").strip().lower() == "shorts" else "longform"
+    publishing = channel.get("publishing") or {}
+    default_aspect = publishing.get("aspect_ratio") or ("9:16" if video_format == "shorts" else "16:9")
     validation_id = common.clean_text(payload.get("validation_id"), "Validation", 64) or None
     score = None
     validation = None
@@ -208,7 +218,8 @@ def create_topic(channel_id, payload, force=False):
         # Video style chosen for THIS topic at draft time (one of the 16
         # verified video-style skills). None inherits the profile default.
         "style_skill_id": _clean_style_skill(payload.get("style_skill_id")),
-        "format": "shorts" if str(payload.get("format") or "").strip().lower() == "shorts" else "longform",
+        "format": video_format,
+        "aspect_ratio": _clean_aspect_ratio(payload.get("aspect_ratio"), default_aspect),
         "target_duration_min": _clamp_int(payload.get("target_duration_min"), 1, 120),
         "target_duration_sec": _clamp_int(payload.get("target_duration_sec"), 5, 7200),
         "parent_topic_id": common.clean_text(payload.get("parent_topic_id"), "Parent topic", 64) or None,

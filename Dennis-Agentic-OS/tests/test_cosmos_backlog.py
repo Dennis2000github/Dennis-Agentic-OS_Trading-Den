@@ -85,6 +85,9 @@ class BacklogRoutingTests(unittest.TestCase):
             "search_intent": "informational",
             "commercial_relevance": "medium",
             "evidence_status": "hypothesis",
+            "thumbnail_status": "generated",
+            "image_url": "/api/studio/media/med_topic_thumb",
+            "thumbnail_image": {"status": "generated", "url": "/api/studio/media/med_topic_thumb"},
         }
         return store.create_recommendation(
             "andromeda", "youtube", "exe_2", "youtube.discovery", "educational-video",

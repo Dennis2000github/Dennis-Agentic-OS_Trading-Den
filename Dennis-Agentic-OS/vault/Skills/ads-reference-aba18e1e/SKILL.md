@@ -11,13 +11,23 @@ description: "Reverse-engineered structure of the reference video for the Outfit
 - Origin: https://youtube.com/shorts/hcwp5Dip-Q8?si=OfV2eqvyAIf0mJEt
 - Format: Outfit Transition (`outfit-transition`)
 - Subject-mode requirement: faceless / character
-- Reverse engineering: structural analysis (probe + scene detection); no frame-by-frame vision pass yet — owner feedback refines this recipe.
+- Audio: Sound on — mirror the reference's sound design; never carry third-party music into production unless the owner owns it.
+- Reverse engineering: visual analysis (probe + scene detection + keyframe vision pass — the motion timeline below is the mirror source).
 
 ## Captured structure
 - Duration: 21.01
 - Aspect: 9:16
 - Clip to mirror: first ~10.0s of the structure (AI video generator range).
-- Beats: 2 scene beat(s): 1. 0.0s → 2. 4.6s.
+- Beats: 5 action beat(s): 0.0-4.6s holding up large piles of maroon dresses in front of camera → 4.6-8.5s modeling first maroon dress with square neckline and lace-up back → 8.5-12.5s modeling second maroon satin dress with halter keyhole front and long back tie → 12.5-16.5s modeling third form-fitting mermaid style dress with crisscross halter neck and rose back detail → 16.5-21.0s modeling fourth strapless dress with matching choker and thigh-high slit.
+- Camera: full-body shot eye-level straight-on static tripod frame with jump cuts between outfit changes none (confidence 0.95)
+- Setting: indoor room with white wall, mirrored closet sliding doors on the left, potted plant and shoe rack on the right · bright interior ambient lighting with an overhead directional spotlight
+
+## Motion timeline (per-beat actions to mirror)
+- [0.0-4.6s] holding up large piles of maroon dresses in front of camera (intent: present product options, product interaction)
+- [4.6-8.5s] modeling first maroon dress with square neckline and lace-up back (intent: display full garment, product interaction)
+- [8.5-12.5s] modeling second maroon satin dress with halter keyhole front and long back tie (intent: display full garment, product interaction)
+- [12.5-16.5s] modeling third form-fitting mermaid style dress with crisscross halter neck and rose back detail (intent: display full garment, product interaction)
+- [16.5-21.0s] modeling fourth strapless dress with matching choker and thigh-high slit (intent: showcase final look, product interaction)
 
 ## Production rules
 - Reuse this recipe for every product produced with this reference — never re-download or re-analyze the source video.

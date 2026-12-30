@@ -58,6 +58,33 @@ ok("the recommendations grid is the compact product grid", () => {
   assert.ok(html.includes("cosmos-craft-recs"), "recommendations host missing");
 });
 
+ok("the craft panel carries the global Ads Duration config (style lives in Details)", () => {
+  const html = CosmosAdsCraft.divisionBlock();
+  // The Ads mirror of Andromeda's Duration config. The owner removed the
+  // Ads Style select here — style is configured per recommendation in the
+  // Details modal (Format | Style toggle + Change Ads Style).
+  assert.ok(html.includes('id="cosmos-craft-duration"'), "global Ads Duration select missing");
+  assert.ok(html.includes("cosmos-craft-creativedefaults"), "creative-defaults row missing");
+  assert.ok(html.includes(">Duration</span>"), "Duration label missing");
+  assert.ok(!html.includes('id="cosmos-craft-style"'), "Ads Style select must be gone");
+  assert.ok(!html.includes(">Ads Style</span>"), "Ads Style label must be gone");
+  // The select starts empty and is filled in place by renderCreativeConfig
+  // once /creative-selection loads (no full re-render needed).
+  assert.ok(!html.includes("<option"), "select must not embed stale options");
+});
+
+ok("candidate duration overrides merge per candidate", () => {
+  assert.strictEqual(CosmosAdsCraft.setCandidateCreative("", { duration_seconds: 15 }), null);
+  const first = CosmosAdsCraft.setCandidateCreative("cand_1", { duration_seconds: 15 });
+  assert.strictEqual(first.duration_seconds, 15);
+  // A later update replaces the stored override.
+  const second = CosmosAdsCraft.setCandidateCreative("cand_1", { duration_seconds: 30 });
+  assert.strictEqual(second.duration_seconds, 30);
+  // Clearing a value falls back to the global default at production time.
+  const cleared = CosmosAdsCraft.setCandidateCreative("cand_1", { duration_seconds: null });
+  assert.strictEqual(cleared.duration_seconds, null);
+});
+
 ok("refresh/activeCount without DOM are safe no-ops", () => {
   CosmosAdsCraft.refresh();
   assert.strictEqual(CosmosAdsCraft.activeCount(), 0);

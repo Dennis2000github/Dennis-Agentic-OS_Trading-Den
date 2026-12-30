@@ -179,6 +179,18 @@ def _normalize_ads_item(raw, snapshot):
     return item
 
 
+def _snapshot_duration_fields(snapshot):
+    """Duration captured from the snapshot's publishing config, matching the
+    global Duration select: a shorts preset stores seconds, a longform preset
+    stores minutes. One axis is always None."""
+    publishing = ((snapshot or {}).get("channel") or {}).get("publishing") or {}
+    if publishing.get("preferred_format") == "shorts":
+        return None, common.clamp_int(publishing.get("shorts_duration_sec"), 5, 180, 60)
+    mins = publishing.get("default_duration_min") \
+        or ((snapshot or {}).get("template") or {}).get("default_duration_min")
+    return common.clamp_int(mins, 1, 120, 12), None
+
+
 def _normalize_youtube_item(raw, snapshot):
     if not isinstance(raw, dict):
         return None
@@ -187,12 +199,21 @@ def _normalize_youtube_item(raw, snapshot):
     title = common.clean_text(raw.get("title") or raw.get("name"), "Topic title", 300)
     if not title:
         return None
+    duration_min, duration_sec = _snapshot_duration_fields(snapshot)
     return {
         "title": title,
         "description": common.clean_text(raw.get("description"), "Description", 3000),
         "pillar": _canonical_pillar(raw.get("pillar"), channel),
         "target_audience": common.clean_text(raw.get("target_audience"), "Target audience", 600) or channel.get("target_audience"),
-        "video_style": common.clean_text(raw.get("video_style"), "Video style", 200) or template.get("video_style"),
+        # Every recommended topic owns its video style. Discovery starts it
+        # at the active global Video Style (snapshot template id); the owner
+        # can override it per topic on the card.
+        "style_skill_id": snapshot.get("template_id") or template.get("id"),
+        # ...and its duration: the active global Duration at discovery time,
+        # overridable per topic on the card.
+        "target_duration_min": duration_min,
+        "target_duration_sec": duration_sec,
+        "video_style": template.get("video_style") or common.clean_text(raw.get("video_style"), "Video style", 200) or template.get("name"),
         "reason": common.clean_text(raw.get("reason"), "Reason", 1200),
         "sources": _clean_sources(raw.get("sources")),
         "relevance_score": common.clamp_int(raw.get("relevance_score"), 0, 100, 0),
@@ -333,13 +354,19 @@ def _prepare_youtube_thumbnail(item, snapshot, model, agent_id):
 
     channel = dict(snapshot.get("channel") or {})
     publishing = channel.get("publishing") or {}
-    # Older test/config snapshots may not carry the channel publishing block
-    # at all. Leave those legacy records on their existing script-auto path;
-    # newly managed profiles always receive this block with a thumbnail mode.
+    # Minimal historical snapshots are intentionally immutable. They predate
+    # the package-first recommendation contract and must not be reinterpreted
+    # during ordinary discovery replay. The explicit backfill endpoint below
+    # resolves the current profile before calling this function.
     if not publishing:
         return item
     mode = str(publishing.get("thumbnail_mode") or "strategist_style").strip().lower()
     if mode not in ("strategist_style", "strategist_channel", "disabled"):
+        mode = "strategist_style"
+    # Topic cards are package-first by contract. Keep accepting the legacy
+    # stored value for migrations, but never publish a new recommendation
+    # without a usable thumbnail.
+    if mode == "disabled":
         mode = "strategist_style"
     target_format = item.get("suggested_format") or "longform"
     topic = {
@@ -391,6 +418,42 @@ def _prepare_youtube_thumbnail(item, snapshot, model, agent_id):
     item["thumbnail_status"] = image.get("status")
     item["image_url"] = image.get("url")
     return item
+
+
+def prepare_recommendation_thumbnail(recommendation_id):
+    """Backfill one legacy topic card before it can be selected by the owner.
+
+    Discovery already runs this before saving new recommendations. This
+    explicit operation exists for older cards created before the package-first
+    contract was introduced; it never marks a card draftable unless the real
+    thumbnail image was generated successfully.
+    """
+    recommendation = cosmos_store.get_recommendation(recommendation_id)
+    if recommendation.get("division") != "youtube":
+        raise common.CosmosError("wrong_division", "Thumbnail preparation applies to YouTube recommendations only.", 400)
+    payload = dict(recommendation.get("payload") or {})
+    if payload.get("image_url") and payload.get("thumbnail_status") == "generated":
+        return recommendation
+    snapshot = recommendation.get("config_snapshot") or {}
+    channel_id = snapshot.get("channel_id") or (snapshot.get("channel") or {}).get("id")
+    if not snapshot or not (snapshot.get("channel") or {}).get("publishing"):
+        snapshot = cosmos_config.effective("youtube", channel_id=channel_id)
+    execution = None
+    try:
+        execution = cosmos_store.get_execution(recommendation.get("execution_id"))
+    except common.CosmosError:
+        execution = None
+    model = (execution or {}).get("model") or ""
+    agent_id = (execution or {}).get("provider") or recommendation.get("agent_id") or "andromeda"
+    _prepare_youtube_thumbnail(payload, snapshot, model, agent_id)
+    image = payload.get("thumbnail_image") or {}
+    if image.get("status") != "generated" or not image.get("url"):
+        raise common.CosmosError(
+            "thumbnail_generation_failed",
+            "The topic remains unselectable because its thumbnail was not generated.",
+            502,
+        )
+    return cosmos_store.update_recommendation_payload(recommendation_id, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -816,6 +879,9 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
                 opportunity=item.get("opportunity") if division == "youtube" else None,
                 competition=item.get("competition") if division == "youtube" else None,
                 evidence_status=item.get("evidence_status") or "hypothesis",
+                style_skill_id=item.get("style_skill_id") if division == "youtube" else None,
+                target_duration_min=item.get("target_duration_min") if division == "youtube" else None,
+                target_duration_sec=item.get("target_duration_sec") if division == "youtube" else None,
             )
             recommendation_ids.append(record["id"])
         qualified_items = [item for item in qualified_items if item.get("qualified")]

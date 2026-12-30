@@ -12,13 +12,20 @@ description: "Reverse-engineered structure of the reference video for the Outfit
 - Format: Outfit Transition (`outfit-transition`)
 - Subject-mode requirement: faceless / character
 - Audio: Sound on — mirror the reference's sound design; never carry third-party music into production unless the owner owns it.
-- Reverse engineering: structural analysis (probe + scene detection); no frame-by-frame vision pass yet — owner feedback refines this recipe.
+- Reverse engineering: visual analysis (probe + scene detection + keyframe vision pass — the motion timeline below is the mirror source).
 
 ## Captured structure
 - Duration: 13.01
 - Aspect: 9:16
 - Clip to mirror: first ~10.0s of the structure (AI video generator range).
-- Beats: 4 scene beat(s): 1. 0.0s → 2. 5.5s → 3. 5.6s → 4. 5.6s.
+- Beats: 3 action beat(s): 0.0-5.5s Woman stands on a balcony wearing a beige robe, extending her arms and posing playfully. → 5.5-5.6s Fast spin transition executed on camera cut. → 5.6-13.0s Woman poses in a white tank top and lace skirt against a vibrant sunset sky, raising arms and smiling..
+- Camera: medium full shot eye-level static camera with subject motion and spin cut fixed (confidence 0.95)
+- Setting: hotel balcony with white railing, tropical palm trees, and blue sky transitioning to golden sunset clouds · bright daylight transitioning to warm golden hour sunset
+
+## Motion timeline (per-beat actions to mirror)
+- [0.0-5.5s] Woman stands on a balcony wearing a beige robe, extending her arms and posing playfully. (intent: display initial robe look, product interaction)
+- [5.5-5.6s] Fast spin transition executed on camera cut. (intent: wear transition, product interaction)
+- [5.6-13.0s] Woman poses in a white tank top and lace skirt against a vibrant sunset sky, raising arms and smiling. (intent: showcase final look, product interaction)
 
 ## Production rules
 - Reuse this recipe for every product produced with this reference — never re-download or re-analyze the source video.

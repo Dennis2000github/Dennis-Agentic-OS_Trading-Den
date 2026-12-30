@@ -6,9 +6,9 @@
    (#cosmos-agent) when the GENESIS tab is active:
 
      · left  — shipped topics: every topic that entered production, shown
-               as a video frame carrying the topic's exact thumbnail, with
-               its title, a Cancel button while its render is running and
-               a Delete button once rendered, plus a Refine action
+               as the actual playable render once complete, using the topic
+               thumbnail only as its poster frame, with its title, a Cancel
+               button while rendering and a Delete button once rendered
      · right — the publish calendar: the publisher itself. Rendered topics
                are dragged onto a day, the time is configured, and the
                topic is quality-reviewed, approved and scheduled through
@@ -212,27 +212,50 @@
   function combinedProgressForProject(project, activeRender, latestRender) {
     var isYoutube = project.division !== "ads";
     if (activeRender) {
-      var raw = Math.max(0, Math.min(100, Number(activeRender.progress_percent || 0)));
-      var pct = isYoutube ? Math.min(99, 70 + Math.round(raw * 0.30)) : raw;
+      var pct = Math.max(0, Math.min(100, Number(activeRender.progress_percent || 0)));
+      var detail = String(activeRender.detail || "").trim();
       return {
         active: true,
         percent: pct,
-        label: "Rendering " + pct + "%",
+        label: detail || "Rendering",
         error: false
       };
+    }
+    // No active render exists: never invent an active "Rendering 70%"
+    // state. Report the real terminal or idle state of the project/render.
+    var latestPct = latestRender
+      ? Math.max(0, Math.min(100, Number(latestRender.progress_percent || 0)))
+      : 0;
+    if ((latestRender && latestRender.status === "cancelled") || project.status === "cancelled") {
+      return {
+        active: false,
+        cancelled: true,
+        percent: latestPct,
+        label: "Render cancelled",
+        error: false
+      };
+    }
+    if (project.media_available === false) {
+      return { active: false, percent: latestPct, label: "Rendered file unavailable", error: true };
     }
     if (projectRendered(project)) {
       return { active: false, percent: 100, label: "Complete 100%", error: false, done: true };
     }
     if (latestRender && latestRender.status === "failed") {
       var msg = (latestRender.error && (latestRender.error.message || latestRender.error.code)) || "Render failed";
-      return { active: false, percent: isYoutube ? 70 : 0, label: msg, error: true };
+      return { active: false, percent: latestPct, label: msg, error: true };
     }
     if (project.status === "failed") {
-      return { active: false, percent: isYoutube ? 70 : 0, label: "Render failed", error: true };
+      return { active: false, percent: latestPct, label: "Render failed", error: true };
     }
-    var basePct = isYoutube ? 70 : 0;
-    return { active: true, percent: basePct, label: "Rendering " + basePct + "%", error: false };
+    return {
+      active: false,
+      percent: latestPct,
+      label: latestRender
+        ? ("Render " + String(latestRender.status || "idle"))
+        : (isYoutube ? "Waiting for render" : "Not rendering"),
+      error: false
+    };
   }
 
   function thumbnailId(project) {
@@ -244,7 +267,7 @@
   }
 
   function projectRendered(project) {
-    return !!project.media_id && !activeRenderFor(project.id);
+    return !!project.media_id && project.media_available !== false && !activeRenderFor(project.id);
   }
 
   function publicationsByDay(year, month) {
@@ -397,14 +420,21 @@
     var src = project.source || {};
     var snap = src.config_snapshot || {};
     var isShort = division === "youtube" && (src.format === "shorts" || snap.format === "shorts" || ((project.settings || {}).aspect_ratio === "9:16"));
-    var classes = "genesis-topic-card" + (prog.active ? " is-rendering" : "") + (rendered ? " is-rendered" : "");
+    var classes = "genesis-topic-card" + (prog.active ? " is-rendering" : "") +
+      (rendered ? " is-rendered" : "") + (prog.cancelled ? " is-cancelled" : "");
     var frame;
-    if (thumbId) {
+    var mediaUnavailable = !!project.media_id && project.media_available === false;
+    if (rendered && project.media_id) {
+      // Completed production must expose the actual rendered asset. The
+      // topic thumbnail is only the poster frame; it must never replace a
+      // playable render in the production view.
+      var poster = thumbId ? ' poster="' + attr(mediaUrl(thumbId)) + '"' : "";
+      frame = '<video class="genesis-topic-video" src="' + attr(mediaUrl(project.media_id)) + '"' + poster +
+        ' controls preload="metadata" playsinline aria-label="' + esc(project.title || "Rendered video") + '"></video>';
+    } else if (mediaUnavailable) {
+      frame = '<span class="genesis-topic-placeholder is-error" aria-label="Rendered video unavailable">!</span>';
+    } else if (thumbId) {
       frame = '<img class="genesis-topic-thumb" src="' + attr(mediaUrl(thumbId)) + '" alt="' + esc(project.title || "topic") + ' thumbnail">';
-    } else if (rendered && project.media_id) {
-      // Rendered video without a thumbnail image: use a lightweight frame
-      // placeholder instead of streaming the media file on every view render.
-      frame = '<span class="genesis-topic-placeholder is-video" aria-label="Rendered video">\u25B6</span>';
     } else {
       frame = '<span class="genesis-topic-placeholder">' + esc(String(project.title || "?").trim().charAt(0).toUpperCase()) + "</span>";
     }
@@ -417,7 +447,11 @@
       '  <div class="genesis-topic-frame">' + frame + progressBar +
         (prog.active
           ? '<span class="genesis-topic-live">Rendering ' + esc(prog.percent) + "%</span>"
-          : (rendered ? '<span class="genesis-topic-live is-done">100% Ready</span>' : "")) +
+          : (rendered
+            ? '<span class="genesis-topic-live is-done">100% Ready</span>'
+            : (prog.cancelled
+              ? '<span class="genesis-topic-live is-cancelled">Cancelled</span>'
+              : (prog.error ? '<span class="genesis-topic-live is-error">Failed</span>' : "")))) +
         "</div>",
       '  <div class="genesis-topic-badges">' + divBadge + "</div>",
       '  <div class="genesis-topic-title">' + esc(project.title || "Untitled") + "</div>",
@@ -426,7 +460,9 @@
       '    <span class="genesis-progress-label">' + esc(prog.label) + " (" + esc(prog.percent) + "%)</span>",
       "  </div>",
       '  <div class="genesis-topic-actions">',
-      rendering
+      mediaUnavailable
+        ? '    <button type="button" class="cosmos-btn is-primary" data-cg-render="' + attr(project.id) + '">Render again</button>'
+        : rendering
         ? '    <button type="button" class="cosmos-btn is-ghost" data-cg-cancel="' + attr(rendering.id) + '">Cancel</button>'
         : '    <button type="button" class="cosmos-btn is-danger is-ghost" data-cg-delete="' + attr(project.id) + '">Delete</button>',
       '    <button type="button" class="cosmos-btn is-ghost" data-cg-refine="' + attr(project.id) + '">Refine</button>',
@@ -522,6 +558,23 @@
       .then(function () {
         S.busy[key] = false;
         toast("Render cancelled.");
+        return refresh();
+      })
+      .catch(function (err) {
+        S.busy[key] = false;
+        S.error = err.message || String(err);
+        repaint();
+      });
+  }
+
+  function renderProject(projectId) {
+    var key = "render|" + projectId;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    api("/api/cosmos/genesis/projects/" + encodeURIComponent(projectId) + "/render", { method: "POST" })
+      .then(function () {
+        S.busy[key] = false;
+        toast("Render queued.");
         return refresh();
       })
       .catch(function (err) {
@@ -718,6 +771,8 @@
       if (deleteId) { event.preventDefault(); return deleteProject(deleteId); }
       var cancelId = button.getAttribute("data-cg-cancel");
       if (cancelId) { event.preventDefault(); return cancelRender(cancelId); }
+      var renderId = button.getAttribute("data-cg-render");
+      if (renderId) { event.preventDefault(); return renderProject(renderId); }
       var refineId = button.getAttribute("data-cg-refine");
       if (refineId) { event.preventDefault(); return openRefineModal(refineId); }
       var eventId = button.getAttribute("data-cg-event");

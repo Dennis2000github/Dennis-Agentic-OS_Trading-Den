@@ -326,7 +326,24 @@ def _mcp_entry_model(entry, provider_id):
                 schema = {"type": "object", "properties": props}
     if not schema:
         return None
-    mode = entry.get("mode") or ("text_to_video" if kind == "video" else "text_to_image")
+    # Derive the generation mode from the entry's declared supports: a video
+    # model that accepts reference videos is reference_to_video, one that
+    # accepts images is image_to_video, else text_to_video. Without this the
+    # Ads engine selector cannot rank MCP models by their real capability.
+    supports = entry.get("supports") or []
+    mode = entry.get("mode")
+    if not mode:
+        if kind == "video":
+            if "video_urls" in supports or "video_url" in supports:
+                mode = "reference_to_video"
+            elif "image_urls" in supports or "image_url" in supports \
+                    or "first_frame_url" in supports:
+                mode = "image_to_video"
+            else:
+                mode = "text_to_video"
+        else:
+            mode = "image_edit" if "image_urls" in supports or "image_url" in supports \
+                else "text_to_image"
     model = {
         "id": model_id,
         "label": entry.get("name") or entry.get("label") or model_id,
@@ -467,16 +484,18 @@ class HiggsfieldMcpProvider(BaseProvider):
         if _MCP_MODELS is not None and now - _MCP_MODELS_AT < MCP_MODEL_TTL:
             return _MCP_MODELS
         entries = []
-        if "list_models" in (_MCP_TOOLS or {}):
-            try:
-                result = session.call_tool("list_models", {})
-                payload = studio_mcp.McpClient.payload(result)
-                raw = payload.get("models") if isinstance(payload.get("models"), list) else payload.get("items")
-                if isinstance(raw, list):
-                    entries = raw
-            except studio_mcp.McpError as exc:
-                _MCP_ERROR = str(exc)
-                raise ProviderError("mcp_request_failed", str(exc), 502, retryable=True)
+        try:
+            # MCP servers may expose plain or "_tool"-suffixed tool names —
+            # resolve the catalog tool through the same resolver submits use.
+            tool = self._tool("list_models", "list_models_tool")
+            result = session.call_tool(tool, {})
+            payload = studio_mcp.McpClient.payload(result)
+            raw = payload.get("models") if isinstance(payload.get("models"), list) else payload.get("items")
+            if isinstance(raw, list):
+                entries = raw
+        except (studio_mcp.McpError, ProviderError) as exc:
+            _MCP_ERROR = str(exc)
+            raise ProviderError("mcp_request_failed", str(exc), 502, retryable=True)
         _MCP_MODELS = [x for x in entries if isinstance(x, dict) and x.get("id")]
         _MCP_MODELS_AT = now
         return _MCP_MODELS
