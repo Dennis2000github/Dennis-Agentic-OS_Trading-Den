@@ -1207,7 +1207,7 @@
   }
 
   // ------------------------------------------------------------------
-  // Format Library popover (full size)
+  // Format Library modal (compact centered panel)
   //
   // Opens from a card's Formats button. Formats render as a HORIZONTAL TAB
   // STRIP — clicking a tab displays only that format's landing page (its
@@ -1215,9 +1215,21 @@
   // duration) and its reference video cards with Delete / Select).
   // Selecting a reference ties it to the product.
   // ------------------------------------------------------------------
+  function ensureFormatBackdrop() {
+    var backdrop = $("cosmos-craft-formatpop-backdrop");
+    if (backdrop) return backdrop;
+    backdrop = document.createElement("div");
+    backdrop.id = "cosmos-craft-formatpop-backdrop";
+    backdrop.className = "cosmos-craft-formatpop-backdrop hidden";
+    var host = $("cosmos-view") || document.body;
+    host.appendChild(backdrop);
+    return backdrop;
+  }
+
   function ensureFormatPopover() {
     var pop = $("cosmos-craft-formatpop");
     if (pop) return pop;
+    ensureFormatBackdrop();
     pop = document.createElement("div");
     pop.id = "cosmos-craft-formatpop";
     pop.className = "cosmos-craft-formatpop hidden";
@@ -1228,6 +1240,7 @@
       "<div><h3>Format Library</h3>" +
       '<p class="cosmos-craft-formatpop-sub" id="cosmos-craft-formatpop-context"></p></div>' +
       '<input id="cosmos-craft-formatpop-search" class="cosmos-craft-input" placeholder="Search formats…">' +
+      '<button type="button" class="cosmos-btn cosmos-craft-formatpop-close" id="cosmos-craft-formatpop-close" aria-label="Close Format Library">×</button>' +
       "</div>" +
       '<div class="cosmos-craft-formatpop-body" id="cosmos-craft-formatpop-list"></div>';
     var host = $("cosmos-view") || document.body;
@@ -1249,6 +1262,7 @@
     if (!S.formatsLoaded) loadAllFormats();
     loadToken(); // reference previews need the ?token= media URL
     loadReferences();
+    show(ensureFormatBackdrop(), true);
     show(pop, true);
     renderFormatPopover();
     icons();
@@ -1259,6 +1273,8 @@
     S.formatPage = null;
     var pop = $("cosmos-craft-formatpop");
     if (pop) show(pop, false);
+    var backdrop = $("cosmos-craft-formatpop-backdrop");
+    if (backdrop) show(backdrop, false);
     stopReferencePolling();
   }
 
@@ -1958,6 +1974,10 @@
       else if (event.target.closest("#cosmos-craft-formatpop-back")) {
         if (S.formatPage) closeFormatPage(); // landing page → back to the library grid
         else closeFormatPopover();
+      }
+      else if (event.target.closest("#cosmos-craft-formatpop-close") ||
+               event.target.id === "cosmos-craft-formatpop-backdrop") {
+        closeFormatPopover();
       }
       else if (event.target.closest("#cosmos-craft-drive-toggle")) toggleDrivePop();
       else if (event.target.closest("#cosmos-craft-drive-refresh")) loadDriveLinks(true);

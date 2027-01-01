@@ -81,7 +81,7 @@ def preset_label(action, preset_id):
     return None
 
 
-def record(agent_id, division, recommendation_id, action, preset_id=None, note=None):
+def record(agent_id, division, recommendation_id, action, preset_id=None, note=None, channel_id=None):
     """Record one owner feedback event. Unknown presets are stored as custom."""
     agent_id = common.clean_text(agent_id, "Intelligence", 60).lower()
     division = common.clean_text(division, "Division", 20).lower()
@@ -100,6 +100,7 @@ def record(agent_id, division, recommendation_id, action, preset_id=None, note=N
         "id": common.new_id("fbk_"),
         "agent_id": agent_id,
         "division": division,
+        "channel_id": common.clean_text(channel_id, "Editorial profile", 80) or None,
         "recommendation_id": common.clean_text(recommendation_id, "Recommendation", 80) or None,
         "action": action,
         "preset_id": preset_id,
@@ -115,11 +116,19 @@ def record(agent_id, division, recommendation_id, action, preset_id=None, note=N
     return entry
 
 
-def recent_context(agent_id, division, limit=12):
-    """Compact recent feedback for prompt injection, newest first."""
+def recent_context(agent_id, division, limit=12, channel_id=None):
+    """Compact recent feedback for prompt injection, newest first.
+
+    YouTube feedback is scoped to the editorial profile it was recorded
+    under, so feedback from one profile never steers another profile's
+    recommendations. Unscoped legacy entries are ignored when a profile is
+    requested.
+    """
     entries = _read()
     entries = [entry for entry in entries
                if entry.get("agent_id") == agent_id and entry.get("division") == division]
+    if channel_id and division == "youtube":
+        entries = [entry for entry in entries if entry.get("channel_id") == channel_id]
     entries.sort(key=lambda entry: entry.get("created_at") or 0, reverse=True)
     context = []
     for entry in entries[:max(1, limit)]:

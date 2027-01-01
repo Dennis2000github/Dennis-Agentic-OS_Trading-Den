@@ -444,20 +444,32 @@ def tool_status() -> Dict[str, Any]:
 
 
 def list_production_skills() -> Dict[str, Any]:
-    """Discover YouTube video-production skills via the canonical skill registry."""
+    """Discover YouTube video-production skills via the canonical skill registry.
+
+    ``skill_access.resolve_skill`` returns ``id``/``name``, top-level
+    ``validation_status``/``installation_status``, ``installed`` and an
+    ``integrity`` block whose ``canonical_path`` is the Vault SKILL.md path —
+    this maps that real shape instead of reading nonexistent keys.
+    """
     found = []
     missing = []
     for name in PRODUCTION_SKILLS:
         try:
             resolved = skill_access.resolve_skill(name)
+            integrity = resolved.get("integrity") or {}
             found.append({
-                "name": name,
-                "skill_id": resolved.get("skill_id"),
-                "path": resolved.get("path"),
-                "version": resolved.get("version"),
-                "enabled": resolved.get("enabled", True),
-                "integrity_ok": resolved.get("integrity_ok", True),
-                "validation_status": (resolved.get("meta") or {}).get("validation_status"),
+                "name": resolved.get("name") or name,
+                "skill_id": resolved.get("id") or resolved.get("skill_id"),
+                "path": integrity.get("canonical_path") or resolved.get("path"),
+                "version": resolved.get("version") or "",
+                "enabled": bool(resolved.get("enabled", True)),
+                "installed": bool(resolved.get("installed", integrity.get("skill_md_present", False))),
+                "integrity_ok": bool(integrity.get("skill_md_present", True)),
+                "path_matches": bool(integrity.get("path_matches", True)),
+                "validation_status": resolved.get("validation_status") or "unvalidated",
+                "installation_status": resolved.get("installation_status") or "",
+                "categories": resolved.get("categories") or [],
+                "extra_files": resolved.get("extra_files") or [],
             })
         except Exception as exc:
             missing.append({"name": name, "reason": str(exc)[:200]})
@@ -555,6 +567,449 @@ def generate_voiceover(
     return res
 
 
+# ---------------------------------------------------------------------------
+# Shared TTS provider / model / voice selection + synthesis for voiceovers
+# ---------------------------------------------------------------------------
+
+_EDGE_SYNTH_MODULE = None
+
+
+def _edge_synth_module():
+    """Load ``edge_tts_synth.py`` (stdlib-only) for timing/SRT helpers."""
+    global _EDGE_SYNTH_MODULE
+    if _EDGE_SYNTH_MODULE is not None:
+        return _EDGE_SYNTH_MODULE
+    import importlib.util
+    path = os.path.join(YV_TOOLS_DIR, "edge_tts_synth.py")
+    spec = importlib.util.spec_from_file_location("_dennis_edge_tts_synth", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _EDGE_SYNTH_MODULE = module
+    return module
+
+
+def _probe_audio_duration(path: Optional[str]) -> Optional[float]:
+    """Measured audio duration in seconds via ffprobe, or None."""
+    if not path or not os.path.isfile(path):
+        return None
+    ffprobe = skill_media.find_binary("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe, "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1",
+                path,
+            ],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        value = float(lines[0])
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _build_estimated_timing(text: str, duration: float, max_words: int = 6):
+    """Syllable-distributed word timings + caption cues for non-edge audio."""
+    mod = _edge_synth_module()
+    tokens = [tok for tok in str(text or "").split() if tok]
+    if not tokens:
+        return [], "", []
+    duration = float(duration or 0) or (len(tokens) / 2.5)
+    duration = max(0.25, duration)
+    weights = [max(1, int(mod._syllables(tok))) for tok in tokens]
+    total = float(sum(weights)) or 1.0
+    cursor = 0.0
+    words = []
+    for token, weight in zip(tokens, weights):
+        span = duration * (weight / total)
+        words.append({
+            "word": token,
+            "start": round(cursor, 3),
+            "end": round(cursor + max(span, 0.02), 3),
+            "duration": round(max(span, 0.02), 3),
+            "source": "syllable_fallback",
+        })
+        cursor += span
+    cues = mod.build_srt_cues(words, max_words=max(1, int(max_words)))
+    return words, mod.cues_to_srt(cues), cues
+
+
+def resolve_voiceover_selection(project: Optional[Dict[str, Any]], studio: str = "youtube") -> Dict[str, Any]:
+    """Resolve the TTS provider/model/voice used to narrate a project.
+
+    Precedence:
+      1. the live TTS studio selection (latest explicit picker choice) when
+         its provider is available;
+      2. the project snapshot's captured ``tts`` selection;
+      3. the legacy snapshot ``voice`` (mapped to free Edge TTS) — keeps
+         older projects and channel-default voiceovers working.
+
+    If the first choice's provider is unavailable, the next available
+    candidate wins and a human-readable ``warning`` is returned so the render
+    records the fallback instead of hiding it.
+    """
+    from . import tts as dennis_tts
+
+    project = project if isinstance(project, dict) else {}
+    snapshot = ((project.get("source") or {}).get("config_snapshot") or {})
+    snap_tts = snapshot.get("tts") if isinstance(snapshot.get("tts"), dict) else {}
+    legacy_voice = snapshot.get("voice")
+
+    def _label(provider):
+        return str((dennis_tts.PROVIDERS.get(provider) or {}).get("label") or provider)
+
+    def _default_model(provider):
+        models = dennis_tts.MODEL_CATALOG.get(provider) or []
+        ordered = sorted(
+            models,
+            key=lambda m: (dennis_tts.COST_ORDER.get(m.get("cost"), 9), str(m.get("id") or "")))
+        return ordered[0]["id"] if ordered else None
+
+    def _is_available(provider):
+        if not provider or provider == "browser" or provider not in dennis_tts.PROVIDERS:
+            return False
+        try:
+            return bool(dennis_tts.provider_available(provider))
+        except Exception:
+            return False
+
+    candidates = []
+
+    # 1) Live studio selection — the latest explicit user choice.
+    try:
+        cfg = dennis_tts.load_config()
+    except Exception:
+        cfg = {}
+    if isinstance(cfg, dict) and cfg:
+        studio_pref = (cfg.get("studios") or {}).get(studio) or {}
+        global_provider = cfg.get("global_default_provider") or "kokoro"
+        live_provider = str(studio_pref.get("provider") or global_provider)
+        live_model = studio_pref.get("model_id")
+        if live_provider == global_provider and not live_model:
+            live_model = cfg.get("global_default_model_id")
+        try:
+            live_voice, _preset = dennis_tts.resolve_voice(
+                live_provider, studio=studio, cfg=cfg)
+        except Exception:
+            live_voice = None
+        if live_provider == "edge":
+            live_voice = resolve_edge_voice(live_voice)
+        candidates.append({
+            "provider": live_provider,
+            "model_id": live_model or _default_model(live_provider),
+            "voice_id": live_voice,
+            "source": "studio_config",
+        })
+
+    # 2) Provider/model/voice captured on the snapshot at intake.
+    if snap_tts.get("provider"):
+        snap_provider = str(snap_tts.get("provider"))
+        snap_voice = snap_tts.get("voice_id")
+        if snap_provider == "edge":
+            snap_voice = resolve_edge_voice(snap_voice or legacy_voice)
+        candidates.append({
+            "provider": snap_provider,
+            "model_id": snap_tts.get("model_id") or _default_model(snap_provider),
+            "voice_id": snap_voice,
+            "source": "snapshot_tts",
+        })
+
+    # 3) Legacy snapshot voice → free Edge TTS (always a valid fallback).
+    edge_model = _default_model("edge") or "edge-multilingual"
+    candidates.append({
+        "provider": "edge",
+        "model_id": edge_model,
+        "voice_id": resolve_edge_voice(legacy_voice),
+        "source": "snapshot_voice" if legacy_voice else "default",
+    })
+
+    chosen = None
+    chosen_idx = None
+    for idx, cand in enumerate(candidates):
+        if _is_available(cand.get("provider")):
+            chosen = dict(cand)
+            chosen_idx = idx
+            break
+
+    if chosen is not None:
+        chosen["available"] = True
+        chosen["fallback"] = bool(chosen_idx and chosen_idx > 0)
+        warning = None
+        if chosen["fallback"]:
+            first = candidates[0]
+            if first.get("provider") != chosen.get("provider"):
+                if first.get("provider") in dennis_tts.PROVIDERS:
+                    reason = "%s is unavailable or not configured" % _label(first.get("provider"))
+                else:
+                    reason = "configured provider '%s' is unknown" % first.get("provider")
+                where = {
+                    "snapshot_tts": "the project snapshot selection",
+                    "snapshot_voice": "the project snapshot voice",
+                    "default": "the default voice",
+                }.get(chosen.get("source"), chosen.get("source") or "fallback")
+                warning = (
+                    "Voiceover: %s — falling back to %s (%s) from %s."
+                    % (reason, _label(chosen.get("provider")),
+                       chosen.get("model_id") or "default model", where)
+                )
+        chosen["warning"] = warning
+        chosen["voice"] = chosen.get("voice_id")
+        return chosen
+
+    fallback = dict(candidates[-1])
+    fallback.update({
+        "available": False,
+        "fallback": True,
+        "warning": "Voiceover: no TTS provider is currently available — attempted %s."
+                   % _label(fallback.get("provider")),
+        "voice": fallback.get("voice_id"),
+    })
+    return fallback
+
+
+def voiceover_snapshot(studio: str = "youtube", fallback_voice: Optional[str] = None) -> Dict[str, Any]:
+    """Capture the effective TTS selection for a project's config snapshot."""
+    probe_project = {
+        "source": {"config_snapshot": {"voice": fallback_voice or EDGE_VOICE_DEFAULT}},
+    }
+    selection = resolve_voiceover_selection(probe_project, studio=studio)
+    return {
+        "provider": selection.get("provider"),
+        "model_id": selection.get("model_id"),
+        "voice_id": selection.get("voice_id"),
+    }
+
+
+def synthesize_voiceover(
+    text: str,
+    selection: Optional[Dict[str, Any]] = None,
+    out_dir: Optional[str] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
+    words_per_cue: int = 6,
+) -> Dict[str, Any]:
+    """Synthesize narration with a resolved TTS selection.
+
+    Edge TTS keeps the verified WordBoundary timing pipeline
+    (``generate_voiceover``). Every other provider goes through the
+    centralized TTS router (``tts.generate``) and receives deterministic
+    syllable-distributed word timings + SRT captions so the WebGL scene and
+    ffmpeg burns keep working regardless of provider.
+    """
+    selection = dict(selection or {})
+    provider = str(selection.get("provider") or "edge")
+    model_id = selection.get("model_id")
+    voice_id = selection.get("voice_id")
+
+    if provider == "edge":
+        voice = resolve_edge_voice(voice_id or selection.get("voice"))
+        if on_progress is not None:
+            on_progress("Synthesizing narration with Edge TTS voice %s." % voice)
+        result = generate_voiceover(
+            text, voice=voice, out_dir=out_dir,
+            words_per_cue=max(1, int(words_per_cue)),
+            on_progress=on_progress)
+        result = dict(result or {})
+        result.setdefault("provider", "edge")
+        result.setdefault("engine", "edge-tts")
+        result.setdefault("model_id", model_id or "edge-multilingual")
+        if not result.get("voice"):
+            result["voice"] = voice
+        result.setdefault("requested_voice", voice)
+        if not result.get("out_dir") and out_dir:
+            result["out_dir"] = os.path.abspath(out_dir)
+        # Populate inline SRT text from the generated captions file when the
+        # edge tool result only exposes ``out_srt``.
+        if not result.get("srt"):
+            srt_path = result.get("out_srt")
+            if not srt_path and result.get("out_dir"):
+                candidate = os.path.join(result["out_dir"], "captions.srt")
+                if os.path.isfile(candidate):
+                    srt_path = candidate
+            if srt_path and os.path.isfile(srt_path):
+                try:
+                    with open(srt_path, "r", encoding="utf-8", errors="replace") as handle:
+                        result["srt"] = handle.read()
+                except OSError:
+                    pass
+            elif result.get("out_timing") and os.path.isfile(result["out_timing"]):
+                try:
+                    with open(result["out_timing"], "r", encoding="utf-8", errors="replace") as handle:
+                        timing_data = json.load(handle)
+                    if isinstance(timing_data, dict) and timing_data.get("srt"):
+                        result["srt"] = timing_data["srt"]
+                except (OSError, ValueError):
+                    pass
+        return result
+
+    from . import tts as dennis_tts
+
+    target_dir = os.path.abspath(out_dir or os.path.join(
+        OUTPUT_ROOT, "voiceovers", _slug(f"vo-{int(time.time())}")))
+    os.makedirs(target_dir, exist_ok=True)
+    label = (dennis_tts.PROVIDERS.get(provider) or {}).get("label") or provider
+    if on_progress is not None:
+        on_progress("Synthesizing narration with %s (%s)." % (label, model_id or "default model"))
+    try:
+        audio, ctype, _rate, meta = dennis_tts.generate(
+            text,
+            studio="youtube",
+            voice_id=voice_id,
+            model_id=model_id,
+            provider_override=provider,
+            response_format="wav",
+        )
+    except dennis_tts.TTSError as exc:
+        raise ProductionError("voiceover_failed", str(exc)[:400], 502)
+    if not audio:
+        raise ProductionError("voiceover_failed", "%s returned empty audio." % label, 502)
+    meta = meta or {}
+    stream_ctype = str(ctype or "audio/wav").split(";", 1)[0].strip().lower()
+    ext = ".mp3" if (
+        "mpeg" in stream_ctype or "mp3" in stream_ctype
+        or stream_ctype in ("audio/mp4", "audio/mp4a-latm")
+    ) else ".wav"
+    audio_path = os.path.join(target_dir, "voice" + ext)
+    with open(audio_path, "wb") as handle:
+        handle.write(audio)
+    actual_voice = str(meta.get("voice_id") or voice_id or "")
+    actual_model = str(meta.get("model_id") or model_id or "")
+    measured = _probe_audio_duration(audio_path)
+    if measured is None:
+        estimated = meta.get("duration_estimate_s")
+        try:
+            measured = float(estimated) if estimated else None
+        except (TypeError, ValueError):
+            measured = None
+    if not measured:
+        measured = max(0.25, len(str(text or "").split()) / 2.5)
+    words, srt_text, cues = _build_estimated_timing(
+        str(text or ""), measured, max_words=max(1, int(words_per_cue)))
+    timing_path = os.path.join(target_dir, "timing.json")
+    srt_path = os.path.join(target_dir, "captions.srt")
+    timing_payload = {
+        "ok": True,
+        "engine": provider,
+        "provider": provider,
+        "model_id": actual_model,
+        "voice": actual_voice,
+        "timing_mode": "syllable_fallback",
+        "audio_path": audio_path,
+        "audio_bytes": len(audio),
+        "content_type": stream_ctype,
+        "text": str(text or ""),
+        "word_count": len(words),
+        "duration_estimate_s": round(float(measured), 3),
+        "words": words,
+        "cues": cues,
+        "srt": srt_text,
+    }
+    try:
+        with open(timing_path, "w", encoding="utf-8") as handle:
+            json.dump(timing_payload, handle, ensure_ascii=False, indent=2)
+        with open(srt_path, "w", encoding="utf-8") as handle:
+            handle.write(srt_text)
+    except OSError as exc:
+        raise ProductionError("voiceover_failed", "Could not save voiceover metadata: %s" % exc, 500)
+    return {
+        "ok": True,
+        "engine": provider,
+        "provider": provider,
+        "model_id": actual_model,
+        "voice": actual_voice,
+        "requested_voice": voice_id,
+        "audio_path": audio_path,
+        "audio_bytes": len(audio),
+        "content_type": stream_ctype,
+        "out_dir": target_dir,
+        "out_timing": timing_path,
+        "out_srt": srt_path,
+        "timing_mode": "syllable_fallback",
+        "word_count": len(words),
+        "duration_estimate_s": round(float(measured), 3),
+        "srt": srt_text,
+    }
+
+
+def synthesize_project_voiceover(
+    project: Optional[Dict[str, Any]],
+    text: str,
+    out_dir: Optional[str] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
+    words_per_cue: int = 6,
+) -> Dict[str, Any]:
+    """Resolve the project's TTS selection and synthesize with visible fallback.
+
+    If an available non-edge provider fails at synthesis time, Edge TTS is
+    tried as the runtime fallback and the fallback is recorded in
+    ``result["warnings"]`` — never silent.
+    """
+    selection = resolve_voiceover_selection(project)
+    warnings = []
+    if selection.get("warning"):
+        warnings.append(selection["warning"])
+    try:
+        result = synthesize_voiceover(
+            text, selection, out_dir=out_dir,
+            on_progress=on_progress, words_per_cue=words_per_cue)
+    except Exception as exc:
+        provider = selection.get("provider")
+        if provider == "edge":
+            raise
+        from . import tts as dennis_tts
+        try:
+            edge_available = bool(dennis_tts.provider_available("edge"))
+        except Exception:
+            edge_available = False
+        if not edge_available:
+            raise
+        snapshot = ((project or {}).get("source") or {}).get("config_snapshot") or {}
+        snap_tts = snapshot.get("tts") if isinstance(snapshot.get("tts"), dict) else {}
+        fallback_voice = resolve_edge_voice(
+            (snap_tts.get("voice_id") if snap_tts.get("provider") == "edge" else None)
+            or snapshot.get("voice"))
+        fallback_selection = {
+            "provider": "edge",
+            "model_id": "edge-multilingual",
+            "voice_id": fallback_voice,
+            "source": "runtime_fallback",
+        }
+        try:
+            result = synthesize_voiceover(
+                text, fallback_selection, out_dir=out_dir,
+                on_progress=on_progress, words_per_cue=words_per_cue)
+        except Exception:
+            raise exc
+        label = (dennis_tts.PROVIDERS.get(provider) or {}).get("label") or provider
+        warnings.append(
+            "Voiceover: %s synthesis failed (%s) — fell back to Edge TTS (%s)." % (
+                label, str(getattr(exc, "message", None) or exc)[:160], fallback_voice))
+        selection = fallback_selection
+    result = dict(result or {})
+    result.setdefault("provider", selection.get("provider"))
+    result.setdefault(
+        "engine",
+        "edge-tts" if selection.get("provider") == "edge" else selection.get("provider"))
+    result.setdefault("model_id", selection.get("model_id"))
+    if not result.get("voice"):
+        result["voice"] = selection.get("voice_id")
+    if not result.get("requested_voice"):
+        result["requested_voice"] = selection.get("voice_id")
+    result["selection"] = selection
+    result["warnings"] = warnings
+    return result
+
+
 def analyze_reference(
     source: str,
     project_id: Optional[str] = None,
@@ -586,6 +1041,7 @@ def run_webapp_test(
     beats: str = "0,30,60",
     screenshots_dir: Optional[str] = None,
     check_vite_dir: str = "",
+    webgl_backend: str = "auto",
 ) -> Dict[str, Any]:
     py = _pick_python(require_playwright=True)
     script = os.path.join(YV_TOOLS_DIR, "webapp_test.py")
@@ -601,7 +1057,43 @@ def run_webapp_test(
         argv += ["--screenshots-dir", os.path.abspath(screenshots_dir)]
     if check_vite_dir:
         argv += ["--check-vite-dir", os.path.abspath(check_vite_dir)]
+    if webgl_backend and webgl_backend != "auto":
+        argv += ["--webgl-backend", str(webgl_backend)]
     return _run_json_tool(argv, timeout=180)
+
+
+def _count_frames(spec: Any) -> int:
+    """Count frames in a render_scene spec like "0-589" or "0,30,60"."""
+    total = 0
+    for part in str(spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            try:
+                total += max(1, int(b) - int(a) + 1)
+            except ValueError:
+                total += 1
+        else:
+            total += 1
+    return total
+
+
+def render_timeout_seconds(frames: Any = "0-89", width: int = 1920, height: int = 1080) -> int:
+    """Adaptive render timeout covering both hardware and SwiftShader paths.
+
+    Hardware Metal capture runs ~0.1s/frame at 1080p; the SwiftShader fallback
+    runs ~4s/frame. Budgeting ~4.5s/frame (+180s launch/QA overhead) lets a
+    GPU-less machine finish instead of timing out mid-capture and silently
+    falling back to stills. Clamped to [600s, 7200s].
+    """
+    count = _count_frames(frames)
+    pixels = max(1, int(width) * int(height))
+    # 1080p is the reference point for the 4.5s/frame software budget.
+    scale = max(0.35, min(2.5, pixels / float(1920 * 1080)))
+    budget = 180 + count * 4.5 * scale
+    return int(max(600, min(7200, budget)))
 
 
 def render_scene(
@@ -615,6 +1107,8 @@ def render_scene(
     resume: bool = True,
     cancel_check: Optional[Callable[[], bool]] = None,
     on_process: Optional[Callable[[Any], None]] = None,
+    webgl_backend: str = "auto",
+    timeout: Optional[int] = None,
 ) -> Dict[str, Any]:
     py = _pick_python(require_playwright=True)
     target_dir = os.path.abspath(out_dir or os.path.join(OUTPUT_ROOT, "renders", f"frames-{int(time.time())}"))
@@ -631,8 +1125,11 @@ def render_scene(
     ]
     if resume:
         argv.append("--resume")
+    if webgl_backend and webgl_backend != "auto":
+        argv += ["--webgl-backend", str(webgl_backend)]
+    budget = int(timeout) if timeout else render_timeout_seconds(frames, width, height)
     return _run_json_tool(
-        argv, timeout=900, cancel_check=cancel_check, on_process=on_process)
+        argv, timeout=budget, cancel_check=cancel_check, on_process=on_process)
 
 
 def assemble_video(

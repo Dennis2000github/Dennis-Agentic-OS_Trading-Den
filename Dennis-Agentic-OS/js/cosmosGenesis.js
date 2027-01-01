@@ -39,7 +39,9 @@
     // Publish calendar: 0 = this month, -1 = one month back, …
     calOffset: 0,
     dragId: null,
-    timer: null
+    timer: null,
+    mediaState: {},
+    repaintDeferred: false
   };
 
   var RENDER_ACTIVE_STATUSES = ["queued", "preparing", "waiting_media", "assembling"];
@@ -128,6 +130,57 @@
     return S.token ? base + "?token=" + encodeURIComponent(S.token) : base;
   }
 
+  function mediaKey(video) {
+    return video.getAttribute("data-media-id") || video.currentSrc || video.src || "";
+  }
+
+  function activePlayingVideo() {
+    var host = $("cosmos-agent");
+    if (!host) return null;
+    var videos = host.querySelectorAll("video.genesis-topic-video");
+    for (var i = 0; i < videos.length; i += 1) {
+      var video = videos[i];
+      if (!video.paused && !video.ended && video.readyState >= 2) return video;
+    }
+    return null;
+  }
+
+  function captureMediaState() {
+    var host = $("cosmos-agent");
+    if (!host) return;
+    host.querySelectorAll("video.genesis-topic-video").forEach(function (video) {
+      var key = mediaKey(video);
+      if (!key) return;
+      S.mediaState[key] = {
+        currentTime: video.currentTime || 0,
+        paused: video.paused,
+        muted: video.muted,
+        volume: video.volume
+      };
+    });
+  }
+
+  function restoreMediaState() {
+    var host = $("cosmos-agent");
+    if (!host) return;
+    host.querySelectorAll("video.genesis-topic-video").forEach(function (video) {
+      var key = mediaKey(video);
+      var saved = key && S.mediaState[key];
+      if (!saved) return;
+      try {
+        video.muted = !!saved.muted;
+        video.volume = saved.volume;
+        if (Math.abs((video.currentTime || 0) - saved.currentTime) > 0.25) {
+          video.currentTime = saved.currentTime;
+        }
+        if (!saved.paused) {
+          var playPromise = video.play();
+          if (playPromise && playPromise.catch) playPromise.catch(function () { /* autoplay policy */ });
+        }
+      } catch (err) { /* media metadata may not be ready; native controls still work */ }
+    });
+  }
+
   // -----------------------------------------------------------------------
   // Data loading
   // -----------------------------------------------------------------------
@@ -147,7 +200,7 @@
       S.error = err.message || String(err);
     }).then(function () {
       S.loading = false;
-      repaint();
+      repaint({ deferWhenPlaying: true });
     });
   }
 
@@ -292,8 +345,18 @@
   // Rendering
   // -----------------------------------------------------------------------
   function render(host) {
+    // A background COSMOS re-render must not destroy a video the owner is
+    // actively watching. Defer the DOM replacement until pause/end; explicit
+    // Genesis interactions call repaint() directly and preserve playback state.
+    if (activePlayingVideo() && host.querySelector(".genesis-overview-grid")) {
+      S.repaintDeferred = true;
+      if (!S.bound) bind(host);
+      return;
+    }
+    captureMediaState();
     host.innerHTML = shell();
     icons();
+    restoreMediaState();
     if (!S.bound) bind(host);
     if (!S.overview && !S.loading) refresh();
   }
@@ -306,12 +369,20 @@
       window.Cosmos.state().activeAgent === C.GENESIS_ID;
   }
 
-  function repaint() {
+  function repaint(options) {
+    options = options || {};
     if (!isActiveView()) return;
     var host = $("cosmos-agent");
     if (!host) return;
+    if (options.deferWhenPlaying && activePlayingVideo()) {
+      S.repaintDeferred = true;
+      return;
+    }
+    S.repaintDeferred = false;
+    captureMediaState();
     host.innerHTML = shell();
     icons();
+    restoreMediaState();
   }
 
   function shell() {
@@ -429,8 +500,9 @@
       // topic thumbnail is only the poster frame; it must never replace a
       // playable render in the production view.
       var poster = thumbId ? ' poster="' + attr(mediaUrl(thumbId)) + '"' : "";
-      frame = '<video class="genesis-topic-video" src="' + attr(mediaUrl(project.media_id)) + '"' + poster +
-        ' controls preload="metadata" playsinline aria-label="' + esc(project.title || "Rendered video") + '"></video>';
+      frame = '<video class="genesis-topic-video" data-media-id="' + attr(project.media_id) +
+        '" src="' + attr(mediaUrl(project.media_id)) + '"' + poster +
+        ' controls preload="metadata" playsinline draggable="false" aria-label="' + esc(project.title || "Rendered video") + '"></video>';
     } else if (mediaUnavailable) {
       frame = '<span class="genesis-topic-placeholder is-error" aria-label="Rendered video unavailable">!</span>';
     } else if (thumbId) {
@@ -460,11 +532,14 @@
       '    <span class="genesis-progress-label">' + esc(prog.label) + " (" + esc(prog.percent) + "%)</span>",
       "  </div>",
       '  <div class="genesis-topic-actions">',
-      mediaUnavailable
-        ? '    <button type="button" class="cosmos-btn is-primary" data-cg-render="' + attr(project.id) + '">Render again</button>'
-        : rendering
+      rendering
         ? '    <button type="button" class="cosmos-btn is-ghost" data-cg-cancel="' + attr(rendering.id) + '">Cancel</button>'
-        : '    <button type="button" class="cosmos-btn is-danger is-ghost" data-cg-delete="' + attr(project.id) + '">Delete</button>',
+        : '    <button type="button" class="cosmos-btn ' + (mediaUnavailable ? "is-primary" : "is-ghost") +
+          '" data-cg-render="' + attr(project.id) + '">' +
+          ((rendered || mediaUnavailable) ? "Render again" : "Render") + "</button>",
+      !rendering
+        ? '    <button type="button" class="cosmos-btn is-danger is-ghost" data-cg-delete="' + attr(project.id) + '">Delete</button>'
+        : "",
       '    <button type="button" class="cosmos-btn is-ghost" data-cg-refine="' + attr(project.id) + '">Refine</button>',
       "  </div>",
       "</article>"
@@ -781,7 +856,25 @@
       if (cancelPubId) { event.preventDefault(); return cancelPublication(cancelPubId); }
     });
 
+    // A deferred background refresh is safe to apply once playback stops.
+    // Capture-phase listening also catches media events from replaced nodes.
+    host.addEventListener("pause", function () {
+      if (!S.repaintDeferred || activePlayingVideo()) return;
+      window.setTimeout(function () {
+        if (S.repaintDeferred && !activePlayingVideo()) repaint();
+      }, 0);
+    }, true);
+    host.addEventListener("ended", function () {
+      if (S.repaintDeferred) repaint();
+    }, true);
+
     host.addEventListener("dragstart", function (event) {
+      // Native video controls, buttons and form fields must never start the
+      // card's calendar drag operation.
+      if (event.target.closest && event.target.closest("video, button, a, input, select, textarea")) {
+        event.preventDefault();
+        return;
+      }
       var card = event.target.closest("[data-cg-drag]");
       if (!card) return;
       S.dragId = card.getAttribute("data-cg-topic");
@@ -823,7 +916,12 @@
         var active = (data.renders || []).some(function (render) {
           return RENDER_ACTIVE_STATUSES.indexOf(render.status) !== -1;
         }) || (data.projects || []).some(function (project) {
-          return project && !project.archived && project.status === "in_production" && !project.media_id;
+          if (!project || project.archived || project.status !== "in_production" || project.media_id) return false;
+          // Old failed/interrupted projects can remain in_production forever.
+          // Only a recently updated project without a render is still live;
+          // active renders are covered by the explicit render check above.
+          var updatedAt = Number(project.updated_at || 0);
+          return !!updatedAt && (Date.now() / 1000 - updatedAt) < 15 * 60;
         }) || (data.publications || []).some(function (publication) {
           return publication.status === "publishing";
         }) || (data.drafts || []).some(function (draft) {

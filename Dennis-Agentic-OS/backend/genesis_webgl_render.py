@@ -162,20 +162,37 @@ def render_webgl(render_id, project, progress):
     qa_dir = os.path.join(job_dir, "qa")
     os.makedirs(job_dir, exist_ok=True)
 
-    voice = _project_voice(project)
+    selection = youtube_production.resolve_voiceover_selection(project)
+    voice = str(selection.get("voice_id") or "")
+    provider = str(selection.get("provider") or "edge")
+    model_id = str(selection.get("model_id") or "")
 
-    # Stage 2 — edge-tts voiceover with millisecond word timing.
-    progress(12, "Synthesizing the narration voiceover (edge-tts %s)." % voice)
+    def _provider_label(pid):
+        return "edge-tts" if pid == "edge" else str(pid or "tts")
+
+    # Stage 2 — voiceover through the resolved TTS provider/model/voice.
+    progress(12, "Synthesizing the narration voiceover (%s · %s · %s)." % (
+        _provider_label(provider), model_id or "default model", voice or "default voice"))
 
     def _voice_progress(detail):
         progress(12, detail)
 
-    vo = youtube_production.generate_voiceover(
-        narration[:30000], voice=voice,
-        out_dir=os.path.join(job_dir, "audio"),
+    audio_dir = os.path.join(job_dir, "audio")
+    vo = youtube_production.synthesize_project_voiceover(
+        project, narration[:30000], out_dir=audio_dir,
         on_progress=_voice_progress)
-    voice = str(vo.get("voice") or voice)
-    vo_audio = vo.get("audio_path") or os.path.join(vo.get("out_dir") or "", "voice.mp3")
+    selection = vo.get("selection") or selection
+    provider = str(vo.get("provider") or selection.get("provider") or "edge")
+    model_id = str(vo.get("model_id") or selection.get("model_id") or "")
+    voice = str(vo.get("voice") or vo.get("requested_voice") or selection.get("voice_id") or "")
+    vo_audio = vo.get("audio_path") or ""
+    if not vo_audio or not os.path.isfile(vo_audio):
+        vo_out_dir = vo.get("out_dir") or audio_dir
+        for candidate_name in ("voice.mp3", "voice.wav", "voice.m4a", "voice.ogg"):
+            candidate = os.path.join(vo_out_dir, candidate_name)
+            if os.path.isfile(candidate):
+                vo_audio = candidate
+                break
     if not vo_audio or not os.path.isfile(vo_audio):
         raise base.RenderError("voiceover_failed", "Voiceover synthesis produced no audio file.")
     duration_s = max(1.0, float(vo.get("duration_estimate_s") or 3.0))
@@ -183,7 +200,10 @@ def render_webgl(render_id, project, progress):
 
     # Attach the voiceover + SRT to the project first: a mid-pipeline failure
     # falls back to the stills engine WITHOUT re-synthesizing or losing audio.
-    _attach_voiceover(project, vo_audio, vo.get("out_srt"))
+    _attach_voiceover(
+        project, vo_audio, vo.get("out_srt"),
+        provider=provider, model_id=model_id, voice_id=voice,
+        content_type=vo.get("content_type"))
 
     # Stage 3 — build the style-driven Three.js scene engine.
     progress(24, "Building the style scene engine (threejs-skills).")
@@ -202,13 +222,29 @@ def render_webgl(render_id, project, progress):
                 timing_words = json.load(handle).get("words", [])
         except (OSError, ValueError):
             timing_words = []
+    beats = []
+    for beat_index, scene in enumerate(project.get("scenes") or []):
+        if not isinstance(scene, dict):
+            continue
+        beats.append({
+            "index": beat_index,
+            "id": str(scene.get("id") or "scene-%d" % (beat_index + 1)),
+            "title": str(scene.get("title") or "")[:180],
+            "text": str(scene.get("description") or "")[:1200],
+            "kind": str(scene.get("kind") or "image"),
+            "duration_hint": scene.get("duration_hint"),
+        })
     scene_config = {
         "title": title[:80],
         "subtitle": preset["caption_mood"][:90],
+        "style_id": style_skill_id or "default",
+        "style_look": preset.get("look") or "",
+        "caption_mood": preset.get("caption_mood") or "",
         "palette": preset["palette"],
         "duration_s": round(duration_s, 3),
         "camera_keys": camera_keys,
         "words": timing_words,
+        "beats": beats,
     }
     with open(os.path.join(scene_dir, "scene_config.json"), "w", encoding="utf-8") as handle:
         json.dump(scene_config, handle, indent=2)
@@ -229,14 +265,23 @@ def render_webgl(render_id, project, progress):
     progress(38, "Capturing %d frames with headless Chrome (cinematic camera plan)." % total_frames)
     render_report_holder = {}
     capture_proc_holder = {}
+    frame_spec = "0-%d" % (total_frames - 1)
+    # Hardware-first capture adapts to frame count/resolution; the outer
+    # deadline always leaves headroom over the tool's own timeout and never
+    # drops below two hours for slow fallback runs.
+    capture_budget = max(
+        2 * 60 * 60,
+        int(youtube_production.render_timeout_seconds(
+            frame_spec, width=width, height=height)) + 300,
+    )
 
     def _capture():
         try:
             render_report_holder["report"] = youtube_production.render_scene(
                 web_dir=scene_dir, out_dir=frames_dir,
-                frames="0-%d" % (total_frames - 1),
+                frames=frame_spec,
                 width=width, height=height, fps=fps,
-                quality=0.90, resume=True,
+                quality=0.90, resume=True, webgl_backend="auto",
                 cancel_check=lambda: base._cancelled(render_id),
                 on_process=lambda proc: capture_proc_holder.__setitem__("proc", proc))
         except Exception as exc:  # surfaced after the poll loop
@@ -244,7 +289,7 @@ def render_webgl(render_id, project, progress):
 
     capture_thread = threading.Thread(target=_capture, daemon=True, name="genesis-webgl-capture")
     capture_thread.start()
-    deadline = time.time() + 60 * 60
+    deadline = time.time() + capture_budget
     last_count = -1
     while capture_thread.is_alive():
         if base._cancelled(render_id):
@@ -253,7 +298,10 @@ def render_webgl(render_id, project, progress):
             youtube_production.terminate_process_tree(capture_proc_holder.get("proc"))
             raise base.RenderError("render_cancelled", "Cancelled during frame capture.")
         if time.time() > deadline:
-            raise base.RenderError("webgl_capture_timeout", "Frame capture exceeded one hour.")
+            youtube_production.terminate_process_tree(capture_proc_holder.get("proc"))
+            raise base.RenderError(
+                "webgl_capture_timeout",
+                "Frame capture exceeded the %d-minute adaptive budget." % (capture_budget // 60))
         done = sum(1 for name in os.listdir(frames_dir) if name.endswith((".jpg", ".jpeg", ".png"))) \
             if os.path.isdir(frames_dir) else 0
         if done != last_count:
@@ -295,6 +343,10 @@ def render_webgl(render_id, project, progress):
 
     with open(out_mp4, "rb") as handle:
         data = handle.read()
+    media_note = (
+        "edge-tts %s" % voice if provider == "edge"
+        else "%s · %s · %s" % (provider, model_id or "default model", voice or "default voice")
+    )
     return {
         "data": data,
         "job_dir": job_dir,
@@ -305,11 +357,24 @@ def render_webgl(render_id, project, progress):
         "camera_moves": preset["camera_moves"],
         "qa": qa_report,
         "srt": vo.get("out_srt") or "",
-        "voiceover_media_note": "edge-tts %s" % voice,
+        "warnings": list(vo.get("warnings") or []),
+        "voiceover_provider": provider,
+        "voiceover_model_id": model_id or None,
+        "voiceover_voice": voice or None,
+        "voiceover_media_note": media_note,
     }
 
 
-def _attach_voiceover(project, vo_audio_path, srt_path):
+_AUDIO_CONTENT_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+}
+
+
+def _attach_voiceover(project, vo_audio_path, srt_path, provider=None,
+                      model_id=None, voice_id=None, content_type=None):
     """Persist the synthesized voiceover + captions onto the project audio."""
     from . import cosmos_common as common
     from . import genesis
@@ -319,15 +384,25 @@ def _attach_voiceover(project, vo_audio_path, srt_path):
         try:
             with open(vo_audio_path, "rb") as handle:
                 data = handle.read()
+            ext = os.path.splitext(vo_audio_path)[1].lower()
+            if ext not in _AUDIO_CONTENT_TYPES:
+                ext = ".mp3" if str(provider or "edge") == "edge" else ".wav"
+            ctype = str(content_type or "").split(";", 1)[0].strip().lower()
+            if not ctype.startswith("audio/"):
+                ctype = _AUDIO_CONTENT_TYPES.get(ext, "audio/mpeg")
+            provider_id = str(provider or "edge")
+            meta = {
+                "title": "%s — narration voiceover" % (project.get("title") or "Production"),
+                "role": "voiceover",
+                "provider": "edge-tts" if provider_id == "edge" else provider_id,
+                "model_id": model_id or (voice_id if provider_id == "edge" else None),
+                "voice_id": voice_id or None,
+                "job_id": project["id"],
+            }
             record = studio_media.add_bytes(
-                data, "audio/mpeg", kind="audio",
-                filename="%s-voiceover.mp3" % project["id"],
-                meta={
-                    "title": "%s — narration voiceover" % (project.get("title") or "Production"),
-                    "role": "voiceover",
-                    "provider": "edge-tts",
-                    "job_id": project["id"],
-                })
+                data, ctype, kind="audio",
+                filename="%s-voiceover%s" % (project["id"], ext),
+                meta={k: v for k, v in meta.items() if v is not None})
             audio["voiceover_media_id"] = record["id"]
         except Exception:
             return  # provenance is best-effort; the pipeline itself continues

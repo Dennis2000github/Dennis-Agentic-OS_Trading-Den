@@ -926,6 +926,11 @@ def _source_youtube_topic(topic_id, channel_id=None):
     duration_sec = topic.get("target_duration_sec") or ((channel.get("publishing") or {}).get("shorts_duration_sec") if channel else None)
     snapshot = None
     if channel:
+        try:
+            tts_snapshot = youtube_production.voiceover_snapshot(
+                studio="youtube", fallback_voice=channel.get("default_voice"))
+        except Exception:
+            tts_snapshot = None
         snapshot = {
             "channel_id": channel.get("id"),
             "channel_name": channel.get("name") or channel.get("title"),
@@ -933,10 +938,11 @@ def _source_youtube_topic(topic_id, channel_id=None):
             "pillars": channel.get("pillars"),
             "publishing": channel.get("publishing"),
             # Render inputs that follow the profile/topic into production:
-            # the chosen video-style skill, the narration voice, format and
-            # target duration.
+            # the chosen video-style skill, the narration provider/model/voice
+            # selection, format and target duration.
             "style_skill_id": topic.get("style_skill_id") or channel.get("style_template_id") or None,
             "voice": youtube_production.resolve_edge_voice(channel.get("default_voice")),
+            "tts": tts_snapshot,
             "format": topic_format,
             "aspect_ratio": topic.get("aspect_ratio") or ("9:16" if topic_format == "shorts" else "16:9"),
             "video_format": topic.get("aspect_ratio") or ("9:16" if topic_format == "shorts" else "16:9"),

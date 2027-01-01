@@ -656,6 +656,39 @@ class ScribeHttpTests(ScribeTestBase):
         self.assertEqual(scribe_cap["request_agent_id"], "helios")
 
 
+class ScribeDurationContractTests(unittest.TestCase):
+    def test_short_narrative_minimum_tracks_requested_duration(self):
+        stage = scribe.STAGE_BY_ID["narrative_draft"]
+        short_run = {
+            "target_format": "shorts",
+            "target_duration_sec": 15,
+        }
+        contract = scribe._effective_stage(stage, short_run)
+        self.assertLess(contract["min_words"], stage["min_words"])
+        self.assertEqual(contract["min_words"], 85)
+
+        validation = scribe._validate_artifact(
+            contract,
+            "Script\nNarration\nOn-Screen Text\n" + ("word " * 140),
+        )
+        self.assertTrue(validation["ok"], validation)
+
+        inferred = scribe._effective_stage(stage, {
+            "mode": "youtube",
+            "title": "A 15-second YouTube Short",
+            "brief": "Format: Vertical 9:16 YouTube Shorts (15 seconds max).",
+        })
+        self.assertEqual(inferred["min_words"], 85)
+
+    def test_longform_keeps_original_narrative_minimum(self):
+        stage = scribe.STAGE_BY_ID["narrative_draft"]
+        contract = scribe._effective_stage(stage, {
+            "target_format": "longform",
+            "target_duration_min": 12,
+        })
+        self.assertEqual(contract["min_words"], 160)
+
+
 if __name__ == "__main__":
     unittest.main()
 

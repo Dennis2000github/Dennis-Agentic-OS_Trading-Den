@@ -37,6 +37,9 @@ description: "Reverse-engineered structure of the reference video for the Hero R
 - 2026-12-30T09:24:52.671772Z — recommendation `rec_b634a57c2a7f40f3`
 - 2026-12-30T09:43:15.125597Z — recommendation `rec_b634a57c2a7f40f3`
 - 2026-12-30T09:52:13.314921Z — recommendation `rec_b634a57c2a7f40f3`
+- 2026-12-30T10:48:11.327836Z — recommendation `rec_b634a57c2a7f40f3`
+- 2026-12-30T12:54:13.096236Z — recommendation `rec_b634a57c2a7f40f3`
+- 2026-12-31T05:40:23.842443Z — recommendation `rec_b634a57c2a7f40f3`
 
 ## Owner feedback (reject / refine → smarter recipe)
 

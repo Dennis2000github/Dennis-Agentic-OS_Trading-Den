@@ -203,10 +203,14 @@
     // request /api/cosmos/agents/genesis/*.
     if (C.isGenesis && C.isGenesis(id)) return Promise.resolve();
     var base = "/api/cosmos/agents/" + encodeURIComponent(id);
+    var youtubeQuery = base + "/recommendations?division=youtube&limit=60";
+    if (S.state.config.activeYoutubeChannelId) {
+      youtubeQuery += "&channel_id=" + encodeURIComponent(S.state.config.activeYoutubeChannelId);
+    }
     return Promise.all([
       api(base),
       api(base + "/recommendations?division=ads&limit=60"),
-      api(base + "/recommendations?division=youtube&limit=60"),
+      api(youtubeQuery),
       api(base + "/executions?division=ads&limit=12"),
       api(base + "/executions?division=youtube&limit=12")
     ]).then(function (results) {
@@ -586,6 +590,244 @@
       (hasCustom ? option(text, "Custom · " + text, true) : "");
   }
 
+  function stylePresetForTemplate(tpl) {
+    var fallback = {
+      palette: { bgTop: "#101a30", bgBottom: "#050814", primary: "#38bdf8", accent: "#f59e0b", ink: "#060912" },
+      look: tpl && tpl.description ? tpl.description : "Style-driven animated explainer look",
+      camera_moves: ["push_in", "tracking"]
+    };
+    var preset = tpl && tpl.style_preset;
+    if (!preset || typeof preset !== "object") return fallback;
+    return {
+      palette: Object.assign({}, fallback.palette, preset.palette || {}),
+      look: preset.look || fallback.look,
+      camera_moves: preset.camera_moves || fallback.camera_moves
+    };
+  }
+
+  function stylePreviewSvg(tpl) {
+    var p = stylePresetForTemplate(tpl).palette;
+    var id = String((tpl && tpl.id) || "style");
+    var key = id.replace(/^video-/, "").replace(/-video$/, "");
+    var uid = "g" + Math.abs(id.split("").reduce(function (a, ch) { return (a * 31 + ch.charCodeAt(0)) | 0; }, 7));
+    var bg = '<defs><linearGradient id="' + uid + '" x1="0" y1="0" x2="1" y2="1">' +
+      '<stop offset="0" stop-color="' + p.bgTop + '"/><stop offset="1" stop-color="' + p.bgBottom + '"/>' +
+      '</linearGradient><pattern id="' + uid + 'grid" width="28" height="28" patternUnits="userSpaceOnUse">' +
+      '<path d="M28 0H0V28" fill="none" stroke="' + p.primary + '" stroke-opacity=".16" stroke-width="1.2"/>' +
+      '</pattern></defs>';
+    var base = '<rect width="640" height="360" fill="url(#' + uid + ')"/><rect width="640" height="360" fill="url(#' + uid + 'grid)"/>';
+    var motif = "";
+    var line = "stroke-linecap='round' stroke-linejoin='round'";
+    if (key.indexOf("all-answers") !== -1) {
+      motif =
+        '<rect x="70" y="72" width="220" height="170" rx="18" fill="#06172b" fill-opacity=".76" stroke="#e5555b" stroke-width="4"/>' +
+        '<rect x="350" y="72" width="220" height="170" rx="18" fill="#06172b" fill-opacity=".76" stroke="#5eead4" stroke-width="4"/>' +
+        '<circle cx="180" cy="150" r="42" fill="none" stroke="#e5555b" stroke-width="6"/><path d="M158 150l16 16 31-38" fill="none" stroke="#e5555b" stroke-width="7" ' + line + '/>' +
+        '<circle cx="460" cy="150" r="42" fill="none" stroke="#5eead4" stroke-width="6"/><path d="M438 151l15 15 31-35" fill="none" stroke="#5eead4" stroke-width="7" ' + line + '/>' +
+        '<path d="M292 157h56" stroke="' + p.accent + '" stroke-width="8" ' + line + '/><path d="M334 140l18 17-18 17" fill="none" stroke="' + p.accent + '" stroke-width="8" ' + line + '/>' +
+        '<text x="180" y="224" text-anchor="middle" font-family="monospace" font-size="24" fill="#f8fafc">17 / 17</text>' +
+        '<text x="460" y="224" text-anchor="middle" font-family="monospace" font-size="24" fill="#f8fafc">19 / 17</text>';
+    } else if (key.indexOf("zack") !== -1) {
+      motif =
+        '<path d="M320 70l145 78-145 82-145-82z" fill="' + p.primary + '" fill-opacity=".28" stroke="#172033" stroke-width="5"/>' +
+        '<path d="M175 148v92l145 80v-90z" fill="' + p.accent + '" fill-opacity=".32" stroke="#172033" stroke-width="5"/>' +
+        '<path d="M465 148v92l-145 80v-90z" fill="' + p.primary + '" fill-opacity=".38" stroke="#172033" stroke-width="5"/>' +
+        '<circle cx="320" cy="166" r="34" fill="#fff" stroke="' + p.primary + '" stroke-width="8"/>' +
+        '<path d="M250 82l-28-34M390 82l28-34M320 54V24" stroke="' + p.accent + '" stroke-width="8" ' + line + '/>';
+    } else if (key.indexOf("engineered") !== -1 || key.indexOf("three-d") !== -1) {
+      motif =
+        '<g transform="translate(235 165)"><circle r="78" fill="' + p.primary + '" fill-opacity=".2" stroke="' + p.primary + '" stroke-width="8"/><circle r="28" fill="' + p.primary + '"/>' +
+        Array.from({ length: 12 }).map(function (_, i) { var a = i * Math.PI / 6; return '<path d="M' + (Math.cos(a) * 78) + ' ' + (Math.sin(a) * 78) + 'L' + (Math.cos(a) * 98) + ' ' + (Math.sin(a) * 98) + '" stroke="' + p.primary + '" stroke-width="10" ' + line + '/>'; }).join("") + '</g>' +
+        '<g transform="translate(420 185)"><circle r="105" fill="' + p.accent + '" fill-opacity=".18" stroke="' + p.accent + '" stroke-width="8"/><circle r="34" fill="' + p.accent + '"/></g>' +
+        '<path d="M110 285c120-90 260 70 420-35" fill="none" stroke="' + p.primary + '" stroke-width="7" ' + line + '/><circle cx="170" cy="250" r="10" fill="' + p.accent + '"/><circle cx="330" cy="252" r="10" fill="' + p.accent + '"/><circle cx="485" cy="225" r="10" fill="' + p.accent + '"/>';
+    } else if (key.indexOf("fern") !== -1) {
+      motif =
+        '<rect x="120" y="72" width="400" height="210" rx="8" fill="#e5e7eb" stroke="#c2273d" stroke-width="5"/>' +
+        '<text x="150" y="118" font-family="monospace" font-size="28" font-weight="800" fill="#7f1d1d">CASE FILE</text>' +
+        '<path d="M150 145h310M150 178h250M150 211h285" stroke="#374151" stroke-width="10" stroke-linecap="round"/>' +
+        '<path d="M180 282l140 42 145-42" fill="none" stroke="#c2273d" stroke-width="5"/><circle cx="320" cy="324" r="12" fill="#c2273d"/>' +
+        '<rect x="0" y="286" width="640" height="74" fill="#02040a" fill-opacity=".55"/>';
+    } else if (key.indexOf("pixelate") !== -1) {
+      motif =
+        '<rect x="80" y="190" width="110" height="105" fill="' + p.primary + '" stroke="#0b0e14" stroke-width="5"/><rect x="205" y="145" width="130" height="150" fill="' + p.accent + '" stroke="#0b0e14" stroke-width="5"/><rect x="350" y="175" width="105" height="120" fill="#f4a261" stroke="#0b0e14" stroke-width="5"/>' +
+        '<rect x="235" y="82" width="42" height="42" fill="#d8a06f"/><rect x="226" y="124" width="60" height="70" fill="#e76f51"/><rect x="226" y="194" width="24" height="55" fill="#263449"/><rect x="262" y="194" width="24" height="55" fill="#263449"/>' +
+        '<path d="M475 92l24 48 53 8-38 37 9 53-48-25-48 25 9-53-38-37 53-8z" fill="#facc15" stroke="#111" stroke-width="4"/>';
+    } else if (key.indexOf("rick") !== -1) {
+      motif =
+        '<ellipse cx="250" cy="235" rx="170" ry="72" fill="' + p.primary + '" fill-opacity=".22"/>' +
+        '<circle cx="210" cy="145" r="28" fill="none" stroke="#111827" stroke-width="8"/><path d="M210 173v72M210 195l-55 30M210 195l58-34M210 245l-38 58M210 245l42 58" stroke="#111827" stroke-width="9" ' + line + '/>' +
+        '<rect x="315" y="92" width="220" height="105" rx="24" fill="#fff7ed" stroke="#111827" stroke-width="6"/><path d="M350 195l-20 42 58-42" fill="#fff7ed" stroke="#111827" stroke-width="6"/>' +
+        '<text x="425" y="157" text-anchor="middle" font-family="Arial" font-size="25" font-weight="800" fill="#111">DEADPAN</text>';
+    } else if (key.indexOf("cgp") !== -1) {
+      motif =
+        '<rect x="105" y="62" width="430" height="210" rx="10" fill="#fff" stroke="#1f2937" stroke-width="5"/>' +
+        '<path d="M150 230h340" stroke="#9ca3af" stroke-width="4"/>' +
+        [0, 1, 2, 3, 4].map(function (i) { return '<rect x="' + (165 + i * 62) + '" y="' + (190 - (i % 3) * 34) + '" width="38" height="' + (40 + (i % 3) * 34) + '" fill="' + (i === 3 ? p.accent : p.primary) + '"/>'; }).join("") +
+        '<circle cx="210" cy="300" r="20" fill="none" stroke="#1f2937" stroke-width="7"/><path d="M210 320v45M210 338l-38 22M210 338l38 22M210 365l-25 35M210 365l25 35" stroke="#1f2937" stroke-width="7" ' + line + '/>';
+    } else if (key.indexOf("minutephysics") !== -1) {
+      motif =
+        '<rect x="0" y="0" width="640" height="360" fill="#faf8f2"/>' +
+        '<path d="M210 170c0-70 110-70 110 0s-110 70-110 0z" fill="none" stroke="#2b6cb0" stroke-width="7"/>' +
+        '<path d="M320 170c70-55 145-20 150 45" fill="none" stroke="#dd6b20" stroke-width="7" ' + line + '/><path d="M455 205l22 18-28 8" fill="none" stroke="#dd6b20" stroke-width="7" ' + line + '/>' +
+        '<path d="M120 275c90-35 180 35 285-5" fill="none" stroke="#2b6cb0" stroke-width="6" ' + line + '/>' +
+        '<text x="320" y="105" text-anchor="middle" font-family="Comic Sans MS, cursive" font-size="34" font-weight="700" fill="#1a1a1a">why?</text>';
+    } else if (key.indexOf("paint") !== -1) {
+      motif =
+        '<rect x="58" y="52" width="524" height="250" fill="#fff" stroke="#111" stroke-width="8"/>' +
+        '<circle cx="235" cy="155" r="58" fill="#fde68a" stroke="#111" stroke-width="6"/><circle cx="215" cy="145" r="7" fill="#111"/><circle cx="255" cy="145" r="7" fill="#111"/><path d="M214 174q21 22 43 0" fill="none" stroke="#111" stroke-width="6"/>' +
+        '<path d="M235 213v55M235 235l-48 28M235 235l48 28M235 268l-32 35M235 268l32 35" stroke="#111" stroke-width="8" ' + line + '/>' +
+        '<circle cx="430" cy="145" r="58" fill="#ef4444" stroke="#111" stroke-width="6"/><text x="430" y="168" text-anchor="middle" font-family="Arial" font-size="72" font-weight="900" fill="#fff">3</text>' +
+        '<rect x="350" y="230" width="160" height="42" rx="8" fill="#facc15" stroke="#111" stroke-width="4"/>';
+    } else if (key.indexOf("vox") !== -1) {
+      motif =
+        '<rect x="82" y="82" width="210" height="150" rx="8" fill="#fffdf5" stroke="#29506d" stroke-opacity=".45" stroke-width="4"/><path d="M105 195c45-80 95 55 160-70" fill="none" stroke="' + p.primary + '" stroke-width="12"/>' +
+        '<rect x="348" y="82" width="210" height="150" rx="8" fill="#fffdf5" stroke="#29506d" stroke-opacity=".45" stroke-width="4"/>' +
+        [0, 1, 2, 3].map(function (i) { return '<rect x="375" y="' + (110 + i * 28) + '" width="' + (70 + i * 28) + '" height="13" rx="6" fill="' + (i === 1 ? "#e6b93f" : "#29506d") + '" fill-opacity=".55"/>'; }).join("") +
+        '<rect x="170" y="260" width="300" height="34" fill="#facc15" fill-opacity=".75"/><text x="320" y="286" text-anchor="middle" font-family="Arial" font-size="25" font-weight="900" fill="#1a1a1a">THE EXPLAINER</text>';
+    } else if (key.indexOf("zelva") !== -1) {
+      motif =
+        '<path d="M0 230c90-55 150 35 240-10s170-55 400 5v135H0z" fill="#263257"/><path d="M0 270c130-45 220 35 340 0s210-25 300 10v80H0z" fill="#111827"/>' +
+        '<circle cx="492" cy="92" r="38" fill="#f4e4bc"/><path d="M285 170v95M285 200l-55 45M285 200l58 38M285 265l-38 62M285 265l42 62" stroke="#07060b" stroke-width="10" ' + line + '/>';
+    } else if (key.indexOf("mythic") !== -1) {
+      motif =
+        '<rect x="105" y="55" width="430" height="250" rx="18" fill="#f0c75e" fill-opacity=".16" stroke="#f0c75e" stroke-width="6"/>' +
+        '<circle cx="320" cy="145" r="38" fill="#120804"/><path d="M320 183v82M320 205l-82 42M320 205l86 34M320 265l-55 55M320 265l62 48" stroke="#120804" stroke-width="17" ' + line + '/>' +
+        '<path d="M250 247L180 330M390 239l75 91" stroke="#f0c75e" stroke-opacity=".45" stroke-width="5"/>';
+    } else if (key.indexOf("guldies") !== -1) {
+      motif =
+        '<rect x="0" y="255" width="640" height="105" fill="#a58f7d" fill-opacity=".45"/>' +
+        '<path d="M170 245c-55-10-70-95-15-125 55-30 125 10 115 70-8 50-55 65-100 55z" fill="#e2725b" stroke="#3f2f25" stroke-opacity=".25" stroke-width="5"/>' +
+        '<path d="M360 250c-45-20-45-90 5-110 55-22 110 25 92 75-15 42-55 50-97 35z" fill="#7fb069" stroke="#3f2f25" stroke-opacity=".25" stroke-width="5"/>' +
+        '<path d="M285 170c-25-12-20-55 10-62 35-8 58 25 42 50-12 20-32 20-52 12z" fill="#d8c7b8" stroke="#3f2f25" stroke-opacity=".2" stroke-width="4"/>';
+    } else if (key.indexOf("aimkid") !== -1) {
+      motif =
+        '<ellipse cx="320" cy="180" rx="210" ry="115" fill="none" stroke="#7c4dff" stroke-opacity=".22" stroke-width="8"/><ellipse cx="320" cy="180" rx="145" ry="75" fill="none" stroke="#ff5c8a" stroke-opacity=".22" stroke-width="8"/>' +
+        '<path d="M270 185c-90-10-120-95-55-125M370 185c95-5 135-90 70-125" fill="none" stroke="#241430" stroke-width="18" ' + line + '/>' +
+        '<circle cx="320" cy="165" r="62" fill="#7c4dff"/><circle cx="298" cy="150" r="13" fill="#fff"/><circle cx="342" cy="150" r="13" fill="#fff"/><circle cx="302" cy="153" r="5" fill="#111"/><circle cx="346" cy="153" r="5" fill="#111"/>' +
+        '<path d="M292 185q28 28 58 0" fill="none" stroke="#fff" stroke-width="8" ' + line + '/>' +
+        '<path d="M120 90l12 25 28 4-20 20 5 28-25-13-25 13 5-28-20-20 28-4z" fill="#ffd166"/>';
+    } else if (key.indexOf("ghibli") !== -1) {
+      motif =
+        '<rect x="170" y="55" width="300" height="145" rx="18" fill="#9fb8c8" fill-opacity=".35" stroke="#6b8f71" stroke-width="7"/>' +
+        [0, 1, 2, 3, 4, 5].map(function (i) { return '<path d="M' + (205 + i * 45) + ' 75l-18 55" stroke="#eaf6ff" stroke-opacity=".55" stroke-width="4" ' + line + '/>'; }).join("") +
+        '<rect x="210" y="235" width="220" height="70" rx="28" fill="#5b6470" stroke="#2b2118" stroke-width="6"/><rect x="195" y="220" width="250" height="28" rx="12" fill="#3f4854"/>' +
+        '<path d="M260 215c-35-45 35-65 0-110M320 215c-35-55 40-75 5-130M380 215c-30-42 30-62 0-100" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="10" ' + line + '/>';
+    } else {
+      motif =
+        '<circle cx="320" cy="170" r="82" fill="' + p.primary + '" fill-opacity=".24" stroke="' + p.primary + '" stroke-width="7"/>' +
+        '<path d="M320 70v200M220 170h200" stroke="' + p.accent + '" stroke-width="7" ' + line + '/>' +
+        '<circle cx="320" cy="170" r="28" fill="' + p.accent + '"/><path d="M150 285h340" stroke="' + p.primary + '" stroke-width="8" ' + line + '/>';
+    }
+    var dots = [p.bgTop, p.primary, p.accent, p.ink].map(function (c, i) {
+      return '<circle cx="' + (250 + i * 34) + '" cy="326" r="10" fill="' + c + '" stroke="#fff" stroke-opacity=".5" stroke-width="2"/>';
+    }).join("");
+    return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360" role="img" aria-label="' + attr(tpl.video_style || tpl.name || id) + '">' +
+      bg + base + motif + dots + "</svg>"
+    );
+  }
+
+  function styleGridSelection(context) {
+    if (context === "global") return C.activeTemplateId(S.state, "youtube");
+    if (context === "draft") {
+      var draftSelect = document.querySelector("[data-draft-style]");
+      return draftSelect ? draftSelect.value : C.activeTemplateId(S.state, "youtube");
+    }
+    if (context.indexOf("rec:") === 0) {
+      var id = context.slice(4);
+      var card = findRecommendation(id);
+      return card ? C.recommendationStyleId(S.state, card) : C.activeTemplateId(S.state, "youtube");
+    }
+    return C.activeTemplateId(S.state, "youtube");
+  }
+
+  function applyStyleGridSelection(context, styleId) {
+    if (!styleId) return;
+    if (context === "global") return setActiveTemplate("youtube", styleId);
+    if (context === "draft") {
+      var select = document.querySelector("[data-draft-style]");
+      if (select) {
+        select.value = styleId;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      return Promise.resolve();
+    }
+    if (context.indexOf("rec:") === 0) return setRecommendationStyle(context.slice(4), styleId);
+    return Promise.resolve();
+  }
+
+  function openStyleGridPicker(context) {
+    var templates = C.templatesFor(S.state, "youtube").filter(function (tpl) { return tpl && tpl.id; });
+    if (!templates.length) {
+      toast("No video styles are available yet.", "warn");
+      return;
+    }
+    var chosen = styleGridSelection(context);
+    var overlay = document.createElement("div");
+    overlay.className = "cosmos-style-overlay";
+    overlay.innerHTML =
+      '<section class="cosmos-style-modal" role="dialog" aria-modal="true" aria-label="Video style visual grid">' +
+      '  <header class="cosmos-style-modal-head"><div><h3>Video style library</h3><p>Each tile is a deterministic style frame built from the selected skill’s palette, motifs and camera language.</p></div>' +
+      '    <button type="button" class="cosmos-btn is-icon cosmos-style-close" aria-label="Close style grid"><i data-lucide="x"></i></button></header>' +
+      '  <div class="cosmos-style-grid">' + templates.map(function (tpl) {
+        var selected = tpl.id === chosen;
+        var preset = stylePresetForTemplate(tpl);
+        var label = tpl.video_style || tpl.name || tpl.id;
+        var description = tpl.description || preset.look || "";
+        return '<button type="button" class="cosmos-style-card' + (selected ? " is-selected" : "") + '" data-style-id="' + attr(tpl.id) + '" aria-pressed="' + selected + '">' +
+          '<span class="cosmos-style-preview"><img src="' + stylePreviewSvg(tpl) + '" alt="' + attr(label) + ' style preview" loading="lazy"></span>' +
+          '<span class="cosmos-style-card-body"><b>' + esc(label) + '</b><small>' + esc(description.length > 150 ? description.slice(0, 149) + "…" : description) + '</small>' +
+          '<span class="cosmos-style-card-meta">' + esc((preset.camera_moves || []).slice(0, 3).join(" · ")) + '</span></span>' +
+          '<span class="cosmos-style-check"><i data-lucide="check"></i></span>' +
+        "</button>";
+      }).join("") + "</div>" +
+      '  <footer class="cosmos-style-modal-foot"><span class="cosmos-style-selected-name">Selected: <b data-style-selected-name></b></span>' +
+      '    <div><button type="button" class="cosmos-btn is-ghost cosmos-style-cancel">Cancel</button>' +
+      '    <button type="button" class="cosmos-btn is-primary cosmos-style-apply">Use this style</button></div></footer>' +
+      "</section>";
+    document.body.appendChild(overlay);
+    if (window.lucide && window.lucide.createIcons) window.lucide.createIcons();
+    function selectedTemplate() {
+      return templates.filter(function (tpl) { return tpl.id === chosen; })[0] || templates[0];
+    }
+    function syncSelectedName() {
+      var tpl = selectedTemplate();
+      var name = overlay.querySelector("[data-style-selected-name]");
+      if (name && tpl) name.textContent = tpl.video_style || tpl.name || tpl.id;
+    }
+    function close() {
+      document.removeEventListener("keydown", onKey, true);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    }
+    function onKey(event) {
+      if (event.key === "Escape") { event.stopPropagation(); close(); }
+    }
+    syncSelectedName();
+    overlay.addEventListener("click", function (event) {
+      if (event.target === overlay) return close();
+      if (event.target.closest(".cosmos-style-close") || event.target.closest(".cosmos-style-cancel")) return close();
+      var card = event.target.closest(".cosmos-style-card");
+      if (card) {
+        chosen = card.getAttribute("data-style-id");
+        overlay.querySelectorAll(".cosmos-style-card").forEach(function (el) {
+          var on = el.getAttribute("data-style-id") === chosen;
+          el.classList.toggle("is-selected", on);
+          el.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+        syncSelectedName();
+        return;
+      }
+      if (event.target.closest(".cosmos-style-apply")) {
+        var styleId = chosen;
+        close();
+        Promise.resolve(applyStyleGridSelection(context, styleId)).catch(function (err) {
+          toast(err.message || String(err), "warn");
+        });
+      }
+    });
+    document.addEventListener("keydown", onKey, true);
+  }
+
   function recommendationCard(item, division, cardIndex) {
     if (division === "ads") return adsCandidateCard(item); // compact product card
     // YouTube topic card — the SAME minimal anatomy as the Ads cards so the
@@ -623,7 +865,8 @@
         (payload.suggested_format ? "<span>" + esc(payload.suggested_format) + "</span>" : "") + "</div>",
       '  <label class="cosmos-field cosmos-topic-style"><span>Video Style</span>' +
         '<select data-cosmos-rec-style="' + attr(item.id) + '" aria-label="Video style for ' + attr(item.title || "recommended topic") + '">' +
-        styleOptions + "</select></label>",
+        styleOptions + "</select>" +
+        '<button type="button" class="cosmos-style-grid-icon" data-cosmos-style-grid="rec:' + attr(item.id) + '" title="Open visual style grid" aria-label="Open visual style grid for ' + attr(item.title || "topic") + '"><i data-lucide="layout-grid"></i></button></label>',
       '  <label class="cosmos-field cosmos-topic-style"><span>Duration</span>' +
         '<select data-cosmos-rec-duration="' + attr(item.id) + '" aria-label="Duration for ' + attr(item.title || "recommended topic") + '">' +
         youtubeDurationOptions(durationPreset) + "</select></label>",
@@ -791,7 +1034,9 @@
             templates.map(function (tpl) {
               var selected = tpl.id === active ? " selected" : "";
               return '<option value="' + attr(tpl.id) + '"' + selected + ">" + esc(tpl.video_style || tpl.name) + "</option>";
-            }).join("") + "</select></label>")
+            }).join("") + "</select>" +
+            '<button type="button" class="cosmos-btn is-ghost cosmos-style-grid-btn" data-cosmos-style-grid="global" title="Preview every video style as a visual grid">' +
+            '<i data-lucide="layout-grid" class="w-3.5 h-3.5"></i> Visual style grid</button></label>')
         : ('<label class="cosmos-field"><span>Video Style</span><input value="' + attr(style || "Not set") + '" readonly></label>');
       return [
         '<section class="cosmos-config">',
@@ -808,6 +1053,10 @@
         "    " + durationControl,
         "    " + aspectControl,
         "    " + thumbControl,
+        "  </div>",
+        '  <div class="cosmos-config-grid">',
+        '    <div class="cosmos-field"><span>Narration voice · provider / model / voice</span>' +
+          '<div id="studio-youtube-voice" class="vp-host"></div></div>',
         "  </div>",
         '  <div class="cosmos-config-grid">',
         '    <button type="button" class="cosmos-btn is-ghost" data-cosmos-profile-new>New profile</button>' +
@@ -1176,6 +1425,20 @@
       var next = info.next_run_iso ? C.formatWhen(info.next_run_iso) : "within 6h";
       statusLine = '<p class="cosmos-autonomy-status">Next run ' + esc(next) + "</p>";
     }
+    var nicheProfile = division === "youtube" ? C.activeEditorialProfile(S.state) : null;
+    var nicheText = nicheProfile && nicheProfile.content_niche ? String(nicheProfile.content_niche) : "";
+    var nicheLabel = nicheText
+      ? (nicheText.length > 58 ? nicheText.slice(0, 57).trim() + "…" : nicheText)
+      : "the selected profile niche";
+    var nicheExplore = !isAutonomous && division === "youtube" ? [
+      '  <div class="cosmos-niche-explore">',
+      '    <button type="button" class="cosmos-btn is-primary cosmos-niche-explore-btn" data-cosmos-niche-explore="youtube"' + disabled +
+        ' title="Generate topic ideas from the active profile’s niche, pillars and audience — no task prompt required.">',
+      '      <i data-lucide="compass" class="w-3.5 h-3.5"></i> Explore ' + esc(nicheLabel),
+      "    </button>",
+      '    <span>Uses the active profile’s niche + content pillars; no prompt needed.</span>',
+      "  </div>"
+    ].join("\n") : "";
     return [
       '<section class="cosmos-autonomy" data-cosmos-autonomy="' + division + '">',
       '  <div class="cosmos-mode-toggle" role="tablist" aria-label="' + esc(capability.label || "Discovery") + ' mode">',
@@ -1197,7 +1460,8 @@
       ].join("\n") : "",
       !isAutonomous ? [
         '  <div class="cosmos-override" data-cosmos-override="' + division + '">',
-        '    <label class="cosmos-field"><span>Task</span><textarea data-cosmos-field="task" rows="3" maxlength="8000" placeholder="' + attr(capability.task_placeholder || "What should this agent do?") + '"' + disabled + ">" + esc(local.task) + "</textarea></label>",
+        nicheExplore,
+        '    <label class="cosmos-field"><span>Task (optional for niche exploration)</span><textarea data-cosmos-field="task" rows="3" maxlength="8000" placeholder="' + attr(capability.task_placeholder || "Describe a custom task, or click Explore profile niche above.") + '"' + disabled + ">" + esc(local.task) + "</textarea></label>",
         '    <details class="cosmos-notes"><summary>Owner-supplied source notes (optional)</summary>',
         '      <textarea data-cosmos-field="notes" rows="3" maxlength="20000" placeholder="Paste only facts, links or measurements you can verify. These are treated as owner-supplied sources."' + disabled + ">" + esc(local.notes) + "</textarea>",
         "    </details>",
@@ -1442,16 +1706,19 @@
     if (S.state.activeAgent === C.GENESIS_ID) {
       // GENESIS owns the host while its tab is active.
       if (window.CosmosGenesis) window.CosmosGenesis.render(host);
+      if (window.DennisVoicePicker && window.DennisVoicePicker.prune) window.DennisVoicePicker.prune();
       return;
     }
     if (S.state.loading && !S.state.initialized) {
       host.innerHTML = '<div class="cosmos-loading"><span class="cosmos-spinner"></span><b>Loading…</b></div>';
+      if (window.DennisVoicePicker && window.DennisVoicePicker.prune) window.DennisVoicePicker.prune();
       icons();
       return;
     }
     var agent = C.agentById(S.state, S.state.activeAgent);
     if (!agent) {
       host.innerHTML = '<div class="cosmos-empty"><b>Agent unavailable</b><p>Refresh to reload the COSMOS registry.</p></div>';
+      if (window.DennisVoicePicker && window.DennisVoicePicker.prune) window.DennisVoicePicker.prune();
       icons();
       return;
     }
@@ -1464,6 +1731,16 @@
     applyCategoryFilter();
     // The Ads division Product Craft block loads its own shared data.
     if (window.CosmosAdsCraft) window.CosmosAdsCraft.refresh();
+    // Mount the shared TTS provider → model → voice picker into the YouTube
+    // configuration after the DOM rebuild (the slot element is recreated
+    // every render; voicePicker prunes the previous portaled panel).
+    if (window.DennisVoicePicker) {
+      if (window.DennisVoicePicker.prune) window.DennisVoicePicker.prune();
+      var voiceSlot = $("studio-youtube-voice");
+      if (voiceSlot) {
+        window.DennisVoicePicker.mount(voiceSlot, { scope: "youtube", placement: "down" });
+      }
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -2115,7 +2392,8 @@
     }, 1000);
   }
 
-  function execute(division) {
+  function execute(division, options) {
+    options = options || {};
     var agentId = S.state.activeAgent;
     var local = C.divisionState(S.state, agentId, division);
     if (local.busy) return;
@@ -2123,7 +2401,12 @@
     C.setBusy(S.state, agentId, division, true);
     render();
     startRunTimer();
-    var body = { division: division, task: local.task, source_notes: local.notes };
+    var body = {
+      division: division,
+      task: options.exploreNiche ? "" : local.task,
+      source_notes: local.notes,
+      explore_niche: !!options.exploreNiche
+    };
     if (division === "youtube" && S.state.config.activeYoutubeChannelId) {
       body.channel_id = S.state.config.activeYoutubeChannelId;
     }
@@ -2327,8 +2610,12 @@
     if (cardDuration.min) longformMin = Number(cardDuration.min);
     if (cardDuration.sec) shortsSec = Number(cardDuration.sec);
     var preferred = pub.preferred_format === "shorts" ? "shorts" : "longform";
-    var aspectRatio = ["16:9", "9:16", "1:1", "4:5"].indexOf(pub.aspect_ratio) !== -1
-      ? pub.aspect_ratio : (preferred === "shorts" ? "9:16" : "16:9");
+    var profileAspect = ["16:9", "9:16", "1:1", "4:5"].indexOf(pub.aspect_ratio) !== -1
+      ? pub.aspect_ratio : "16:9";
+    // The format picker makes the canvas relationship explicit. A Short must
+    // open as 9:16 even when the channel's long-form default is 16:9.
+    var longformAspect = profileAspect === "9:16" ? "16:9" : profileAspect;
+    var aspectRatio = preferred === "shorts" ? "9:16" : longformAspect;
     var thumbMode = pub.thumbnail_mode || "strategist_style";
     var body = [
       '<p class="cosmos-modal-note">Choose how <b>' + esc(card.title || "this topic") + '</b> should ship to GENESIS. Thumbnail uses <b>youtube-thumbnail-strategist</b> synced to <b>' + esc(styleName) + '</b>.</p>',
@@ -2360,7 +2647,8 @@
           return '<option value="' + attr(ratio) + '"' + (aspectRatio === ratio ? " selected" : "") + ">" + esc(ratio) + "</option>";
         }).join("") +
         "</select></label>",
-      '<label class="cosmos-field"><span>Video Style for this topic</span><select data-draft-style>' + styleOptions + "</select></label>"
+      '<label class="cosmos-field"><span>Video Style for this topic</span><select data-draft-style>' + styleOptions + "</select>" +
+      '<button type="button" class="cosmos-btn is-ghost cosmos-style-grid-btn" data-cosmos-style-grid="draft" title="Preview and choose a style visually"><i data-lucide="layout-grid" class="w-3.5 h-3.5"></i> Visual grid</button></label>'
     ].join("\n");
     openModal("Draft to GENESIS", body, "Draft & Render", function () {
       var host = $("cosmos-modal-body");
@@ -2379,6 +2667,18 @@
         style_skill_id: styleEl ? styleEl.value : cardStyleId
       });
     });
+    var draftModalBody = $("cosmos-modal-body");
+    if (draftModalBody) {
+      var formatPicker = draftModalBody.querySelector("[data-draft-format-picker]");
+      var aspectSelect = draftModalBody.querySelector("[data-draft-aspect]");
+      if (formatPicker && aspectSelect) {
+        formatPicker.addEventListener("change", function () {
+          var selected = draftModalBody.querySelector('input[name="cosmos-draft-format"]:checked');
+          var format = selected ? selected.value : "longform";
+          aspectSelect.value = format === "shorts" ? "9:16" : longformAspect;
+        });
+      }
+    }
   }
 
   function startTopupPoll() {
@@ -2605,10 +2905,13 @@
   function setActiveChannel(channelId) {
     api("/api/cosmos/config/active", {
       method: "POST", body: { channel_id: channelId }
-    }).then(function () {
-      S.state.config.activeYoutubeChannelId = channelId;
-      toast("Active channel updated.");
-      render();
+    }).then(function (data) {
+      S.state.config.activeYoutubeChannelId =
+        (data && data.active_youtube_channel_id) || channelId;
+      toast("Active editorial profile updated — recommendations synchronized.");
+      // Recommendations are profile-scoped: reload the board for the new
+      // profile instead of leaving the previous profile's cards on screen.
+      return reloadCurrentAgent();
     }).catch(function (err) {
       S.state.error = err.message || String(err);
       render();
@@ -2723,6 +3026,8 @@
         }
         var run = button.getAttribute("data-cosmos-run");
         if (run) return execute(run);
+        var nicheExplore = button.getAttribute("data-cosmos-niche-explore");
+        if (nicheExplore) return execute(nicheExplore, { exploreNiche: true });
         var catSearch = button.getAttribute("data-cosmos-cat-search");
         if (catSearch) return searchCategory(catSearch);
         var edit = button.getAttribute("data-cosmos-edit-template");
@@ -2802,6 +3107,16 @@
         if (S.llmOpenMenu) closeLLMMenus();
         closeModal();
       }
+    });
+
+    // Visual style grid is available from the global config, draft modal and
+    // every recommendation card. Delegation keeps dynamically rebuilt cards
+    // wired without re-binding each control.
+    document.addEventListener("click", function (event) {
+      var button = event.target.closest ? event.target.closest("[data-cosmos-style-grid]") : null;
+      if (!button) return;
+      event.preventDefault();
+      openStyleGridPicker(button.getAttribute("data-cosmos-style-grid") || "global");
     });
 
     // Click outside an open division dropdown closes it.

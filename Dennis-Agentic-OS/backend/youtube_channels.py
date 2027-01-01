@@ -204,7 +204,7 @@ def ensure_seed():
 
 
 def _converge_active_pointers(channel_id):
-    """Sync the three config locations that track the active YouTube channel.
+    """Sync the config locations that track the active YouTube channel.
 
     Writes the canonical channel id into:
       - data/cosmos/config.json  (active_youtube_channel_id)
@@ -212,14 +212,18 @@ def _converge_active_pointers(channel_id):
     This prevents the drift where one store points at a dead profile while
     the other has the living one.
     """
-    import json as _json
-    # 1) cosmos config
+    # 1) cosmos config (through the canonical config path/lock helpers so
+    #    test isolation and COSMOS_DIR redirection are respected).
     try:
-        with open("data/cosmos/config.json") as _f:
-            cfg = _json.load(_f)
-        cfg.setdefault("settings", {}).setdefault("active_youtube_channel_id", channel_id)
-        with open("data/cosmos/config.json", "w") as _f:
-            _json.dump(cfg, _f, indent=2)
+        from . import cosmos_config
+
+        with cosmos_config.common.acquire():
+            cfg = cosmos_config._load_config()
+            if cfg.get("active_youtube_channel_id") != channel_id:
+                cfg["active_youtube_channel_id"] = channel_id
+                cfg["updated_at"] = cosmos_config.common.now()
+                cfg["updated_iso"] = cosmos_config.common.iso()
+                cosmos_config.common.write_json(cosmos_config.common.CONFIG_FILE, cfg)
     except Exception:
         pass
     # 2) studio workspace settings

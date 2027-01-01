@@ -720,6 +720,7 @@ class DennisOSHandler(http.server.SimpleHTTPRequestHandler):
                 # js/tts.js sends `voice` / `format`; the long forms are the
                 # canonical names — accept both aliases.
                 voice_id=body.get("voice_id") or body.get("voice"),
+                model_id=body.get("model_id") or body.get("model"),
                 speed=body.get("speed"),
                 lang=body.get("lang"),
                 response_format=body.get("response_format") or body.get("format"),

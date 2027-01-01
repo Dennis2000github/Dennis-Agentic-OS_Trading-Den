@@ -138,13 +138,14 @@ def get_execution(execution_id):
     raise common.CosmosError("execution_not_found", "Execution not found.", 404)
 
 
-def recent_execution_context(agent_id, division, limit=4):
+def recent_execution_context(agent_id, division, limit=4, channel_id=None):
     with common.acquire():
         items = _load_executions()
     rows = [
         item for item in items
         if item.get("agent_id") == agent_id and item.get("division") == division
         and item.get("status") == "succeeded"
+        and _matches_recommendation_channel(item, channel_id)
     ]
     rows.sort(key=lambda item: item.get("started_at") or 0, reverse=True)
     context = []
@@ -184,15 +185,50 @@ def recommendation_key(division, payload):
     return "|".join(part for part in parts if part)
 
 
-def find_active_recommendation(dedupe_key):
+def recommendation_channel_id(item):
+    """The editorial profile a recommendation belongs to.
+
+    New records store ``channel_id`` directly; older YouTube records carry it
+    in the execution snapshot (``channel_id`` or ``channel.id``). Ads records
+    return None because they are template-scoped, not profile-scoped.
+    """
+    if not isinstance(item, dict) or item.get("division") != "youtube":
+        return None
+    direct = item.get("channel_id")
+    if direct:
+        return direct
+    snapshot = item.get("config_snapshot") or {}
+    if not isinstance(snapshot, dict):
+        return None
+    snapshot_id = snapshot.get("channel_id")
+    if snapshot_id:
+        return snapshot_id
+    channel = snapshot.get("channel")
+    if isinstance(channel, dict) and channel.get("id"):
+        return channel.get("id")
+    return None
+
+
+def _matches_recommendation_channel(item, channel_id):
+    if not channel_id:
+        return True
+    if item.get("division") != "youtube":
+        return True
+    return recommendation_channel_id(item) == channel_id
+
+
+def find_active_recommendation(dedupe_key, channel_id=None):
     """A proposed/drafted card with the same key blocks duplicates."""
     if not dedupe_key:
         return None
     with common.acquire():
         items = _load_recommendations()
     for item in items:
-        if item.get("dedupe_key") == dedupe_key and item.get("status") in ("proposed", "drafted"):
-            return copy.deepcopy(item)
+        if item.get("dedupe_key") != dedupe_key or item.get("status") not in ("proposed", "drafted"):
+            continue
+        if not _matches_recommendation_channel(item, channel_id):
+            continue
+        return copy.deepcopy(item)
     return None
 
 
@@ -225,6 +261,13 @@ def create_recommendation(agent_id, division, execution_id, capability, template
         # Every recommended topic owns its duration too: discovery starts it
         # at the active global Duration captured in the snapshot.
         target_duration_min, target_duration_sec = _snapshot_youtube_durations(config_snapshot)
+    channel_id = None
+    if division == "youtube":
+        snapshot = config_snapshot or {}
+        channel = snapshot.get("channel")
+        channel_id = snapshot.get("channel_id") or (
+            channel.get("id") if isinstance(channel, dict) else None
+        )
     record = {
         "id": common.new_id("rec_"),
         "agent_id": agent_id,
@@ -232,6 +275,7 @@ def create_recommendation(agent_id, division, execution_id, capability, template
         "execution_id": execution_id,
         "capability": capability,
         "template_id": template_id,
+        "channel_id": channel_id or None,
         "style_skill_id": style_skill_id or None,
         "target_duration_min": int(target_duration_min) if target_duration_min else None,
         "target_duration_sec": int(target_duration_sec) if target_duration_sec else None,
@@ -264,7 +308,7 @@ def create_recommendation(agent_id, division, execution_id, capability, template
     return copy.deepcopy(record)
 
 
-def list_recommendations(agent_id=None, division=None, status=None, limit=100):
+def list_recommendations(agent_id=None, division=None, status=None, limit=100, channel_id=None):
     with common.acquire():
         items = _load_recommendations()
     if agent_id:
@@ -273,6 +317,8 @@ def list_recommendations(agent_id=None, division=None, status=None, limit=100):
         items = [item for item in items if item.get("division") == division]
     if status:
         items = [item for item in items if item.get("status") == status]
+    if channel_id:
+        items = [item for item in items if _matches_recommendation_channel(item, channel_id)]
     items.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
     try:
         requested = int(limit or 100)
@@ -295,13 +341,15 @@ def counts_for(items):
     return result
 
 
-def recommendation_counts(agent_id=None, division=None):
+def recommendation_counts(agent_id=None, division=None, channel_id=None):
     with common.acquire():
         items = _load_recommendations()
     if agent_id:
         items = [item for item in items if item.get("agent_id") == agent_id]
     if division:
         items = [item for item in items if item.get("division") == division]
+    if channel_id:
+        items = [item for item in items if _matches_recommendation_channel(item, channel_id)]
     return counts_for(items)
 
 
@@ -338,7 +386,7 @@ def set_recommendation_style(recommendation_id, style_skill_id, style_label=None
 
 
 def sync_recommendation_styles(division, style_skill_id, style_label=None,
-                               statuses=("proposed",)):
+                               statuses=("proposed",), channel_id=None):
     """Apply the global video style to every active recommendation in a division.
 
     Called when the owner switches the global Video Style config so all live
@@ -353,6 +401,8 @@ def sync_recommendation_styles(division, style_skill_id, style_label=None,
         items = _load_recommendations()
         for item in items:
             if item.get("division") != division:
+                continue
+            if not _matches_recommendation_channel(item, channel_id):
                 continue
             if item.get("archived"):
                 continue
@@ -393,7 +443,7 @@ def set_recommendation_duration(recommendation_id, duration_min=None, duration_s
 
 
 def sync_recommendation_durations(division, duration_min=None, duration_sec=None,
-                                  statuses=("proposed",)):
+                                  statuses=("proposed",), channel_id=None):
     """Apply the global Duration config to every active recommendation in a
     division. Called when the owner switches the global Duration so all live
     recommended topics stay synchronized; drafted/rejected/archived records
@@ -410,6 +460,8 @@ def sync_recommendation_durations(division, duration_min=None, duration_sec=None
         items = _load_recommendations()
         for item in items:
             if item.get("division") != division:
+                continue
+            if not _matches_recommendation_channel(item, channel_id):
                 continue
             if item.get("archived"):
                 continue
@@ -497,13 +549,14 @@ def mark_refined(recommendation_id, new_recommendation_id):
     return _update(recommendation_id, mutate)
 
 
-def enforce_proposed_cap(agent_id, division, cap=5):
+def enforce_proposed_cap(agent_id, division, cap=5, channel_id=None):
     """Keep a division's proposal board at ``cap`` cards.
 
     Autonomous discovery is expected to maintain a full five-card board. When
     a run pushes the number of live proposals past the cap, the oldest extra
     proposals are archived out of the board (kept in history with an explicit
-    note, never deleted).
+    note, never deleted). YouTube boards are capped per active editorial
+    profile so one profile's proposals never evict another's.
     """
     if cap < 1:
         return []
@@ -513,7 +566,8 @@ def enforce_proposed_cap(agent_id, division, cap=5):
                 if item.get("agent_id") == agent_id
                 and item.get("division") == division
                 and item.get("status") == "proposed"
-                and not item.get("archived")]
+                and not item.get("archived")
+                and _matches_recommendation_channel(item, channel_id)]
         live.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
         overflow = {item["id"] for item in live[cap:]}
         if not overflow:
@@ -561,14 +615,16 @@ def set_affiliate_validation(recommendation_id, payload):
 # ---------------------------------------------------------------------------
 # Overview scoping
 # ---------------------------------------------------------------------------
-def agent_activity(agent_id, limit=8):
+def agent_activity(agent_id, limit=8, channel_id=None):
     """Dashboard activity feed for one agent only (both divisions)."""
     with common.acquire():
         executions = _load_executions()
         recommendations = _load_recommendations()
     rows = [item for item in executions if item.get("agent_id") == agent_id]
     rows.sort(key=lambda item: item.get("started_at") or 0, reverse=True)
-    recs = [item for item in recommendations if item.get("agent_id") == agent_id]
+    recs = [item for item in recommendations
+            if item.get("agent_id") == agent_id
+            and _matches_recommendation_channel(item, channel_id)]
     return {
         "executions": [
             {

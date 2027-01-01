@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from backend import ads_backlog  # noqa: E402
 from backend import cosmos_backlog  # noqa: E402
 from backend import cosmos_common as common  # noqa: E402
+from backend import cosmos_feedback  # noqa: E402
 from backend import cosmos_store as store  # noqa: E402
 from backend import youtube_topics  # noqa: E402
 
@@ -45,6 +46,7 @@ class BacklogRoutingTests(unittest.TestCase):
             mock.patch.object(common, "RECOMMENDATIONS_FILE", os.path.join(self.dir, "recommendations.json")),
             mock.patch.object(common, "EXECUTIONS_FILE", os.path.join(self.dir, "executions.json")),
             mock.patch.object(common, "ADS_BACKLOG_FILE", os.path.join(self.dir, "backlog.json")),
+            mock.patch.object(cosmos_feedback, "FEEDBACK_FILE", os.path.join(self.dir, "feedback.json")),
             mock.patch.object(cosmos_backlog.youtube_channels, "get_channel", return_value={"id": "ytch_test"}),
             mock.patch.object(cosmos_backlog.youtube_channels, "active_channel", return_value={"id": "ytch_test"}),
         ]

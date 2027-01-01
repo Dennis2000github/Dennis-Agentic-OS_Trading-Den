@@ -341,11 +341,86 @@ def _find_stage(run, stage_id):
     return None
 
 
+def _target_duration_seconds(run):
+    """Return the requested runtime in seconds when the run carries one."""
+    run = run if isinstance(run, dict) else {}
+    fmt = str(run.get("target_format") or "").strip().lower()
+    if fmt == "shorts":
+        try:
+            return max(5, min(180, int(run.get("target_duration_sec") or 0))) or None
+        except (TypeError, ValueError):
+            return None
+    if fmt == "longform":
+        try:
+            minutes = float(run.get("target_duration_min") or 0)
+        except (TypeError, ValueError):
+            minutes = 0
+        if minutes > 0:
+            return max(30, min(7200, int(round(minutes * 60))))
+    # Back-compat for callers that only supplied seconds.
+    try:
+        seconds = int(run.get("target_duration_sec") or 0)
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds > 0:
+        return max(5, min(7200, seconds))
+
+    # Runs created before explicit duration fields still carry the target in
+    # the brief/title (for example "15-second YouTube Short"). Infer it so the
+    # validator does not apply a long-form word floor to a 15s script.
+    text = "\n".join([str(run.get("title") or ""), str(run.get("brief") or "")])
+    lowered = text.lower()
+    if str(run.get("mode") or "").lower() == "youtube" and "short" in lowered:
+        candidates = []
+        for value in re.findall(r"(\d+)\s*(?:-|\s)?seconds?\b", text, flags=re.IGNORECASE):
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 5 <= number <= 180:
+                candidates.append(number)
+        if candidates:
+            return float(max(candidates))
+    minute_candidates = []
+    for value in re.findall(r"(\d+)\s*(?:-|\s)?minutes?\b", text, flags=re.IGNORECASE):
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= number <= 120:
+            minute_candidates.append(number)
+    if minute_candidates:
+        return float(max(minute_candidates) * 60)
+    return None
+
+
+def _effective_stage(stage, run=None):
+    """Apply runtime-aware contract limits without weakening longform checks."""
+    contract = dict(stage or {})
+    if contract.get("id") == "narrative_draft" and isinstance(run, dict):
+        seconds = _target_duration_seconds(run)
+        target_format = str(run.get("target_format") or "").lower()
+        brief_text = " ".join([str(run.get("title") or ""), str(run.get("brief") or "")]).lower()
+        is_short = target_format == "shorts" or (
+            str(run.get("mode") or "").lower() == "youtube"
+            and "short" in brief_text
+            and bool(seconds and seconds <= 180)
+        )
+        if seconds and is_short:
+            # A Short's spoken narration is ~2.5 words/sec. The artifact also
+            # contains headings, on-screen text and the fact table, so add a
+            # fixed structural allowance while keeping the old 160-word floor
+            # for 60s+ Shorts and all long-form runs.
+            contract["min_words"] = max(70, min(160, int(round(seconds * 2.0)) + 55))
+    return contract
+
+
 def _validate_artifact(stage, text):
     """Deterministic artifact validation for one SCRIBE stage."""
     raw = "" if text is None else str(text)
     stripped = raw.strip()
     words = len(re.findall(r"[A-Za-z0-9][A-Za-z0-9'’_-]*", stripped))
+    min_words = int(stage.get("min_words") or 1)
     checks = [
         {
             "name": "non_empty",
@@ -354,8 +429,8 @@ def _validate_artifact(stage, text):
         },
         {
             "name": "min_words",
-            "ok": words >= int(stage.get("min_words") or 1),
-            "detail": "%d words (minimum %d)" % (words, int(stage.get("min_words") or 1)),
+            "ok": words >= min_words,
+            "detail": "%d words (minimum %d)" % (words, min_words),
         },
     ]
     secrets = []
@@ -820,6 +895,23 @@ def create_run(body):
     constraints = common.clean_str_list(body.get("constraints"), "Constraints", 20, 300)
     extra = common.clean_text(body.get("audience") or body.get("target_audience"), "Audience", 600)
     offer = common.clean_text(body.get("offer"), "Offer", 1200)
+    target_format = common.clean_text(body.get("target_format") or body.get("format"), "Target format", 30).lower()
+    if target_format not in ("", "youtube", "longform", "shorts"):
+        target_format = ""
+    if target_format == "youtube":
+        target_format = "longform"
+    target_duration_sec = None
+    target_duration_min = None
+    try:
+        if body.get("target_duration_sec") not in (None, ""):
+            target_duration_sec = max(5, min(180, int(body.get("target_duration_sec"))))
+    except (TypeError, ValueError):
+        target_duration_sec = None
+    try:
+        if body.get("target_duration_min") not in (None, ""):
+            target_duration_min = max(1, min(120, int(body.get("target_duration_min"))))
+    except (TypeError, ValueError):
+        target_duration_min = None
 
     stamp = common.now()
     run = {
@@ -833,6 +925,9 @@ def create_run(body):
         "offer": offer,
         "sources": sources,
         "constraints": constraints,
+        "target_format": target_format or None,
+        "target_duration_sec": target_duration_sec,
+        "target_duration_min": target_duration_min,
         "intelligence": intelligence,
         "agent_id": agent_id,
         "channel_id": channel_id,
@@ -979,6 +1074,7 @@ def _style_instruction_text(skill_id):
 
 
 def _build_messages(run, stage, style_instructions=""):
+    stage = _effective_stage(stage, run)
     context_json = json.dumps(run.get("context_snapshot") or {}, ensure_ascii=False, indent=2)
     if len(context_json) > 9000:
         context_json = context_json[:9000] + "\n[truncated]"
@@ -1487,7 +1583,7 @@ def run_stage(run_id, stage_id, body=None, complete_fn=None):
     usage = (result or {}).get("usage") or {}
     routing = (result or {}).get("routing")
 
-    validation = _validate_artifact(stage_def, content)
+    validation = _validate_artifact(_effective_stage(stage_def, run), content)
     file_name = "%02d-%s.md" % (stage_state["order"], stage_id)
     artifact_path = _write_artifact(run_id, file_name, content)
     artifact_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()

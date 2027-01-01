@@ -211,6 +211,14 @@
       }
       return 'Kokoro is offline — start the local service to use free voices.';
     }
+    if (provider.id === 'edge') {
+      var edge = (status && status.edge) ||
+        ((status && status.providers && status.providers.edge) || {});
+      var ready = edge.available !== undefined ? !!edge.available : !!edge.enabled;
+      return ready
+        ? 'Edge TTS is ready — free Microsoft neural voices, no API key or billing.'
+        : 'Edge TTS runtime (edge_tts) is unavailable in youtube_video/.venv.';
+    }
     if (provider.id === 'fish') {
       var f = (status && status.fish) || {};
       return f.configured
@@ -229,6 +237,35 @@
     return '';
   }
 
+  function destroyEntry(entry) {
+    if (!entry || entry.destroyed) return;
+    entry.destroyed = true;
+    try { if (entry.cleanup) entry.cleanup(); } catch (err) { /* no-op */ }
+    try {
+      if (entry.panel && entry.panel.parentNode) entry.panel.parentNode.removeChild(entry.panel);
+    } catch (err) { /* no-op */ }
+    try {
+      if (entry.host) {
+        entry.host.removeAttribute('data-vp-mounted');
+        entry.host.removeAttribute('data-vp-pending');
+      }
+    } catch (err) { /* no-op */ }
+  }
+
+  function prune() {
+    for (var i = pickers.length - 1; i >= 0; i--) {
+      var entry = pickers[i];
+      var host = entry && entry.host;
+      var connected = host && (typeof host.isConnected === 'boolean'
+        ? host.isConnected
+        : document.documentElement.contains(host));
+      if (!entry || entry.destroyed || !connected) {
+        destroyEntry(entry);
+        pickers.splice(i, 1);
+      }
+    }
+  }
+
   function mount(target, opts) {
     var host = typeof target === 'string' ? $(target) : target;
     if (!host) return null;
@@ -237,6 +274,28 @@
     var scopes = opts.scopes || [scope];
     var registry = !!opts.registry;
 
+    // Destroy pickers whose host DOM nodes were replaced, then reuse a live
+    // picker if this exact element is already mounted.
+    prune();
+    for (var existing = 0; existing < pickers.length; existing++) {
+      if (pickers[existing].host === host) {
+        pickers[existing].refresh();
+        return pickers[existing];
+      }
+    }
+    // Same slot id re-created by a render before prune observed the old node
+    // as disconnected: remove any stale picker bound to that id.
+    if (host.id) {
+      for (var stale = pickers.length - 1; stale >= 0; stale--) {
+        var old = pickers[stale];
+        if (old.host && old.host.id === host.id && old.host !== host) {
+          destroyEntry(old);
+          pickers.splice(stale, 1);
+        }
+      }
+    }
+    host.setAttribute('data-vp-mounted', '1');
+    host.removeAttribute('data-vp-pending');
     host.classList.add('vp-host');
     host.innerHTML =
       '<div class="vp-wrap">' +
@@ -406,22 +465,36 @@
     });
     closeBtn.addEventListener('click', function () { open(false); });
     cancelBtn.addEventListener('click', function () { open(false); });
-    document.addEventListener('click', function (e) {
+    var onDocClick = function (e) {
       if (!isOpen) return;
       if (wrap.contains(e.target) || panel.contains(e.target)) return;
       // Clicks inside a JarvisOs confirmation overlay (e.g. raised by the
       // Save button) must not close the panel underneath the dialog.
       if (e.target && e.target.closest && e.target.closest('.fixed.inset-0')) return;
       open(false);
-    });
-    document.addEventListener('keydown', function (e) {
+    };
+    var onDocKeydown = function (e) {
       if (isOpen && e.key === 'Escape') open(false);
-    });
-    window.addEventListener('resize', placePanel);
-    window.addEventListener('scroll', placePanel, true);
+    };
+    var onResize = function () { placePanel(); };
+    var onScroll = function () { placePanel(); };
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onDocKeydown);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
+    var resizeObserver = null;
     if (window.ResizeObserver) {
-      new ResizeObserver(function () { placePanel(); }).observe(panel);
+      resizeObserver = new ResizeObserver(function () { placePanel(); });
+      resizeObserver.observe(panel);
     }
+    var cleanup = function () {
+      try { document.removeEventListener('click', onDocClick); } catch (err) { /* no-op */ }
+      try { document.removeEventListener('keydown', onDocKeydown); } catch (err) { /* no-op */ }
+      try { window.removeEventListener('resize', onResize); } catch (err) { /* no-op */ }
+      try { window.removeEventListener('scroll', onScroll, true); } catch (err) { /* no-op */ }
+      try { if (resizeObserver) resizeObserver.disconnect(); } catch (err) { /* no-op */ }
+      try { if (panel.parentNode) panel.parentNode.removeChild(panel); } catch (err) { /* no-op */ }
+    };
 
     if (scopeSel) {
       scopeSel.addEventListener('change', function () { syncFromConfig(); });
@@ -533,7 +606,20 @@
       });
     }
 
-    var entry = { refresh: refresh, setLabel: setLabel, scope: scope };
+    var entry = {
+      refresh: refresh,
+      setLabel: setLabel,
+      scope: scope,
+      host: host,
+      panel: panel,
+      cleanup: cleanup,
+      destroyed: false,
+      destroy: function () {
+        destroyEntry(entry);
+        var idx = pickers.indexOf(entry);
+        if (idx !== -1) pickers.splice(idx, 1);
+      }
+    };
     pickers.push(entry);
     // Initial paint uses cached data if available, then refreshes on open.
     fetchAll(false).then(function (out) {
@@ -548,6 +634,7 @@
   }
 
   function refreshAll() {
+    prune();
     cache.at = 0;
     return Promise.all(pickers.map(function (p) {
       return p.refresh().catch(function () {});
@@ -557,6 +644,7 @@
   // Studio headers are static in index.html, so one auto-mount is enough.
   // The dashboard picker is mounted explicitly by jarvisDashboard.js.
   function autoMount() {
+    prune();
     [
       { id: 'studio-ads-voice', opts: { scope: 'ads', placement: 'down' } },
       { id: 'studio-youtube-voice', opts: { scope: 'youtube', placement: 'down' } }
@@ -600,6 +688,7 @@
     mount: mount,
     refreshAll: refreshAll,
     autoMount: autoMount,
+    prune: prune,
     scopes: SCOPE_LABEL
   };
 })();

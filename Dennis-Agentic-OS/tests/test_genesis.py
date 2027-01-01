@@ -234,6 +234,36 @@ def _projects_mod():
     return youtube_script_projects
 
 
+class YoutubeTopicSnapshotTests(GenesisTestBase):
+    def test_topic_snapshot_captures_tts_selection_alongside_voice(self):
+        topic = {
+            "id": "topic_1",
+            "status": genesis.YOUTUBE_ELIGIBLE_STATUS,
+            "script_id": "script_1",
+            "style_skill_id": "video-zack-d-3d-explainer",
+        }
+        channel = {
+            "id": "chan_1",
+            "name": "Snapshot Lab",
+            "default_voice": "en-US-TestVoiceNeural",
+            "publishing": {},
+        }
+        tts = {"provider": "edge", "model_id": "edge-neural",
+               "voice_id": "en-US-TestVoiceNeural"}
+        with mock.patch.object(youtube_topics, "get_topic", return_value=topic), \
+             mock.patch.object(youtube_scripts, "get_script", return_value={}), \
+             mock.patch.object(youtube_channels, "get_channel",
+                               return_value=channel), \
+             mock.patch("backend.youtube_production.voiceover_snapshot",
+                        return_value=tts) as snapshot_call:
+            source = genesis._source_youtube_topic("topic_1", "chan_1")
+        snapshot = source["source"]["config_snapshot"]
+        self.assertEqual(snapshot["voice"], "en-US-TestVoiceNeural")
+        self.assertEqual(snapshot["tts"], tts)
+        snapshot_call.assert_called_once_with(
+            studio="youtube", fallback_voice="en-US-TestVoiceNeural")
+
+
 class DraftedVideoTests(GenesisTestBase):
     """Drafted YouTube topics stay visible in GENESIS without bypassing intake."""
 

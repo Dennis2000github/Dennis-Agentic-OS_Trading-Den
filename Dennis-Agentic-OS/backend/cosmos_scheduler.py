@@ -23,6 +23,7 @@ import threading
 import traceback
 
 from . import cosmos_common as common
+from . import cosmos_config
 from . import cosmos_engine
 from . import cosmos_llm
 from . import cosmos_modes
@@ -47,14 +48,26 @@ def _llm_ready(agent_id, division):
     return bool(choice and choice.get("agent_id"))
 
 
+def _profile_channel_id(division):
+    """YouTube boards are scoped to the active editorial profile."""
+    if division != "youtube":
+        return None
+    try:
+        return cosmos_config.active_youtube_channel_id()
+    except Exception:
+        return None
+
+
 def _expected_items(agent_id, division):
     """Top-up target: refill only the missing proposal cards."""
     capability = cosmos_registry.capability(agent_id, division)
     if capability.get("kind") != "recommendations":
         return None
     try:
-        listed = cosmos_store.list_recommendations(agent_id=agent_id, division=division,
-                                                   status="proposed", limit=BOARD_SIZE)
+        listed = cosmos_store.list_recommendations(
+            agent_id=agent_id, division=division, status="proposed", limit=BOARD_SIZE,
+            channel_id=_profile_channel_id(division),
+        )
         missing = BOARD_SIZE - len(listed.get("recommendations", []))
     except Exception:
         return None
@@ -89,7 +102,9 @@ def run_division(agent_id, division, trigger):
                                       expected_items=expected)
         capability = cosmos_registry.capability(agent_id, division)
         if capability.get("kind") == "recommendations":
-            cosmos_store.enforce_proposed_cap(agent_id, division, BOARD_SIZE)
+            cosmos_store.enforce_proposed_cap(
+                agent_id, division, BOARD_SIZE, channel_id=_profile_channel_id(division),
+            )
         cosmos_modes.record_run(agent_id, division, trigger)
         return execution
     except Exception as exc:

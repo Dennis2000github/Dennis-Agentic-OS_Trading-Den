@@ -920,6 +920,9 @@ def _generate_with_scribe(
         # editorial profile's style is the fallback. The skill guides the
         # style_adaptation stage.
         "style_skill_id": style_skill_id or channel.get("style_template_id") or None,
+        "target_format": "shorts" if is_shorts else "longform",
+        "target_duration_sec": seconds if is_shorts else None,
+        "target_duration_min": None if is_shorts else minutes,
     })
     outcome = scribe_service.run_workflow(
         run["id"], body={"stop_on_error": True}, progress_hook=progress_hook)

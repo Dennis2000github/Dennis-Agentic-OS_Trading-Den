@@ -6,6 +6,7 @@
 //   - Stylized look: toon-shaded hero geometry + inverted-hull ink outlines + soft bloom glow sprites + shadows.
 
 import * as THREE from './vendor/three.module.js';
+import { drawStyleLayer } from './style_director.js';
 
 const params = new URLSearchParams(window.location.search);
 const WIDTH = Math.max(240, parseInt(params.get('w') || '1920', 10));
@@ -228,28 +229,36 @@ async function init() {
 
   function drawHud(tSec) {
     hudCtx.clearRect(0, 0, WIDTH, HEIGHT);
-    const pad = Math.round(WIDTH * 0.05);
-    const titleSize = isVertical ? Math.round(WIDTH * 0.068) : Math.round(HEIGHT * 0.064);
-    const subSize = Math.round(titleSize * 0.44);
 
-    // Subtle top badge
-    const badgeY = isVertical ? Math.round(HEIGHT * 0.09) : Math.round(HEIGHT * 0.08);
-    hudCtx.font = `700 ${titleSize}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-    hudCtx.textAlign = 'center';
-    hudCtx.fillStyle = 'rgba(241, 245, 249, 0.96)';
-    hudCtx.shadowColor = 'rgba(0,0,0,0.65)';
-    hudCtx.shadowBlur = 12;
-    hudCtx.fillText(cfg.title, WIDTH / 2, badgeY + titleSize);
+    // The Style Director owns the beat-driven visual language for the selected
+    // video-style skill. It is deterministic and draws into the same HUD
+    // texture that is captured by headless Chrome.
+    drawStyleLayer(hudCtx, cfg, tSec, WIDTH, HEIGHT);
 
-    hudCtx.font = `500 ${subSize}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-    hudCtx.fillStyle = cfg.palette.primary;
-    hudCtx.fillText(cfg.subtitle, WIDTH / 2, badgeY + titleSize + subSize * 1.45);
-    hudCtx.shadowBlur = 0;
+    const pad = Math.round(Math.min(WIDTH, HEIGHT) * 0.05);
+    const brandSize = Math.max(18, Math.round(Math.min(WIDTH, HEIGHT) * 0.022));
+    hudCtx.save();
+    hudCtx.font = `800 ${brandSize}px "JetBrains Mono", "SFMono-Regular", Menlo, monospace`;
+    hudCtx.textAlign = 'left';
+    hudCtx.textBaseline = 'top';
+    hudCtx.fillStyle = 'rgba(248, 250, 252, 0.72)';
+    hudCtx.shadowColor = 'rgba(0,0,0,.45)';
+    hudCtx.shadowBlur = 8;
+    let brand = String(cfg.title || 'COSMOS').toUpperCase();
+    const maxBrandWidth = WIDTH * (isVertical ? 0.62 : 0.42);
+    if (hudCtx.measureText(brand).width > maxBrandWidth) {
+      while (brand.length > 4 && hudCtx.measureText(brand + '…').width > maxBrandWidth) {
+        brand = brand.slice(0, -1);
+      }
+      brand += '…';
+    }
+    hudCtx.fillText(brand, pad, Math.round(pad * 0.55));
+    hudCtx.restore();
 
-    // Progress bar at bottom
+    // Thin progress bar at the very bottom.
     const total = Math.max(0.5, cfg.duration_s || 4.0);
     const prog = clamp(tSec / total);
-    hudCtx.fillStyle = 'rgba(148, 163, 184, 0.32)';
+    hudCtx.fillStyle = 'rgba(148, 163, 184, 0.28)';
     hudCtx.fillRect(pad, HEIGHT - pad, WIDTH - pad * 2, 6);
     hudCtx.fillStyle = cfg.palette.accent;
     hudCtx.fillRect(pad, HEIGHT - pad, (WIDTH - pad * 2) * prog, 6);

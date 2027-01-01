@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -73,6 +74,15 @@ PROVIDERS = {
         # JSON body {text, format, ...}. Configurable via FISH_AUDIO_TTS_URL.
         "endpoint_verified_on_this_machine": True,
     },
+    "edge": {
+        "label": "Edge TTS (free neural voices)",
+        "local": True,
+        "requires_key": False,
+        "engine": "edge-tts",
+        # Free Microsoft neural voices rendered through the isolated local
+        # youtube_video/.venv edge-tts runtime. No API key, no billing.
+        "endpoint_verified_on_this_machine": True,
+    },
     "browser": {
         "label": "Browser voices (fallback only)",
         "local": True,
@@ -91,6 +101,7 @@ PROVIDERS = {
 
 MODEL_SOURCES = {
     "kokoro": "GET http://127.0.0.1:8880/v1/audio/voices (live local service)",
+    "edge": "edge-tts neural voice catalog (Microsoft Edge speech; free, no API key)",
     "fish": "https://docs.fish.audio/developer-guide/models-pricing/models-overview.md",
     "elevenlabs": "https://elevenlabs.io/docs/overview/models.md",
 }
@@ -99,6 +110,12 @@ MODEL_CATALOG = {
     "kokoro": [
         {"id": "kokoro-v1.0", "label": "kokoro-v1.0", "cost": "free",
          "note": "Local inference on this machine. 54 voices discovered live. No API key, no network cost."},
+    ],
+    "edge": [
+        {"id": "edge-multilingual", "label": "Edge Multilingual Neural", "cost": "free",
+         "note": "Free Microsoft multilingual neural voices (Andrew, Ava, Brian, Emma). No API key, no billing — recommended for YouTube voiceovers."},
+        {"id": "edge-neural", "label": "Edge Standard Neural", "cost": "free",
+         "note": "Free Microsoft standard neural voices across English, Filipino and other locales. No API key, no billing."},
     ],
     "fish": [
         {"id": "s2.1-pro-free", "label": "S2.1 Pro Free", "cost": "free",
@@ -133,11 +150,107 @@ COST_ORDER = {"free": 0, "free-tier": 1, "paid": 2, "deprecated": 3}
 # are ever invented: when a key is missing or the list call fails, the picker
 # falls back to honest manual voice-ID entry.
 VOICE_LIST_SOURCES = {
+    "edge": "Curated edge-tts neural voices (verified Microsoft ShortNames)",
     "fish": "GET https://api.fish.audio/model?page_size=100 (Bearer key) — "
             "docs.fish.audio/api-reference/endpoint/model/list-models.md",
     "elevenlabs": "GET https://api.elevenlabs.io/v1/voices?page_size=100 "
                   "(xi-api-key header)",
 }
+
+# Curated, verified edge-tts neural voices (ShortNames). All are free, no
+# key required. The renderer still accepts any well-formed edge ShortName.
+EDGE_VOICE_DEFAULT = "en-US-AndrewMultilingualNeural"
+EDGE_VOICE_RE = re.compile(
+    r"^[a-z]{2,}(?:-[A-Z][a-z]{3})?-[A-Z]{2,}-[A-Za-z0-9-]+Neural$"
+)
+EDGE_VOICES = (
+    {"id": "en-US-AndrewMultilingualNeural", "label": "Andrew — warm American male (multilingual)", "lang": "en-US"},
+    {"id": "en-US-AvaMultilingualNeural", "label": "Ava — natural American female (multilingual)", "lang": "en-US"},
+    {"id": "en-US-BrianMultilingualNeural", "label": "Brian — deep American male (multilingual)", "lang": "en-US"},
+    {"id": "en-US-EmmaMultilingualNeural", "label": "Emma — bright American female (multilingual)", "lang": "en-US"},
+    {"id": "en-US-AriaNeural", "label": "Aria — expressive American female", "lang": "en-US"},
+    {"id": "en-US-GuyNeural", "label": "Guy — confident American male", "lang": "en-US"},
+    {"id": "en-US-JennyNeural", "label": "Jenny — friendly American female", "lang": "en-US"},
+    {"id": "en-US-ChristopherNeural", "label": "Christopher — authoritative American male", "lang": "en-US"},
+    {"id": "en-US-MichelleNeural", "label": "Michelle — calm American female", "lang": "en-US"},
+    {"id": "en-US-RogerNeural", "label": "Roger — mature American male", "lang": "en-US"},
+    {"id": "en-US-SteffanNeural", "label": "Steffan — clear American male", "lang": "en-US"},
+    {"id": "en-US-EricNeural", "label": "Eric — steady American male", "lang": "en-US"},
+    {"id": "en-US-AnaNeural", "label": "Ana — youthful American female", "lang": "en-US"},
+    {"id": "en-GB-HollieNeural", "label": "Hollie — warm British female", "lang": "en-GB"},
+    {"id": "en-GB-OliverNeural", "label": "Oliver — clear British male", "lang": "en-GB"},
+    {"id": "en-AU-NatashaNeural", "label": "Natasha — Australian female", "lang": "en-AU"},
+    {"id": "en-AU-WilliamMultilingualNeural", "label": "William — Australian male (multilingual)", "lang": "en-AU"},
+    {"id": "en-CA-ClaraNeural", "label": "Clara — Canadian female", "lang": "en-CA"},
+    {"id": "en-CA-LiamNeural", "label": "Liam — Canadian male", "lang": "en-CA"},
+    {"id": "en-IN-NeerjaNeural", "label": "Neerja — Indian English female", "lang": "en-IN"},
+    {"id": "en-IN-PrabhatNeural", "label": "Prabhat — Indian English male", "lang": "en-IN"},
+    {"id": "fil-PH-BlessicaNeural", "label": "Blessica — Filipino female", "lang": "fil-PH"},
+    {"id": "fil-PH-AngeloNeural", "label": "Angelo — Filipino male", "lang": "fil-PH"},
+)
+
+
+def edge_voices():
+    """Curated edge-tts voice list (copies; safe to mutate)."""
+    return [dict(v) for v in EDGE_VOICES]
+
+
+_EDGE_RUNTIME_LOCK = threading.Lock()
+_EDGE_RUNTIME_CACHE = {"checked_at": 0.0, "python": None}
+_EDGE_RUNTIME_TTL = 60.0
+
+
+def edge_runtime_python(force=False):
+    """Locate a Python interpreter that can ``import edge_tts``.
+
+    Probes the isolated YouTube venv first (it ships edge-tts), then the
+    workspace venv, then the running interpreter. Result cached briefly so
+    catalog/status polling never spawns probes on every request.
+    """
+    now = time.time()
+    with _EDGE_RUNTIME_LOCK:
+        if not force and now - _EDGE_RUNTIME_CACHE["checked_at"] < _EDGE_RUNTIME_TTL:
+            cached = _EDGE_RUNTIME_CACHE["python"]
+            if cached is None or os.path.isfile(cached):
+                return cached
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    candidates = [
+        os.path.join(repo_root, "youtube_video", ".venv", "bin", "python3"),
+        os.path.join(os.path.dirname(repo_root), ".venv", "bin", "python3"),
+        sys.executable,
+    ]
+    found = None
+    for candidate in candidates:
+        if not candidate or not os.path.isfile(candidate):
+            continue
+        try:
+            proc = subprocess.run(
+                [candidate, "-c", "import edge_tts"],
+                capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            found = candidate
+            break
+    with _EDGE_RUNTIME_LOCK:
+        _EDGE_RUNTIME_CACHE["checked_at"] = time.time()
+        _EDGE_RUNTIME_CACHE["python"] = found
+    return found
+
+
+def provider_available(pid):
+    """Live availability of a provider (used by status and voiceover routing)."""
+    if pid == "kokoro":
+        return kokoro_health(timeout=2.0) is not None
+    if pid == "elevenlabs":
+        return bool(_elevenlabs_key())
+    if pid == "fish":
+        return bool(_fish_key())
+    if pid == "edge":
+        return bool(edge_runtime_python())
+    if pid == "browser":
+        return True
+    return False
 
 _VOICE_LIST_TTL = 300.0
 _VOICE_LIST_LOCK = threading.Lock()
@@ -240,6 +353,8 @@ def provider_voices(pid):
     so an expired cache never blocks /api/tts/catalog on the outbound call.
     Read-only GETs only — nothing here mutates provider state.
     """
+    if pid == "edge":
+        return edge_voices()
     fetchers = {"elevenlabs": _elevenlabs_voice_list, "fish": _fish_voice_list}
     fetcher = fetchers.get(pid)
     if fetcher is None:
@@ -425,6 +540,10 @@ def load_config():
             view["enabled"] = True
         elif pid == "elevenlabs":
             view["enabled"] = bool(_elevenlabs_key())
+        elif pid == "fish":
+            view["enabled"] = bool(_fish_key())
+        elif pid == "edge":
+            view["enabled"] = bool(edge_runtime_python())
         else:
             view["enabled"] = True
         cfg["providers"][pid] = view
@@ -579,6 +698,11 @@ def _voice_is_valid_for(provider, voice):
                 known.add(str(entry))
         known.discard("")
         return (not known) or voice in known
+    if provider == "edge":
+        # Edge voices are Microsoft ShortNames; any well-formed ShortName is
+        # valid (the tool itself rejects unknown names), while IDs from other
+        # providers (e.g. Kokoro's af_bella, Fish UUIDs) are never sent.
+        return bool(EDGE_VOICE_RE.fullmatch(str(voice)))
     listing = provider_voices(provider)
     if not listing:
         return True  # manual-entry fallback (no key configured / fetch failed)
@@ -621,6 +745,8 @@ def resolve_voice(provider, studio=None, preset_slug=None, preset=None,
         return "pNInz6obpgDQGcFmaJgB", preset  # ElevenLabs docs default ("Adam")
     if provider == "kokoro":
         return "bm_george", preset
+    if provider == "edge":
+        return EDGE_VOICE_DEFAULT, preset
     return None, preset  # fish: server-side default voice when none selected
 
 
@@ -979,15 +1105,27 @@ def elevenlabs_speech(text, voice_id, model_id="eleven_multilingual_v2"):
 # ---------------------------------------------------------------------------
 
 def generate(text, studio="apollo", preset_slug=None, voice_id=None,
-             speed=None, lang=None, response_format=None, model_id=None):
+             speed=None, lang=None, response_format=None, model_id=None,
+             provider_override=None):
     """Generate speech for a studio through the resolved provider.
 
     Returns ``(audio_bytes, content_type, sample_rate, meta)``.
+    ``provider_override`` lets a renderer honor a project snapshot's explicit
+    provider selection independently of the current studio preference.
     ``model_id`` resolution order: explicit argument -> per-studio config ->
     preset -> global default. Values are validated against the verified
     catalog before being sent to a provider.
     """
+    if not isinstance(text, str) or not text.strip():
+        raise TTSError("text is required")
     provider, preset, cfg = effective_provider(studio, preset_slug)
+    if provider_override:
+        provider_override = str(provider_override)
+        if provider_override not in PROVIDERS:
+            raise TTSError(f"unknown provider: {provider_override}")
+        if provider_override == "browser":
+            raise TTSError("browser voices cannot synthesize server-side audio")
+        provider = provider_override
     studio_pref = cfg["studios"].get(studio or "") or {}
     resolved_model = _validate_model_id(
         provider,
@@ -1001,6 +1139,37 @@ def generate(text, studio="apollo", preset_slug=None, voice_id=None,
     resolved_voice, _ = resolve_voice(
         provider, studio=studio, preset_slug=preset_slug, preset=preset,
         explicit_voice_id=voice_id, cfg=cfg)
+    if provider == "edge":
+        py = edge_runtime_python()
+        if not py:
+            raise TTSError(
+                "Edge TTS runtime (edge_tts) is not installed — run the "
+                "YouTube production readiness check or install edge-tts in "
+                "youtube_video/.venv.")
+        voice = resolved_voice or EDGE_VOICE_DEFAULT
+        chosen_model = resolved_model or "edge-multilingual"
+        from . import youtube_production as _yp
+        with tempfile.TemporaryDirectory(prefix="dennis-tts-edge-") as tmp:
+            result = _yp.generate_voiceover(
+                text, voice=voice, out_dir=tmp,
+                on_progress=None)
+            audio_path = result.get("audio_path") or os.path.join(tmp, "voice.mp3")
+            try:
+                with open(audio_path, "rb") as handle:
+                    audio = handle.read()
+            except OSError as exc:
+                raise TTSError("Edge TTS produced no audio file: %s" % exc)
+        if not audio:
+            raise TTSError("Edge TTS returned empty audio.")
+        return audio, "audio/mpeg", None, {
+            "provider": "edge",
+            "engine": "edge-tts",
+            "preset": preset_slug,
+            "voice_id": str(result.get("voice") or voice),
+            "requested_voice": voice,
+            "model_id": chosen_model,
+            "duration_estimate_s": result.get("duration_estimate_s"),
+        }
     if provider == "elevenlabs":
         voice = resolved_voice or "pNInz6obpgDQGcFmaJgB"
         chosen_model = resolved_model or "eleven_multilingual_v2"
@@ -1141,7 +1310,9 @@ def status():
         health.setdefault("voice_count",
                           health.get("voice_count") or health.get("voices") or 0)
     # Provider usability must reflect live state, never a hardcoded True:
-    # kokoro = local service reachable; cloud = key configured.
+    # kokoro = local service reachable; cloud = key configured; edge =
+    # edge_tts runtime importable.
+    edge_py = edge_runtime_python(force=False)
     providers_view = {}
     for pid, slot in PROVIDERS.items():
         entry = dict(slot)
@@ -1155,6 +1326,10 @@ def status():
         elif pid == "fish":
             entry["enabled"] = bool(_fish_key())
             entry["available"] = entry["enabled"]
+        elif pid == "edge":
+            entry["enabled"] = bool(edge_py)
+            entry["available"] = bool(edge_py)
+            entry["runtime_python"] = edge_py
         else:
             entry["enabled"] = True
             entry["available"] = True
@@ -1181,6 +1356,15 @@ def status():
         },
         "elevenlabs": elevenlabs_status(),
         "fish": fish_audio_status(),
+        "edge": {
+            "available": bool(edge_py),
+            "engine": "edge-tts",
+            "runtime_python": edge_py,
+            "default_voice": EDGE_VOICE_DEFAULT,
+            "models": [m["id"] for m in MODEL_CATALOG.get("edge") or []],
+            "note": "Free Microsoft neural voices via the local edge-tts runtime. "
+                    "No API key, no billing.",
+        },
     }
 
 

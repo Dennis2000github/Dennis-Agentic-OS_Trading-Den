@@ -51,6 +51,15 @@ def _start_server(root: str):
     return server, port
 
 
+def _chrome_args(backend: str) -> list[str]:
+    common = ["--ignore-gpu-blocklist", "--disable-dev-shm-usage"]
+    if backend == "swiftshader":
+        return ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] + common
+    if sys.platform == "darwin":
+        return ["--use-angle=metal"] + common
+    return list(common)
+
+
 def _frame_stats(png_bytes: bytes) -> dict:
     img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
     arr = np.asarray(img, dtype=np.float32)
@@ -73,6 +82,7 @@ def main() -> int:
     parser.add_argument("--beats", default="0,30,60", help="Comma-separated frame numbers to inspect")
     parser.add_argument("--check-vite-dir", default="", help="Optional Vite project dir to run `vite build`")
     parser.add_argument("--out-report", default="")
+    parser.add_argument("--webgl-backend", choices=("auto", "hardware", "swiftshader"), default="auto")
     args = parser.parse_args()
 
     from playwright.sync_api import sync_playwright
@@ -115,56 +125,96 @@ def main() -> int:
     qs = urllib.parse.urlencode({"w": str(args.width), "h": str(args.height), "fps": str(args.fps)})
     url = f"http://127.0.0.1:{port}/index.html?{qs}"
     webgl_info: dict = {}
+    webgl_backend = None
+    attempts: list[dict] = []
+    browser = None
+    fatal_error = None
     t0 = time.time()
+
+    if args.webgl_backend == "hardware":
+        backends = ["hardware"]
+    elif args.webgl_backend == "swiftshader":
+        backends = ["swiftshader"]
+    else:
+        backends = ["hardware", "swiftshader"]
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                channel="chrome",
-                headless=True,
-                args=[
-                    "--use-angle=swiftshader",
-                    "--enable-unsafe-swiftshader",
-                    "--ignore-gpu-blocklist",
-                    "--disable-dev-shm-usage",
-                ],
-            )
-            try:
-                page = browser.new_page(viewport={"width": args.width, "height": args.height})
-                page.on("console", lambda m: (
-                    console_errors.append(m.text) if m.type == "error"
-                    else console_warnings.append(m.text) if m.type == "warning"
-                    else None
-                ))
-                page.on("pageerror", lambda e: page_errors.append(str(e)))
-                page.on("requestfailed", lambda r: failed_requests.append(f"{r.url}: {r.failure}"))
-                page.goto(url, wait_until="domcontentloaded", timeout=120000)
-                page.wait_for_function("() => window.ready === true || Boolean(window.err)", timeout=120000)
-                init_err = page.evaluate("() => window.err || null")
+            page = None
+            init_err = None
+            for backend in backends:
+                console_errors.clear()
+                console_warnings.clear()
+                page_errors.clear()
+                failed_requests.clear()
+                try:
+                    candidate = p.chromium.launch(
+                        channel="chrome", headless=True, args=_chrome_args(backend))
+                except Exception as exc:  # browser launch failed
+                    attempts.append({"backend": backend, "error": str(exc)[:300]})
+                    fatal_error = str(exc)[:300]
+                    continue
+                try:
+                    candidate_page = candidate.new_page(viewport={"width": args.width, "height": args.height})
+                    candidate_page.on("console", lambda m: (
+                        console_errors.append(m.text) if m.type == "error"
+                        else console_warnings.append(m.text) if m.type == "warning"
+                        else None
+                    ))
+                    candidate_page.on("pageerror", lambda e: page_errors.append(str(e)))
+                    candidate_page.on("requestfailed", lambda r: failed_requests.append(f"{r.url}: {r.failure}"))
+                    candidate_page.goto(url, wait_until="domcontentloaded", timeout=120000)
+                    candidate_page.wait_for_function("() => window.ready === true || Boolean(window.err)", timeout=120000)
+                    err = candidate_page.evaluate("() => window.err || null")
+                    info = candidate_page.evaluate("""() => {
+                        const c = document.getElementById('c') || document.querySelector('canvas');
+                        if (!c) return {ok: false, reason: 'no canvas'};
+                        const gl = c.getContext('webgl2') || c.getContext('webgl');
+                        if (!gl) return {ok: false, reason: 'no webgl'};
+                        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+                        return {
+                            ok: true,
+                            version: gl.getParameter(gl.VERSION),
+                            renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+                            width: c.width,
+                            height: c.height,
+                        };
+                    }""")
+                except Exception as exc:
+                    attempts.append({"backend": backend, "error": str(exc)[:300]})
+                    fatal_error = str(exc)[:300]
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+                    continue
+                # Hardware success = scene ready AND WebGL context live.
+                if (err or not info.get("ok")) and backend != backends[-1]:
+                    attempts.append({
+                        "backend": backend,
+                        "error": str(err or info.get("reason") or "WebGL unavailable")[:300],
+                        "webgl": info,
+                    })
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+                    continue
+                browser, page, webgl_info, init_err, webgl_backend = (
+                    candidate, candidate_page, info, err, backend)
+                break
+
+            if browser is not None and page is not None:
                 checks.append({
                     "name": "scene_ready",
                     "status": "fail" if init_err else "pass",
                     "detail": str(init_err) if init_err else "window.ready === true",
                 })
-
-                webgl_info = page.evaluate("""() => {
-                    const c = document.getElementById('c') || document.querySelector('canvas');
-                    if (!c) return {ok: false, reason: 'no canvas'};
-                    const gl = c.getContext('webgl2') || c.getContext('webgl');
-                    if (!gl) return {ok: false, reason: 'no webgl'};
-                    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-                    return {
-                        ok: true,
-                        version: gl.getParameter(gl.VERSION),
-                        renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
-                        width: c.width,
-                        height: c.height,
-                    };
-                }""")
                 checks.append({
                     "name": "webgl",
                     "status": "pass" if webgl_info.get("ok") else "fail",
-                    "detail": f"{webgl_info.get('version')} ({webgl_info.get('width')}x{webgl_info.get('height')})",
+                    "detail": f"{webgl_info.get('version')} ({webgl_info.get('width')}x{webgl_info.get('height')}) "
+                              f"· {webgl_info.get('renderer') or 'unknown renderer'} · {webgl_backend}",
                 })
 
                 for f in beats:
@@ -201,8 +251,17 @@ def main() -> int:
                         "status": "warn" if static else "pass",
                         "detail": "Beats appear visually identical" if static else "Visual variation detected across beats",
                     })
-            finally:
-                browser.close()
+            else:
+                checks.append({
+                    "name": "webgl",
+                    "status": "fail",
+                    "detail": fatal_error or "No WebGL backend available",
+                })
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
     finally:
         server.shutdown()
         server.server_close()
@@ -234,6 +293,8 @@ def main() -> int:
         "width": args.width,
         "height": args.height,
         "elapsed_s": round(time.time() - t0, 3),
+        "webgl_backend": webgl_backend,
+        "attempts": attempts,
         "webgl": webgl_info,
         "checks": checks,
         "screenshots": screenshots,

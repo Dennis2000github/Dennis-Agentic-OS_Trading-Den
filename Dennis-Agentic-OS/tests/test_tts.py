@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -335,6 +336,92 @@ class ResolveVoiceTest(unittest.TestCase):
         dennis_tts._fish_key = lambda: ""
         self.assertEqual(dennis_tts.provider_voices("elevenlabs"), [])
         self.assertEqual(dennis_tts.provider_voices("fish"), [])
+
+
+class EdgeProviderTests(unittest.TestCase):
+    """First-class free Edge TTS provider: model catalog, voices, availability."""
+
+    def test_edge_catalog_models_and_voices(self):
+        with mock.patch.object(dennis_tts, "edge_runtime_python",
+                               return_value="/usr/bin/python3"):
+            cat = dennis_tts.catalog()
+            status = dennis_tts.status()
+        edge = next(p for p in cat["providers"] if p["id"] == "edge")
+        self.assertEqual([m["id"] for m in edge["models"]],
+                         ["edge-multilingual", "edge-neural"])
+        self.assertEqual(edge["voice_mode"], "list")
+        self.assertGreater(len(edge["voices"]), 5)
+        self.assertTrue(edge["voices"][0]["id"].endswith("Neural"))
+        self.assertTrue(status["providers"]["edge"]["enabled"])
+        self.assertTrue(status["edge"]["available"])
+        self.assertEqual(status["edge"]["default_voice"],
+                         dennis_tts.EDGE_VOICE_DEFAULT)
+
+    def test_edge_unavailable_without_runtime(self):
+        with mock.patch.object(dennis_tts, "edge_runtime_python", return_value=None):
+            status = dennis_tts.status()
+        self.assertFalse(status["providers"]["edge"]["enabled"])
+        self.assertFalse(status["edge"]["available"])
+
+    def test_edge_voice_validation_and_default(self):
+        cfg = {"global_default_provider": "edge", "global_default_voice_id": None,
+               "studios": {"youtube": {"provider": "edge", "voice_id": None}},
+               "presets": {}}
+        voice, _ = dennis_tts.resolve_voice(
+            "edge", studio="youtube", explicit_voice_id="af_bella", cfg=cfg)
+        self.assertEqual(voice, dennis_tts.EDGE_VOICE_DEFAULT)
+        voice, _ = dennis_tts.resolve_voice(
+            "edge", studio="youtube",
+            explicit_voice_id="en-US-AvaMultilingualNeural", cfg=cfg)
+        self.assertEqual(voice, "en-US-AvaMultilingualNeural")
+
+    def test_edge_generate_honors_override_model_and_voice(self):
+        captured = {}
+
+        def fake_generate_voiceover(text, voice=None, out_dir=None,
+                                    on_progress=None, **kwargs):
+            captured.update({"text": text, "voice": voice, "out_dir": out_dir})
+            os.makedirs(out_dir, exist_ok=True)
+            audio_path = os.path.join(out_dir, "voice.mp3")
+            with open(audio_path, "wb") as handle:
+                handle.write(b"ID3edge-bytes")
+            return {"ok": True, "voice": voice, "audio_path": audio_path,
+                    "out_dir": out_dir, "duration_estimate_s": 1.2}
+
+        with mock.patch.object(dennis_tts, "edge_runtime_python",
+                               return_value="/usr/bin/python3"), \
+             mock.patch("backend.youtube_production.generate_voiceover",
+                        side_effect=fake_generate_voiceover):
+            audio, ctype, _rate, meta = dennis_tts.generate(
+                "Hello from Edge.", studio="youtube",
+                provider_override="edge",
+                voice_id="en-US-AvaMultilingualNeural",
+                model_id="edge-neural")
+        self.assertEqual(audio, b"ID3edge-bytes")
+        self.assertEqual(ctype, "audio/mpeg")
+        self.assertEqual(meta["provider"], "edge")
+        self.assertEqual(meta["model_id"], "edge-neural")
+        self.assertEqual(meta["voice_id"], "en-US-AvaMultilingualNeural")
+        self.assertEqual(captured["voice"], "en-US-AvaMultilingualNeural")
+
+    def test_edge_preference_saved_for_studio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(dennis_tts, "CONFIG_FILE",
+                                   os.path.join(tmp, "config.json")), \
+                 mock.patch.object(dennis_tts, "SECRETS_FILE",
+                                   os.path.join(tmp, "secrets.json")), \
+                 mock.patch.object(dennis_tts, "AUDIO_DIR",
+                                   os.path.join(tmp, "audio")), \
+                 mock.patch.object(dennis_tts, "edge_runtime_python",
+                                   return_value="/usr/bin/python3"):
+                dennis_tts.save_config({"studios": {"youtube": {
+                    "provider": "edge", "model_id": "edge-neural",
+                    "voice_id": "en-US-AvaMultilingualNeural"}}})
+                cfg = dennis_tts.load_config()
+        yt = cfg["studios"]["youtube"]
+        self.assertEqual(yt["provider"], "edge")
+        self.assertEqual(yt["model_id"], "edge-neural")
+        self.assertEqual(yt["voice_id"], "en-US-AvaMultilingualNeural")
 
 
 if __name__ == "__main__":

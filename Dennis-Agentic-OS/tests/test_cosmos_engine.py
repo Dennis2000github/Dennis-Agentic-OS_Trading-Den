@@ -21,6 +21,7 @@ from backend import cosmos_engine as engine  # noqa: E402
 from backend import cosmos_registry  # noqa: E402
 from backend import cosmos_shopee_pool  # noqa: E402
 from backend import cosmos_store as store  # noqa: E402
+from backend import framework_router  # noqa: E402
 
 
 ADS_TEMPLATE = {
@@ -157,7 +158,7 @@ class EngineTests(unittest.TestCase):
 
     def _complete(self, payload):
         return mock.patch.object(
-            engine.studio_llm, "complete",
+            framework_router, "complete",
             return_value={"content": json.dumps(payload)},
         )
 
@@ -232,7 +233,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(execution["insufficient_results"])
 
     def test_invalid_model_output_marks_execution_failed(self):
-        with mock.patch.object(engine.studio_llm, "complete", return_value={"content": "not json at all"}):
+        with mock.patch.object(framework_router, "complete", return_value={"content": "not json at all"}):
             with self.assertRaises(common.CosmosError) as ctx:
                 engine.run("andromeda", "ads", "Find dresses")
         self.assertEqual(ctx.exception.code, "invalid_model_output")
@@ -241,7 +242,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(execution["error"]["code"], "invalid_model_output")
 
     def test_llm_failure_marks_execution_failed(self):
-        with mock.patch.object(engine.studio_llm, "complete", side_effect=RuntimeError("provider down")):
+        with mock.patch.object(framework_router, "complete", side_effect=RuntimeError("provider down")):
             with self.assertRaises(common.CosmosError) as ctx:
                 engine.run("andromeda", "ads", "Find dresses")
         self.assertEqual(ctx.exception.status, 502)
@@ -313,6 +314,21 @@ class EngineTests(unittest.TestCase):
             engine.run("andromeda", "ads", "Find dresses again")
         self.assertEqual(store.get_execution(execution["id"])["config_snapshot"]["template"]["name"], frozen)
         self.assertNotEqual(frozen, "Renamed later")
+
+
+class NicheExplorationTaskTests(unittest.TestCase):
+    def test_task_uses_active_profile_without_owner_prompt(self):
+        task = engine._niche_exploration_task(YOUTUBE_SNAPSHOT)
+        self.assertIn("Override niche exploration", task)
+        self.assertIn(CHANNEL["content_niche"], task)
+        self.assertIn("Tax Intelligence", task)
+        self.assertIn("five distinct", task.lower())
+
+    def test_missing_niche_fails_honestly(self):
+        snapshot = {"channel": {"name": "Empty profile", "content_niche": ""}}
+        with self.assertRaises(common.CosmosError) as ctx:
+            engine._niche_exploration_task(snapshot)
+        self.assertEqual(ctx.exception.code, "niche_not_configured")
 
 
 if __name__ == "__main__":

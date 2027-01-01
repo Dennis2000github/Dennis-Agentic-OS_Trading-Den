@@ -14,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from backend import cosmos_common  # noqa: E402
 from backend import studio_llm  # noqa: E402
 from backend import studio_workspaces as workspaces  # noqa: E402
 from backend import youtube_api  # noqa: E402
@@ -30,6 +31,10 @@ class EditorialTestBase(unittest.TestCase):
         self.dir = self.tmp.name
         self.patches = [
             mock.patch.object(common, "YOUTUBE_DIR", os.path.join(self.dir, "youtube")),
+            mock.patch.object(cosmos_common, "COSMOS_DIR", os.path.join(self.dir, "cosmos")),
+            mock.patch.object(
+                cosmos_common, "CONFIG_FILE", os.path.join(self.dir, "cosmos", "config.json")
+            ),
             mock.patch.object(workspaces, "STUDIO_DIR", os.path.join(self.dir, "studio")),
             mock.patch.object(
                 workspaces, "WORKSPACES_FILE", os.path.join(self.dir, "studio", "workspaces.json")

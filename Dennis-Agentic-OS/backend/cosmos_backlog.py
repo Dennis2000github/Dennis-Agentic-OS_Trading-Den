@@ -354,7 +354,8 @@ def reject(recommendation_id, note=None, preset=None):
     try:
         cosmos_feedback.record(
             recommendation.get("agent_id"), recommendation.get("division"),
-            recommendation_id, "reject", preset_id=preset, note=note)
+            recommendation_id, "reject", preset_id=preset, note=note,
+            channel_id=cosmos_store.recommendation_channel_id(recommendation))
     except common.CosmosError:
         pass  # feedback never blocks the owner's decision
     return {"recommendation": updated, "rejected": True}
@@ -369,7 +370,8 @@ def refine(recommendation_id, instruction=None, preset=None):
     try:
         entry = cosmos_feedback.record(
             recommendation.get("agent_id"), recommendation.get("division"),
-            recommendation_id, "refine", preset_id=preset, note=instruction)
+            recommendation_id, "refine", preset_id=preset, note=instruction,
+            channel_id=cosmos_store.recommendation_channel_id(recommendation))
         preset_label = entry.get("preset_label")
     except common.CosmosError:
         pass  # feedback never blocks the refinement

@@ -210,6 +210,26 @@ class TtsRouteTests(unittest.TestCase):
         finally:
             dennis_tts.kokoro_speech = original
 
+    def test_speech_passes_model_id_to_generate(self):
+        seen = {}
+        original = dennis_tts.generate
+
+        def fake_generate(text, **kwargs):
+            seen.update(kwargs)
+            return b"RIFFfake", "audio/wav", 24000, {"provider": "kokoro"}
+
+        dennis_tts.generate = fake_generate
+        try:
+            status, data = self.request("POST", "/api/tts/speech", {
+                "text": "Model test", "studio": "youtube",
+                "model_id": "kokoro-v1.0", "voice_id": "bm_george",
+            })
+            self.assertEqual(status, 200, msg=data if isinstance(data, (str, bytes)) else data)
+        finally:
+            dennis_tts.generate = original
+        self.assertEqual(seen.get("model_id"), "kokoro-v1.0")
+        self.assertEqual(seen.get("voice_id"), "bm_george")
+
     # -- secrets -------------------------------------------------------------
     def test_secret_patch_never_echoes_key(self):
         status, body = self.request("POST", "/api/tts/config", {

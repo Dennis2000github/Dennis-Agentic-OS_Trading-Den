@@ -129,6 +129,26 @@ def _youtube_summary():
         return {"channel_id": None, "counts": {}, "total": 0, "topics": [], "error": str(exc)}
 
 
+def _active_profile_channel_id():
+    try:
+        return cosmos_config.active_youtube_channel_id()
+    except Exception:
+        return None
+
+
+def _recommendation_channel_scope(query=None):
+    """Editorial-profile scope for recommendation reads.
+
+    YouTube recommendations only belong to the active editorial profile unless
+    an explicit ``channel_id`` is requested (history/switch inspection). Ads
+    recommendations are template-scoped and unaffected by this filter.
+    """
+    explicit = _query(query or {}, "channel_id") if query else None
+    if explicit:
+        return explicit
+    return _active_profile_channel_id()
+
+
 def _channel_id(query=None, body=None):
     """Resolve the channel for a COSMOS backlog call.
 
@@ -281,6 +301,7 @@ def _youtube_topic_detail(topic_id, query):
 
 def overview():
     config = cosmos_config.config_public()
+    profile_channel_id = _active_profile_channel_id()
     return {
         "agents": cosmos_registry.list_agents(),
         "config": {
@@ -300,7 +321,7 @@ def overview():
         "counts": {
             "ads_backlog": ads_backlog.counts(),
             "youtube_backlog": _youtube_summary().get("counts") or {},
-            "recommendations": cosmos_store.recommendation_counts(),
+            "recommendations": cosmos_store.recommendation_counts(channel_id=profile_channel_id),
             "genesis": genesis.overview_counts(),
         },
     }
@@ -308,9 +329,12 @@ def overview():
 
 def _agent_detail(agent_id):
     agent = cosmos_registry.get_agent(agent_id)
+    profile_channel_id = _active_profile_channel_id()
     detail = cosmos_registry.public_agent(agent)
-    detail["activity"] = cosmos_store.agent_activity(agent_id)
-    detail["recommendation_counts"] = cosmos_store.recommendation_counts(agent_id=agent_id)
+    detail["activity"] = cosmos_store.agent_activity(agent_id, channel_id=profile_channel_id)
+    detail["recommendation_counts"] = cosmos_store.recommendation_counts(
+        agent_id=agent_id, channel_id=profile_channel_id,
+    )
     detail["shared_capabilities"] = {
         "scribe": {
             **scribe.summary(),
@@ -403,10 +427,14 @@ def _get(parts, query):
                 division=_query(query, "division"),
                 status=_query(query, "status"),
                 limit=_query(query, "limit", 100),
+                channel_id=_recommendation_channel_scope(query),
             )
             return 200, data
         if len(parts) == 3 and parts[2] == "activity":
-            return 200, cosmos_store.agent_activity(agent_id, limit=_query(query, "limit", 8))
+            return 200, cosmos_store.agent_activity(
+                agent_id, limit=_query(query, "limit", 8),
+                channel_id=_recommendation_channel_scope(query),
+            )
         return 404, {"error": "Agent endpoint not found.", "code": "not_found"}
 
     if parts[0] == "executions" and len(parts) == 2:
@@ -419,6 +447,7 @@ def _get(parts, query):
                 division=_query(query, "division"),
                 status=_query(query, "status"),
                 limit=_query(query, "limit", 100),
+                channel_id=_recommendation_channel_scope(query),
             )
             return 200, data
         if len(parts) == 2:
@@ -515,6 +544,7 @@ def _post(parts, body, query):
             template_id=body.get("template_id") or None,
             channel_id=body.get("channel_id") or None,
             category=body.get("category"),
+            explore_niche=bool(body.get("explore_niche")),
         )
         return 200, {"execution": execution, "agent_id": parts[1], "division": division}
 

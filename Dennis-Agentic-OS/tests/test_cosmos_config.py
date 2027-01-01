@@ -247,6 +247,10 @@ class StyleSyncTests(unittest.TestCase):
             mock.patch.object(common, "RECOMMENDATIONS_FILE", os.path.join(self.dir, "cosmos", "recommendations.json")),
             mock.patch.object(common, "ADS_BACKLOG_FILE", os.path.join(self.dir, "cosmos", "ads", "backlog.json")),
             mock.patch.object(youtube_common, "YOUTUBE_DIR", os.path.join(self.dir, "youtube")),
+            mock.patch.object(config.studio_workspaces, "get_settings", return_value={}),
+            mock.patch.object(config.studio_workspaces, "update_settings", return_value={}),
+            mock.patch.object(youtube_channels, "_sync_connected_account", return_value=None),
+            mock.patch("backend.script_auto.enqueue_pending_for_profile", return_value=[]),
         ]
         for patch in self.patches:
             patch.start()

@@ -482,20 +482,32 @@ def _qualify(division, item, snapshot):
             return True, "matches the active Ads configuration"
         return False, "does not match the active Ads category, audience or product interests"
     channel = snapshot.get("channel") or {}
-    template = snapshot.get("template") or {}
-    # reason is excluded: models often restate the config in it.
+    # The editorial profile (channel) defines the subject matter. The video
+    # style template only controls presentation, so its generic vocabulary
+    # (audience_interests, structure, style name) must never let an
+    # off-profile topic qualify.
     text = " ".join(str(item.get(field) or "") for field in ("title", "description", "audience_question"))
     pillar = common.normalize_key(item.get("pillar"))
     pillar_labels = [common.normalize_key(entry.get("label")) for entry in (channel.get("content_pillars") or []) if isinstance(entry, dict)]
-    if pillar and any(pillar == label or pillar in label or label in pillar for label in pillar_labels if label):
-        return True, "content pillar matches the channel"
+    niche = str(channel.get("content_niche") or "")
+    niche_tokens = _tokens(niche)
+    text_tokens = _tokens(text)
+    if niche_tokens and not (text_tokens & niche_tokens):
+        return False, "does not match the active editorial profile niche"
+    pillar_match = bool(
+        pillar and any(
+            pillar == label or pillar in label or label in pillar
+            for label in pillar_labels if label
+        )
+    )
     reference = " ".join([
-        str(channel.get("content_niche") or ""),
+        niche,
         " ".join(pillar_labels),
         str(channel.get("target_audience") or ""),
-        " ".join(template.get("audience_interests") or []),
-        " ".join(template.get("structure") or []),
+        str(channel.get("editorial_guidelines") or ""),
     ])
+    if pillar_match and _overlap(text, reference) >= 1:
+        return True, "content pillar matches the channel"
     if _overlap(text, reference) >= 2:
         return True, "matches the active channel configuration"
     return False, "does not match the channel niche, pillars or audience"
@@ -513,10 +525,27 @@ def _config_for_prompt(snapshot):
             "existing_backlog_titles": (snapshot.get("backlog") or {}).get("active_titles") or [],
             "source_priority": snapshot.get("source_priority"),
         }
+    template = snapshot.get("template") or {}
+    # Presentation fields only: style templates carry generic style/interest
+    # vocabulary that must not compete with the active editorial profile.
+    presentation = {
+        key: template.get(key)
+        for key in (
+            "id", "name", "video_style", "format", "default_duration_min",
+            "structure", "visual_approach", "script_direction", "restrictions",
+        )
+        if template.get(key) is not None
+    }
     return {
         "domain": "youtube",
         "channel": snapshot.get("channel"),
-        "template": snapshot.get("template"),
+        "presentation_style_template": presentation,
+        "scope_rule": (
+            "The channel (editorial profile) defines the ONLY allowed topic niche, "
+            "content pillars and audience. The presentation_style_template "
+            "defines how videos look and are structured only; it never "
+            "authorizes topics outside the profile."
+        ),
         "existing_backlog_titles": (snapshot.get("backlog") or {}).get("existing_titles") or [],
         "source_priority": snapshot.get("source_priority"),
     }
@@ -560,11 +589,20 @@ def _user_prompt(agent_id, division, capability_def, snapshot, task, source_note
         "- Do not include URLs you did not receive.",
         "- For performance work, every measurement needs basis=measured|estimate and a real source; otherwise omit it.",
     ]
+    if division == "youtube":
+        sections += [
+            "- Every item MUST be squarely about the active editorial profile's "
+            "content_niche, content_pillars and target_audience.",
+            "- The presentation style template controls look, format and structure ONLY. "
+            "Never derive topic subject matter from its name, style vocabulary or "
+            "generic audience_interests.",
+            "- Do not propose topics belonging to any other editorial profile, even if "
+            "they appear in recent history, backlog titles, feedback or the task text.",
+        ]
     # Ads discovery runs get the live Shopee pool (real listings fetched for
     # this run) — the only source the model may take product URLs from.
     if shopee_pool is not None:
         sections += shopee_pool
-    return "\n".join(sections)
     feedback = (context or {}).get("owner_feedback") or []
     if feedback:
         sections += [
@@ -657,8 +695,58 @@ def _autocraft_candidates(recommendation_ids, max_products=4):
     return queued
 
 
+def _niche_exploration_task(snapshot):
+    """Build the no-prompt Override task from the active editorial profile."""
+    channel = (snapshot or {}).get("channel") or {}
+    niche = str(channel.get("content_niche") or channel.get("description") or "").strip()
+    if not niche:
+        raise common.CosmosError(
+            "niche_not_configured",
+            "The active profile has no content niche. Edit the profile niche or type a task.",
+            400,
+        )
+    pillars = channel.get("content_pillars") or []
+    pillar_lines = []
+    for pillar in pillars[:6]:
+        if isinstance(pillar, dict):
+            label = pillar.get("label") or pillar.get("id")
+            allocation = pillar.get("allocation")
+            if label:
+                pillar_lines.append("- %s%s" % (label, (" (%s%%)" % allocation) if allocation else ""))
+        elif str(pillar or "").strip():
+            pillar_lines.append("- %s" % str(pillar).strip())
+    publishing = channel.get("publishing") or {}
+    preferred = str(publishing.get("preferred_format") or "longform").lower()
+    duration = (
+        "%ss Shorts" % publishing.get("shorts_duration_sec")
+        if preferred == "shorts" and publishing.get("shorts_duration_sec")
+        else "%s-min longform" % (publishing.get("default_duration_min") or 12)
+    )
+    audience = str(channel.get("target_audience") or "").strip()
+    guidelines = str(channel.get("editorial_guidelines") or "").strip()
+    return "\n".join([
+        "Override niche exploration — no owner prompt was supplied.",
+        "Explore the active YouTube editorial profile's niche and propose the strongest next topics.",
+        "",
+        "Channel/profile: %s" % (channel.get("name") or "Active profile"),
+        "Content niche: %s" % niche,
+        "Target audience: %s" % (audience or "Use the profile and niche to infer the intended viewer."),
+        "Preferred format/duration: %s" % duration,
+        "Content pillars:",
+        *(pillar_lines or ["- Use the niche's natural subtopics and content pillars."]),
+        "",
+        "Requirements:",
+        "1. Return five distinct, production-ready YouTube topic candidates that fit this niche and pillar mix.",
+        "2. For each candidate include a working title, audience question, hook, angle, pillar, suggested format, and why it fits the selected profile.",
+        "3. Avoid duplicating existing backlog titles in the configuration snapshot; find fresh angles, subtopics, misconceptions, comparisons, or practical walkthroughs.",
+        "4. Do not invent statistics, citations, prices, or personal results. Mark uncertain claims as needing verification.",
+        "5. Optimize for real viewer value and the profile's editorial guidelines: %s"
+        % (guidelines[:1200] if guidelines else "clear, honest, educational, and practical."),
+    ])
+
+
 def run(agent_id, division, task, source_notes="", template_id=None, channel_id=None,
-        expected_items=None, focus=None, category=None):
+        expected_items=None, focus=None, category=None, explore_niche=False):
     """Execute one capability and persist its execution + recommendations.
 
     ``category`` (Ads division): the owner's product-category selection from
@@ -671,25 +759,40 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
     division = str(division).strip().lower()
     task = common.clean_text(task, "Task", 8000)
     source_notes = common.clean_text(source_notes, "Source notes", 20000)
-    if not task:
-        task = "Execute your %s responsibility using the active configuration." % capability_def["label"]
+    default_task = "Execute your %s responsibility using the active configuration." % capability_def["label"]
 
     snapshot = cosmos_config.effective(division, template_id=template_id, channel_id=channel_id)
+    if explore_niche and division == "youtube":
+        task = _niche_exploration_task(snapshot)
+    elif not task:
+        # Override mode must work from the selected profile alone. YouTube has
+        # a structured niche/pillar profile; Ads and other divisions keep the
+        # generic capability prompt.
+        task = _niche_exploration_task(snapshot) if division == "youtube" else default_task
     # Each intelligence/division runs with its own Agent + Model choice. A
     # division with no stored choice inherits the shared Studio selection.
     llm_choice = cosmos_llm.resolve(agent_id, division)
     model = llm_choice.get("model") or ""
     provider = llm_choice.get("agent_id") or ""
 
-    recent = cosmos_store.list_recommendations(agent_id=agent_id, division=division, limit=10).get("recommendations", [])
+    profile_channel_id = None
+    if division == "youtube":
+        profile_channel_id = snapshot.get("channel_id") or (snapshot.get("channel") or {}).get("id")
+    recent = cosmos_store.list_recommendations(
+        agent_id=agent_id, division=division, limit=10, channel_id=profile_channel_id,
+    ).get("recommendations", [])
     context = {
         "own_recent_recommendations": [
             {"title": item.get("title"), "status": item.get("status"), "execution_id": item.get("execution_id")}
             for item in recent
         ],
-        "recent_executions": cosmos_store.recent_execution_context(agent_id, division, limit=3),
+        "recent_executions": cosmos_store.recent_execution_context(
+            agent_id, division, limit=3, channel_id=profile_channel_id,
+        ),
         "backlog_counts": (snapshot.get("backlog") or {}).get("counts") or {},
-        "owner_feedback": cosmos_feedback.recent_context(agent_id, division),
+        "owner_feedback": cosmos_feedback.recent_context(
+            agent_id, division, channel_id=profile_channel_id,
+        ),
         "shared_integrations": cosmos_registry.shared_integrations(agent_id, division),
     }
     system = cosmos_registry.system_prompt(agent_id, division)
@@ -706,7 +809,7 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
             category_note = ("OWNER-SELECTED CATEGORY: %s — every product MUST come from this "
                              "category." % category["name"])
             shopee_pool_section = [category_note] + list(shopee_pool_section or [])
-            if not task or task == "Execute your %s responsibility using the active configuration." % capability_def["label"]:
+            if not task or task == default_task:
                 task = ("Autonomous product discovery — find high-converting Shopee affiliate "
                         "products in the \"%s\" category and recommend the best affiliate "
                         "opportunities." % category["name"])
@@ -853,7 +956,9 @@ def run(agent_id, division, task, source_notes="", template_id=None, channel_id=
                 item["filter_reason"] = "duplicate within this run"
                 continue
             seen.add(key)
-            existing = cosmos_store.find_active_recommendation(key)
+            existing = cosmos_store.find_active_recommendation(
+                key, channel_id=profile_channel_id,
+            )
             if existing and existing.get("id") != ignore_recommendation_id:
                 duplicates_skipped += 1
                 item["qualified"] = False

@@ -262,6 +262,12 @@ def _project_youtube_template(item):
     style_tags = [tag for tag in tags if tag not in ("video-template", "video-style-16")]
     structure = _LONGFORM_STRUCTURE if fmt == "longform" else _SHORTS_STRUCTURE
     tag_text = ", ".join(style_tags) or "style-native visuals"
+    try:
+        from . import genesis_style_presets
+
+        style_preset = genesis_style_presets.preset_for(template_id)
+    except Exception:
+        style_preset = None
     return {
         "id": template_id,
         "name": title,
@@ -280,6 +286,7 @@ def _project_youtube_template(item):
         ],
         "template_pack": item.get("template_pack") or "video-style-16",
         "skill_path": item.get("path") or "",
+        "style_preset": style_preset,
     }
 
 
@@ -381,11 +388,26 @@ def _load_config():
                     items = data[key] = filtered
                     changed = True
             known = {item.get("id") for item in items if isinstance(item, dict)}
+            default_by_id = {
+                default.get("id"): default
+                for default in defaults if isinstance(default, dict) and default.get("id")
+            }
             for default in defaults:
                 if default["id"] not in known:
                     items.append(default)
                     known.add(default["id"])
                     changed = True
+            if domain == "youtube":
+                # Existing persisted style rows predate the machine-readable
+                # style_preset projection; enrich them without overwriting any
+                # owner-edited fields.
+                for item in items:
+                    if not isinstance(item, dict) or item.get("style_preset"):
+                        continue
+                    current_default = default_by_id.get(item.get("id"))
+                    if current_default and current_default.get("style_preset"):
+                        item["style_preset"] = copy.deepcopy(current_default["style_preset"])
+                        changed = True
     ad_ids = _template_ids(data, "ads")
     if not ad_ids:
         data["ads_templates"] = _defaults("ads")
@@ -524,6 +546,7 @@ def set_active_template(domain, template_id):
         data["updated_iso"] = common.iso()
         common.write_json(common.CONFIG_FILE, data)
     if domain == "youtube":
+        channel_id = None
         # Profile ↔ video-style sync: the active editorial profile follows the
         # selected style so every generated script adapts to it automatically.
         try:
@@ -531,19 +554,22 @@ def set_active_template(domain, template_id):
 
             channel = _resolve_channel()
             if channel and channel.get("id"):
+                channel_id = channel["id"]
                 youtube_channels.update_channel(channel["id"], {"style_template_id": found["id"]})
         except Exception:
             pass  # sync is best-effort; the template switch itself succeeded
         # Global Video Style is master for the live recommendation boards:
         # every active recommended YouTube topic follows the switch so no
-        # card keeps a stale per-topic style.
+        # card keeps a stale per-topic style. Only the active editorial
+        # profile's cards are touched; other profiles keep their own state.
         try:
             from . import cosmos_store
 
-            style_label = found.get("video_style") or found.get("name") or found["id"]
-            cosmos_store.sync_recommendation_styles(
-                "youtube", found["id"], style_label=style_label,
-            )
+            if channel_id:
+                style_label = found.get("video_style") or found.get("name") or found["id"]
+                cosmos_store.sync_recommendation_styles(
+                    "youtube", found["id"], style_label=style_label, channel_id=channel_id,
+                )
         except Exception:
             pass  # sync is best-effort; recommendations also fall back on read
     return {"active_%s_template_id" % domain: found["id"]}
@@ -568,14 +594,43 @@ def set_active_channel(channel_id):
         # Profile-switch synchronization: every topic follows the profile.
         # 1. The newly active profile inherits the currently selected video
         #    style, so generation under it adapts to the same style.
-        # 2. Its drafted topics that have no script yet are enqueued for
+        # 2. Its active recommendations follow the same style and its own
+        #    publishing duration defaults (other profiles are untouched).
+        # 3. Its drafted topics that have no script yet are enqueued for
         #    automatic generation under this profile.
+        active_template = data.get("active_youtube_template_id")
         try:
-            active_template = data.get("active_youtube_template_id")
             if active_template and channel.get("style_template_id") != active_template:
                 youtube_channels.update_channel(channel["id"], {"style_template_id": active_template})
         except Exception:
             pass
+        try:
+            from . import cosmos_store
+
+            style_label = None
+            for template in data.get("youtube_templates") or []:
+                if isinstance(template, dict) and template.get("id") == active_template:
+                    style_label = template.get("video_style") or template.get("name")
+                    break
+            if active_template:
+                cosmos_store.sync_recommendation_styles(
+                    "youtube", active_template, style_label=style_label, channel_id=channel["id"],
+                )
+            publishing = channel.get("publishing") or {}
+            if publishing.get("preferred_format") == "shorts" and publishing.get("shorts_duration_sec"):
+                cosmos_store.sync_recommendation_durations(
+                    "youtube",
+                    duration_sec=common.clamp_int(publishing.get("shorts_duration_sec"), 5, 180, 60),
+                    channel_id=channel["id"],
+                )
+            elif publishing.get("default_duration_min"):
+                cosmos_store.sync_recommendation_durations(
+                    "youtube",
+                    duration_min=common.clamp_int(publishing.get("default_duration_min"), 1, 120, 12),
+                    channel_id=channel["id"],
+                )
+        except Exception:
+            pass  # sync is best-effort; profile scope still filters the board
         try:
             from . import script_auto
 
@@ -692,6 +747,7 @@ def set_youtube_production_config(payload, channel_id=None):
                 "youtube",
                 duration_min=None if shorts_now else publishing.get("default_duration_min"),
                 duration_sec=publishing.get("shorts_duration_sec") if shorts_now else None,
+                channel_id=channel["id"],
             )
         except Exception:
             pass  # sync is best-effort; cards also fall back on draft
@@ -827,6 +883,12 @@ def _resolve_channel(channel_id=None):
         except Exception:
             pass
     return youtube_channels.active_channel()
+
+
+def active_youtube_channel_id():
+    """Id of the editorial profile currently driving COSMOS YouTube work."""
+    channel = _resolve_channel()
+    return channel.get("id") if channel else None
 
 
 def _youtube_backlog_summary(channel_id):

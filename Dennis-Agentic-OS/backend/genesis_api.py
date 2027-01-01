@@ -261,7 +261,13 @@ def _post(parts, body, query):
             return 201, {"project": genesis.create_project(body)}
         if len(parts) == 3 and parts[2] == "render":
             project = store.get_project(parts[1])
-            _guard_render(project)
+            # "Render again" from a reviewed/approved card first returns the
+            # project to production so stale approvals/reviews cannot attach
+            # to the new media. Published work stays locked.
+            if project.get("status") in ("quality_review", "awaiting_approval", "approved", "failed"):
+                project = genesis.reopen_project(project["id"])
+            else:
+                _guard_render(project)
             return 201, {"render": render_service.create_render(project)}
         if len(parts) == 3 and parts[2] == "quality-review":
             return 200, genesis.run_quality_review(parts[1])

@@ -21,6 +21,7 @@ from backend import cosmos_api  # noqa: E402
 from backend import cosmos_backlog  # noqa: E402
 from backend import cosmos_common as common  # noqa: E402
 from backend import cosmos_config as config  # noqa: E402
+from backend import cosmos_feedback  # noqa: E402
 from backend import cosmos_store as store  # noqa: E402
 from backend import youtube_channels  # noqa: E402
 from backend import youtube_common  # noqa: E402
@@ -101,6 +102,7 @@ class RecommendationDurationSyncTests(unittest.TestCase):
             mock.patch.object(common, "EXECUTIONS_FILE", os.path.join(self.dir, "cosmos", "executions.json")),
             mock.patch.object(common, "RECOMMENDATIONS_FILE", os.path.join(self.dir, "cosmos", "recommendations.json")),
             mock.patch.object(common, "ADS_BACKLOG_FILE", os.path.join(self.dir, "cosmos", "ads", "backlog.json")),
+            mock.patch.object(cosmos_feedback, "FEEDBACK_FILE", os.path.join(self.dir, "cosmos", "feedback.json")),
             mock.patch.object(youtube_common, "YOUTUBE_DIR", os.path.join(self.dir, "youtube")),
             mock.patch.object(config.studio_workspaces, "get_settings", return_value={}),
             mock.patch.object(config, "_resolve_channel", return_value=self.channel),

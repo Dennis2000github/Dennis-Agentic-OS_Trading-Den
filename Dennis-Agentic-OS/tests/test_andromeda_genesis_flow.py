@@ -310,10 +310,38 @@ class AndromedaGenesisFlowTests(unittest.TestCase):
         self.assertIn('+ "/duration"', dash)
         self.assertIn("syncYoutubeRecommendationDurations", dash)
         self.assertIn("youtubeDurationOptions", dash)
+        # Override mode can explore the active profile niche without a prompt.
+        self.assertIn("data-cosmos-niche-explore", dash)
+        self.assertIn("explore_niche", dash)
+        # Video styles are selectable through a visual image grid, not only a
+        # text dropdown.
+        self.assertIn("data-cosmos-style-grid", dash)
+        self.assertIn("openStyleGridPicker", dash)
+        self.assertIn("cosmos-style-grid", dash)
+        # GENESIS must not replace a playing <video> during background polls.
+        self.assertIn("activePlayingVideo", gen)
+        self.assertIn("deferWhenPlaying", gen)
+        self.assertIn("data-media-id", gen)
         with open(os.path.join(root, "js", "cosmosState.js"), encoding="utf-8") as fh:
             state_js = fh.read()
         self.assertIn("recommendationDuration", state_js)
         self.assertIn("applyRecommendationDuration", state_js)
+        # The WebGL template has a beat-aware style director for all 16 skills.
+        scene_path = os.path.join(root, "youtube_video", "templates", "threejs_scene", "scene.js")
+        director_path = os.path.join(root, "youtube_video", "templates", "threejs_scene", "style_director.js")
+        with open(scene_path, encoding="utf-8") as fh:
+            scene_js = fh.read()
+        with open(director_path, encoding="utf-8") as fh:
+            director_js = fh.read()
+        self.assertIn("drawStyleLayer", scene_js)
+        for style_id in (
+            "video-all-answers-science-paradox",
+            "video-zack-d-3d-explainer",
+            "video-cgp-grey-stickman-essay",
+            "video-aimkid-rubber-hose-cartoon",
+            "video-ghibli-anime-cooking-asmr",
+        ):
+            self.assertIn(style_id, director_js)
         # The Ads division carries the same concept: a global Ads Duration
         # (10s default) in the craft panel and per-card Duration selects.
         # The Ads Style selects were removed by owner request — style is

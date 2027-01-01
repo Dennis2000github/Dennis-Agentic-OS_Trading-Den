@@ -157,6 +157,98 @@ class EnsureVoiceoverTests(unittest.TestCase):
         self.assertNotIn("VERIFIED", calls["text"])
 
 
+class RenderResilienceTests(unittest.TestCase):
+    def test_merge_warnings_dedupes_and_preserves_order(self):
+        merged = render._merge_warnings(
+            ["engine fallback", "dup", ""],
+            ["dup", "voiceover fallback", "   "])
+        self.assertEqual(merged, ["engine fallback", "dup", "voiceover fallback"])
+
+    def test_finalize_keeps_prior_warnings(self):
+        project = {"id": "gp_1", "title": "T", "division": "youtube"}
+        record = {"project_id": "gp_1"}
+        saved = {}
+        with mock.patch.object(render, "_update", return_value={}), \
+             mock.patch.object(render.store, "get_render",
+                               return_value={"warnings": ["engine fallback"]}), \
+             mock.patch.object(render.studio_media, "add_bytes",
+                               return_value={"id": "sm_1", "size": 10}), \
+             mock.patch.object(render, "_complete",
+                               side_effect=lambda rid, patch: saved.update(patch)), \
+             mock.patch.object(render, "_link_render", return_value=None):
+            render._finalize("gr_1", project, record, b"data",
+                             ["new warning"], True, 12.0,
+                             provider="genesis-ffmpeg")
+        self.assertEqual(saved["warnings"], ["engine fallback", "new warning"])
+
+    def test_fallback_still_png_is_valid_image(self):
+        png = render._fallback_still_png(
+            {"title": "Tax tips"}, {"id": "scene_1", "title": "Hook"})
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(png), 100)
+
+    def test_failed_image_scene_gets_fallback_still_not_dropped(self):
+        project = {"id": "gp_fb", "title": "Fallback",
+                   "settings": {"aspect_ratio": "16:9"}}
+        scene = {"id": "scene_1", "title": "Hook", "kind": "image"}
+        attached = []
+        updates = []
+        with mock.patch.object(render.studio_media, "add_bytes",
+                               return_value={"id": "sm_fb"}) as add, \
+             mock.patch.object(render, "_attach_scene_media",
+                               side_effect=lambda pid, sid, mid: attached.append((pid, sid, mid))), \
+             mock.patch.object(render.store, "get_render",
+                               return_value={"warnings": ["existing"]}), \
+             mock.patch.object(render, "_update",
+                               side_effect=lambda rid, **patch: updates.append(patch)):
+            render._fallback_image_for_scene(
+                "gr_fb", project, scene, "Hook", "quota exceeded")
+        self.assertEqual(attached, [("gp_fb", "scene_1", "sm_fb")])
+        self.assertEqual(add.call_args[0][1], "image/png")
+        merged = updates[-1]["warnings"]
+        self.assertIn("existing", merged)
+        self.assertTrue(any("quota exceeded" in w for w in merged))
+        self.assertTrue(any("fallback still" in w for w in merged))
+
+    def test_voiceover_fallback_warning_merges_with_existing(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as out_dir:
+            with open(os.path.join(out_dir, "voice.mp3"), "wb") as handle:
+                handle.write(b"ID3")
+            project = {
+                "id": "gp_vo_warn", "division": "youtube", "title": "Warn",
+                "source": {"config_snapshot": {"voice": "en-US-TestVoiceNeural"}},
+                "scenes": [{"id": "s1", "title": "Hook",
+                            "description": "Hello there."}],
+                "audio": {},
+            }
+            updates = []
+            with mock.patch.object(render, "_update",
+                                   side_effect=lambda rid, **patch: updates.append(patch)), \
+                 mock.patch.object(render.store, "get_render",
+                                   return_value={"warnings": ["engine fallback"]}), \
+                 mock.patch.object(render.studio_media, "add_bytes",
+                                   return_value={"id": "sm_v", "size": 3}), \
+                 mock.patch("backend.genesis.store.update_project", return_value={}), \
+                 mock.patch("backend.youtube_production.resolve_voiceover_selection",
+                           return_value={
+                               "provider": "edge",
+                               "model_id": "edge-multilingual",
+                               "voice_id": "en-US-TestVoiceNeural"}), \
+                 mock.patch("backend.youtube_production.synthesize_project_voiceover",
+                           return_value={
+                               "out_dir": out_dir,
+                               "voice": "en-US-TestVoiceNeural",
+                               "provider": "edge",
+                               "model_id": "edge-multilingual",
+                               "warnings": ["engine fallback",
+                                            "Voiceover: fell back to Edge TTS."]}):
+                render._ensure_voiceover("gr_warn", project)
+        final = updates[-1]
+        self.assertEqual(final["progress_percent"], 76)
+        self.assertEqual(final["warnings"],
+                         ["engine fallback", "Voiceover: fell back to Edge TTS."])
+
+
 class EdgeVoiceResolutionTests(unittest.TestCase):
     def test_voice_short_names_pass_through(self):
         from backend import youtube_production

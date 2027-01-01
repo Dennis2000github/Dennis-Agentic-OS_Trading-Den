@@ -693,11 +693,34 @@ def _execute(render_id):
         _fail(render_id, "render_error", str(exc))
 
 
+def _merge_warnings(existing, new):
+    """Merge warning lists in order without duplicates or empty entries.
+
+    Render warnings accumulate across stages (engine selection fallback,
+    skipped/failed scene generation, voiceover fallback, assembly notes). A
+    later stage must never silently discard an earlier honest warning.
+    """
+    merged = []
+    seen = set()
+    for item in list(existing or []) + list(new or []):
+        text = str(item or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        merged.append(text)
+    return merged
+
+
 def _finalize(render_id, project, record, data, warnings, captions_burned,
               output_duration, provider, extra_meta=None):
     """Persist the finished bytes, complete the job and link the project."""
     _update(render_id, stage="finalize", progress_percent=95,
             detail="Saving the rendered video into the media library.")
+    try:
+        existing_warnings = list(store.get_render(render_id).get("warnings") or [])
+    except common.CosmosError:
+        existing_warnings = []
+    merged_warnings = _merge_warnings(existing_warnings, warnings)
     meta = {
         "title": "%s — final render" % (project.get("title") or "Production"),
         "role": "output",
@@ -722,7 +745,7 @@ def _finalize(render_id, project, record, data, warnings, captions_burned,
         "captions_burned": captions_burned,
         "engine_path": (extra_meta or {}).get("engine_path")
                        or ("stills-ffmpeg" if provider == "genesis-ffmpeg" else None),
-        "warnings": list(warnings or []),
+        "warnings": merged_warnings,
         "detail": "Render complete — media %s." % media_record["id"],
     })
     _link_render(record["project_id"], render_id, media_record["id"])
@@ -771,7 +794,7 @@ def _try_webgl(render_id, project):
     def _fallback(reason):
         _bump(render_id,
               engine_path="stills-ffmpeg",
-              warnings=_existing_warnings() + [reason],
+              warnings=_merge_warnings(_existing_warnings(), [reason]),
               detail="Local WebGL pipeline unavailable — rendering with the stills pipeline.")
         return None
 
@@ -816,7 +839,7 @@ def _try_webgl(render_id, project):
         return "cancelled"
 
     captions_burned = False
-    warnings = []
+    warnings = list(result.get("warnings") or [])
     qa = result.get("qa") or {}
     if qa:
         warnings.append("Video QA (watch skill): %s" % json.dumps(
@@ -831,6 +854,9 @@ def _try_webgl(render_id, project):
             "model_id": style_skill_id or "default-style",
             "style_look": preset["look"][:120],
             "frames": result.get("frames"),
+            "voiceover_provider": result.get("voiceover_provider"),
+            "voiceover_model_id": result.get("voiceover_model_id"),
+            "voiceover_voice": result.get("voiceover_voice"),
         },
     }
 
@@ -966,6 +992,185 @@ def _materialize_provider_params(provider, params, project_id, render_id):
             resolved.append(url)
         clean[key] = resolved
     return clean
+
+
+def _fallback_still_dimensions(settings):
+    aspect = str((settings or {}).get("aspect_ratio") or "16:9").strip()
+    if aspect == "9:16":
+        return (720, 1280)
+    if aspect == "1:1":
+        return (1080, 1080)
+    if aspect == "4:5":
+        return (1080, 1350)
+    return (1280, 720)
+
+
+def _fallback_still_png(project, scene):
+    """Deterministic local placeholder still for a failed image scene.
+
+    Renders a dark style-neutral gradient with accent bars and the scene
+    title. Uses Pillow when available and falls back to a dependency-free
+    pure-Python PNG encoder so the fallback works in the live app's framework
+    Python as well as in the isolated venv.
+    """
+    import hashlib
+    import io
+    import struct
+    import zlib
+
+    scene = scene or {}
+    title = str(scene.get("title") or "Scene").strip()[:80]
+    settings = (project or {}).get("settings") or {}
+    width, height = _fallback_still_dimensions(settings)
+    seed = "%s|%s|%s" % (
+        (project or {}).get("title") or "",
+        scene.get("id") or "",
+        scene.get("title") or "",
+    )
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+
+    def _color(offset, low, high):
+        return tuple(
+            low + (digest[offset + i] * (high - low)) // 255
+            for i in range(3)
+        )
+
+    top = _color(0, 10, 42)
+    bottom = _color(3, 22, 78)
+    accent = _color(6, 140, 245)
+    accent2 = _color(9, 90, 220)
+
+    try:
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (width, height), top)
+        draw = ImageDraw.Draw(img)
+        denom = max(1, height - 1)
+        for y in range(height):
+            t = y / float(denom)
+            row = (
+                int(top[0] + (bottom[0] - top[0]) * t),
+                int(top[1] + (bottom[1] - top[1]) * t),
+                int(top[2] + (bottom[2] - top[2]) * t),
+            )
+            draw.line([(0, y), (width, y)], fill=row)
+        margin = max(24, width // 12)
+        bar_h = max(4, height // 90)
+        draw.rectangle(
+            [margin, int(height * 0.16), width - margin, int(height * 0.16) + bar_h],
+            fill=accent,
+        )
+        draw.rectangle(
+            [margin, int(height * 0.82), margin + width // 5, int(height * 0.82) + max(3, bar_h - 1)],
+            fill=accent2,
+        )
+        if title:
+            font = None
+            try:
+                from PIL import ImageFont
+                try:
+                    font = ImageFont.load_default(size=max(18, width // 26))
+                except Exception:
+                    font = ImageFont.truetype("Arial Bold.ttf", max(18, width // 26))
+            except Exception:
+                try:
+                    from PIL import ImageFont
+                    font = ImageFont.load_default()
+                except Exception:
+                    font = None
+            if font is not None:
+                draw.text((margin, int(height * 0.28)), title, fill=(242, 246, 255), font=font)
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        return out.getvalue()
+    except Exception:
+        pass
+
+    # Pure-Python PNG fallback (no third-party imports).
+    if width >= height:
+        pw, ph = 640, 360
+    else:
+        pw, ph = 360, 640
+    rows = []
+    for y in range(ph):
+        t = y / float(max(1, ph - 1))
+        base = bytes((
+            int(top[0] + (bottom[0] - top[0]) * t),
+            int(top[1] + (bottom[1] - top[1]) * t),
+            int(top[2] + (bottom[2] - top[2]) * t),
+        ))
+        ratio = y / float(max(1, ph))
+        if 0.16 <= ratio <= 0.185:
+            pixels = bytes(accent) * pw
+        elif 0.80 <= ratio <= 0.815:
+            left = max(1, int(pw * 0.12))
+            right = max(left + 1, int(pw * 0.32))
+            pixels = bytes(base) * left + bytes(accent2) * (right - left) + bytes(base) * (pw - right)
+        else:
+            pixels = base * pw
+        rows.append(b"\x00" + pixels)
+    raw = b"".join(rows)
+
+    def _chunk(kind, payload):
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", pw, ph, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw, 6))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _fallback_image_for_scene(render_id, project, scene, title, reason):
+    """Keep a failed image scene alive with a deterministic local still.
+
+    Removing failed image scenes used to collapse the stills pipeline down to
+    a single long zoompan clip. A visibly-labelled local fallback still keeps
+    every scene in the render while still recording the provider failure as
+    an honest warning.
+    """
+    scene_id = scene.get("id")
+    try:
+        png = _fallback_still_png(project, scene)
+        record = studio_media.add_bytes(
+            png,
+            "image/png",
+            kind="image",
+            filename="%s-%s-fallback.png" % (project.get("id") or "project", scene_id or "scene"),
+            meta={
+                "title": "%s — local fallback still" % (title or scene_id or "Scene"),
+                "role": "output",
+                "provider": "local-fallback",
+                "model_id": "deterministic-still",
+                "job_id": render_id,
+            },
+        )
+        _attach_scene_media(project["id"], scene_id, record["id"])
+    except Exception as exc:
+        raise RenderError(
+            "provider_job_failed",
+            "Scene '%s': image generation failed (%s) and the local fallback still could not be saved (%s)."
+            % (title or scene_id, str(reason)[:200], str(exc)[:160]),
+        )
+    try:
+        current = store.get_render(render_id)
+        _update(
+            render_id,
+            warnings=_merge_warnings(current.get("warnings") or [], [
+                "Image scene '%s': image generation failed (%s) — using a deterministic local fallback still instead of dropping the scene." % (
+                    title or scene_id, str(reason)[:220]),
+            ]),
+            detail="Image scene fallback still generated — continuing.",
+        )
+    except Exception:
+        pass
 
 
 def _generate_missing_media(render_id, project):
@@ -1206,23 +1411,17 @@ def _generate_missing_media(render_id, project):
                     (s for s in (project.get("scenes") or []) if s.get("id") == scene_id), None)
                 if failed_scene and failed_scene.get("kind") == "image":
                     # Images are best-effort: a dead image provider (quota,
-                    # credit gate) must not kill the video scene — skip it
-                    # and keep rendering.
-                    from . import genesis
-                    remaining = [s for s in (project.get("scenes") or [])
-                                 if s.get("id") != scene_id]
-                    genesis.store.update_project(project["id"], {"scenes": remaining})
-                    project["scenes"] = remaining
-                    try:
-                        current = store.get_render(render_id)
-                        _update(render_id, warnings=(current.get("warnings") or []) + [
-                            "Image scene '%s' skipped: %s" % (
-                                failed_scene.get("title") or scene_id, str(message)[:220])],
-                            detail="Image scene skipped — continuing with the video scene.")
-                    except Exception:
-                        pass
+                    # credit gate) must not kill the video scene. Keep the
+                    # scene in the render by attaching a deterministic local
+                    # fallback still instead of dropping it (dropping every
+                    # failed image scene collapsed the video to one still).
+                    _fallback_image_for_scene(
+                        render_id, project, failed_scene,
+                        titles.get(scene_id) or failed_scene.get("title") or scene_id,
+                        message,
+                    )
                     del free_pending[scene_id]
-                    _media_progress(" One image scene was skipped.")
+                    _media_progress(" One image scene used a fallback still.")
                     continue
                 raise RenderError(
                     "provider_job_failed",
@@ -1264,10 +1463,20 @@ def _ensure_voiceover(render_id, project):
     ).strip()
     if not narration:
         return
-    snapshot = ((project.get("source") or {}).get("config_snapshot") or {})
-    voice = youtube_production.resolve_edge_voice(snapshot.get("voice"))
+    selection = youtube_production.resolve_voiceover_selection(project)
+    provider = str(selection.get("provider") or "edge")
+    model_id = str(selection.get("model_id") or "")
+    voice = str(selection.get("voice_id") or "")
+
+    def _provider_label(pid):
+        if pid == "edge":
+            return "edge-tts"
+        return str(pid or "tts")
+
     _update(render_id, stage="voiceover", progress_percent=68,
-            detail="Synthesizing the narration voiceover (edge-tts, %s)." % voice)
+            detail="Synthesizing the narration voiceover (%s · %s · %s)." % (
+                _provider_label(provider), model_id or "default model",
+                voice or "default voice"))
 
     def _voice_progress(detail):
         try:
@@ -1281,8 +1490,8 @@ def _ensure_voiceover(render_id, project):
     # transient by the tool's own guidance) — one honest retry.
     for attempt in (1, 2):
         try:
-            result = youtube_production.generate_voiceover(
-                narration[:30000], voice=voice, on_progress=_voice_progress)
+            result = youtube_production.synthesize_project_voiceover(
+                project, narration[:30000], on_progress=_voice_progress)
             break
         except Exception as exc:
             last_error = exc
@@ -1292,38 +1501,67 @@ def _ensure_voiceover(render_id, project):
         message = str(getattr(last_error, "message", None) or last_error)
         raise RenderError(
             "voiceover_failed",
-            "Voiceover synthesis failed (%s): %s" % (voice, message[:300]),
+            "Voiceover synthesis failed (%s): %s" % (voice or provider, message[:300]),
         )
-    voice = str(result.get("voice") or voice)
+    selection = result.get("selection") or selection
+    provider = str(result.get("provider") or selection.get("provider") or "edge")
+    model_id = str(result.get("model_id") or selection.get("model_id") or "")
+    voice = str(
+        result.get("voice") or result.get("requested_voice")
+        or selection.get("voice_id") or voice or "")
     out_dir = result.get("out_dir") or ""
-    mp3_path = os.path.join(out_dir, "voice.mp3")
-    srt_path = os.path.join(out_dir, "captions.srt")
-    if not out_dir or not os.path.isfile(mp3_path):
+    audio_path = result.get("audio_path") or ""
+    if not audio_path and out_dir:
+        for candidate_name in ("voice.mp3", "voice.wav", "voice.m4a", "voice.ogg"):
+            candidate = os.path.join(out_dir, candidate_name)
+            if os.path.isfile(candidate):
+                audio_path = candidate
+                break
+    if not audio_path or not os.path.isfile(audio_path):
         raise RenderError("voiceover_failed", "Voiceover synthesis produced no audio file.")
     try:
-        with open(mp3_path, "rb") as handle:
+        with open(audio_path, "rb") as handle:
             data = handle.read()
     except OSError as exc:
         raise RenderError("voiceover_failed", "Voiceover audio could not be read: %s" % exc)
+    ext = os.path.splitext(audio_path)[1].lower()
+    if ext not in (".mp3", ".wav", ".m4a", ".ogg"):
+        ext = ".mp3" if provider == "edge" else ".wav"
+    content_type = str(result.get("content_type") or "").split(";", 1)[0].strip().lower()
+    if not content_type.startswith("audio/"):
+        content_type = {
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".m4a": "audio/mp4",
+            ".ogg": "audio/ogg",
+        }.get(ext, "audio/mpeg")
+    meta = {
+        "title": "%s — narration voiceover" % (project.get("title") or "Production"),
+        "role": "voiceover",
+        "provider": "edge-tts" if provider == "edge" else provider,
+        "model_id": model_id or (voice if provider == "edge" else None),
+        "voice_id": voice or None,
+        "engine": result.get("engine") or provider,
+        "job_id": render_id,
+    }
     media_record = studio_media.add_bytes(
         data,
-        "audio/mpeg",
+        content_type,
         kind="audio",
-        filename="%s-voiceover.mp3" % project["id"],
-        meta={
-            "title": "%s — narration voiceover" % (project.get("title") or "Production"),
-            "role": "voiceover",
-            "provider": "edge-tts",
-            "model_id": voice,
-            "job_id": render_id,
-        },
+        filename="%s-voiceover%s" % (project["id"], ext),
+        meta={k: v for k, v in meta.items() if v is not None},
     )
     patch = {
         "audio": dict(audio, voiceover_media_id=media_record["id"]),
         "updated_at": common.now(),
         "updated_iso": common.iso(),
     }
-    if os.path.isfile(srt_path):
+    srt_path = result.get("out_srt") or ""
+    if not srt_path and out_dir:
+        candidate_srt = os.path.join(out_dir, "captions.srt")
+        if os.path.isfile(candidate_srt):
+            srt_path = candidate_srt
+    if srt_path and os.path.isfile(srt_path):
         try:
             size = os.path.getsize(srt_path)
             if 0 < size <= 2 * 1024 * 1024:
@@ -1339,8 +1577,20 @@ def _ensure_voiceover(render_id, project):
 
     genesis.store.update_project(project["id"], patch)
     project["audio"] = patch["audio"]
-    _update(render_id, stage="voiceover", progress_percent=76,
-            detail="Voiceover ready (edge-tts %s) — media %s." % (voice, media_record["id"]))
+    voice_warnings = [str(w).strip() for w in (result.get("warnings") or []) if str(w).strip()]
+    final_update = {
+        "stage": "voiceover",
+        "progress_percent": 76,
+        "detail": "Voiceover ready (%s %s) — media %s." % (
+            _provider_label(provider), voice or model_id or provider, media_record["id"]),
+    }
+    if voice_warnings:
+        try:
+            existing_warnings = list(store.get_render(render_id).get("warnings") or [])
+        except Exception:
+            existing_warnings = []
+        final_update["warnings"] = _merge_warnings(existing_warnings, voice_warnings)
+    _update(render_id, **final_update)
 
 
 def _attach_scene_media(project_id, scene_id, media_id):
